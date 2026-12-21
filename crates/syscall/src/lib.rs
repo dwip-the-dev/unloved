@@ -26,10 +26,15 @@ const ARCH_SET_GS: libc::c_int = 0x1001;
 const DARWIN_MAP_ANON: u64 = 0x1000;
 const LINUX_MAP_ANONYMOUS: u64 = 0x20;
 
-/// Per-process SUD selector for single-threaded Phase 2 execution.
+/// Per-process SUD selector and registered guest code address ranges.
+const MAX_GUEST_RANGES: usize = 64;
 static SYSCALL_SELECTOR: AtomicU8 = AtomicU8::new(SYSCALL_DISPATCH_FILTER_ALLOW);
-static GUEST_RANGE_START: AtomicUsize = AtomicUsize::new(0);
-static GUEST_RANGE_END: AtomicUsize = AtomicUsize::new(0);
+static GUEST_RANGE_COUNT: AtomicUsize = AtomicUsize::new(0);
+#[allow(clippy::declare_interior_mutable_const)]
+static GUEST_RANGES: [(AtomicUsize, AtomicUsize); MAX_GUEST_RANGES] = {
+    const ZERO: (AtomicUsize, AtomicUsize) = (AtomicUsize::new(0), AtomicUsize::new(0));
+    [ZERO; MAX_GUEST_RANGES]
+};
 
 /// Darwin syscall class decoded from the high bits of `rax`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,12 +78,24 @@ pub struct SyscallDispatchGuard {
 }
 
 impl SyscallDispatchGuard {
-    /// Installs the `SIGSYS` handler and enables Linux Syscall User Dispatch for the
-    /// given guest code address range.
-    #[cfg(target_arch = "x86_64")]
+    /// Installs the `SIGSYS` handler and enables Linux Syscall User Dispatch for
+    /// a single contiguous guest code range.
     pub fn install(guest_start: usize, guest_len: usize) -> Result<Self, SyscallError> {
-        GUEST_RANGE_START.store(guest_start, Ordering::Release);
-        GUEST_RANGE_END.store(guest_start.saturating_add(guest_len), Ordering::Release);
+        Self::install_ranges(&[(guest_start, guest_len)])
+    }
+
+    /// Installs the `SIGSYS` handler and enables Linux Syscall User Dispatch for
+    /// one or more guest code address ranges `(start, len)`.
+    #[cfg(target_arch = "x86_64")]
+    pub fn install_ranges(ranges: &[(usize, usize)]) -> Result<Self, SyscallError> {
+        let count = ranges.len().min(MAX_GUEST_RANGES);
+        for (i, &(start, len)) in ranges.iter().take(count).enumerate() {
+            GUEST_RANGES[i].0.store(start, Ordering::Release);
+            GUEST_RANGES[i]
+                .1
+                .store(start.saturating_add(len), Ordering::Release);
+        }
+        GUEST_RANGE_COUNT.store(count, Ordering::Release);
         SYSCALL_SELECTOR.store(SYSCALL_DISPATCH_FILTER_ALLOW, Ordering::Release);
 
         // SAFETY: Installs `sigsys_handler` with `SA_SIGINFO` for `SIGSYS`.
@@ -96,20 +113,26 @@ impl SyscallDispatchGuard {
 
         let selector_ptr = (&raw const SYSCALL_SELECTOR).cast::<u8>() as libc::c_ulong;
 
-        // Try Linux >= 6.3 inclusive range dispatch first (zero traps for host code).
-        // SAFETY: `selector_ptr` points to static `SYSCALL_SELECTOR` for the lifetime of the guard.
-        let rc = unsafe {
-            libc::prctl(
-                PR_SET_SYSCALL_USER_DISPATCH,
-                PR_SYS_DISPATCH_INCLUSIVE_ON,
-                guest_start as libc::c_ulong,
-                guest_len as libc::c_ulong,
-                selector_ptr,
-            )
+        // Try Linux >= 6.3 inclusive mode when exactly 1 contiguous range is registered.
+        let inclusive_ok = if count == 1 {
+            let (start, len) = ranges[0];
+            // SAFETY: `selector_ptr` points to static `SYSCALL_SELECTOR` for guard lifetime.
+            unsafe {
+                libc::prctl(
+                    PR_SET_SYSCALL_USER_DISPATCH,
+                    PR_SYS_DISPATCH_INCLUSIVE_ON,
+                    start as libc::c_ulong,
+                    len as libc::c_ulong,
+                    selector_ptr,
+                ) == 0
+            }
+        } else {
+            false
         };
-        if rc != 0 {
-            // Fall back to Linux >= 5.11 exclusive mode with `rip` verification in `sigsys_handler`.
-            // SAFETY: Valid `PR_SET_SYSCALL_USER_DISPATCH` exclusive mode fallback.
+
+        if !inclusive_ok {
+            // Exclusive mode `(0, 0)` with `rip` check against `GUEST_RANGES`.
+            // SAFETY: Valid `PR_SET_SYSCALL_USER_DISPATCH` exclusive mode.
             let rc_fallback = unsafe {
                 libc::prctl(
                     PR_SET_SYSCALL_USER_DISPATCH,
@@ -131,7 +154,7 @@ impl SyscallDispatchGuard {
     }
 
     #[cfg(not(target_arch = "x86_64"))]
-    pub fn install(_guest_start: usize, _guest_len: usize) -> Result<Self, SyscallError> {
+    pub fn install_ranges(_ranges: &[(usize, usize)]) -> Result<Self, SyscallError> {
         Err(SyscallError::DispatchSetupFailed(std::io::Error::new(
             std::io::ErrorKind::Unsupported,
             "Syscall User Dispatch is only implemented on x86_64 Linux",
@@ -152,9 +175,23 @@ impl Drop for SyscallDispatchGuard {
                 0 as libc::c_ulong,
             );
         }
-        GUEST_RANGE_START.store(0, Ordering::Release);
-        GUEST_RANGE_END.store(0, Ordering::Release);
+        GUEST_RANGE_COUNT.store(0, Ordering::Release);
     }
+}
+
+#[cfg(target_arch = "x86_64")]
+fn is_rip_in_guest(rip: usize) -> bool {
+    let count = GUEST_RANGE_COUNT
+        .load(Ordering::Acquire)
+        .min(MAX_GUEST_RANGES);
+    for slot in &GUEST_RANGES[..count] {
+        let start = slot.0.load(Ordering::Acquire);
+        let end = slot.1.load(Ordering::Acquire);
+        if rip >= start && rip < end {
+            return true;
+        }
+    }
+    false
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -183,9 +220,7 @@ extern "C" fn sigsys_handler(
     let r8 = gregs[libc::REG_R8 as usize] as u64;
     let r9 = gregs[libc::REG_R9 as usize] as u64;
 
-    let start = GUEST_RANGE_START.load(Ordering::Acquire);
-    let end = GUEST_RANGE_END.load(Ordering::Acquire);
-    let in_guest = rip >= start && rip < end;
+    let in_guest = is_rip_in_guest(rip);
 
     if !in_guest {
         // Host syscall trapped under fallback exclusive mode: pass through natively.

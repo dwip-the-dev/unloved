@@ -55,6 +55,11 @@ unloved-runtime = { path = "crates/runtime" }
 unloved-execution = { path = "crates/execution" }
 unloved-darwin = { path = "crates/darwin" }
 unloved-syscall = { path = "crates/syscall" }
+unloved-mach = { path = "crates/mach" }
+unloved-objc = { path = "crates/objc" }
+unloved-foundation = { path = "crates/foundation" }
+unloved-corefoundation = { path = "crates/corefoundation" }
+unloved-networking = { path = "crates/networking" }
 unloved-configuration = { path = "crates/configuration" }
 unloved-diagnostics = { path = "crates/diagnostics" }
 

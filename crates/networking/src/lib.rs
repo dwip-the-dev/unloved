@@ -1,12 +1,920 @@
 //! Networking compatibility subsystem for Unloved.
 //!
-//! Status: Phase 3+ (not yet implemented).
+//! Translates Darwin socket domains (`AF_INET6 = 30`), `sockaddr` (`sa_len` +
+//! `sa_family`), `addrinfo` layout, socket options (`SOL_SOCKET = 0xffff`,
+//! multicast options), and `kqueue`/`kevent` onto Linux sockets and `epoll`.
+
+use std::ffi::{c_char, c_int, c_void, CStr};
+use std::ptr;
 
 use thiserror::Error;
 
 /// Errors produced by networking compatibility operations.
 #[derive(Debug, Error)]
 pub enum NetworkingError {
-    #[error("networking compatibility operation is not yet implemented (Phase 3+): {0}")]
+    #[error("networking operation is not yet implemented: {0}")]
     NotImplemented(&'static str),
+}
+
+const DARWIN_AF_UNSPEC: c_int = 0;
+const DARWIN_AF_UNIX: c_int = 1;
+const DARWIN_AF_INET: c_int = 2;
+const DARWIN_AF_INET6: c_int = 30;
+
+const DARWIN_SOL_SOCKET: c_int = 0xffff;
+const DARWIN_EVFILT_READ: i16 = -1;
+const DARWIN_EVFILT_WRITE: i16 = -2;
+const DARWIN_EV_ADD: u16 = 0x0001;
+const DARWIN_EV_DELETE: u16 = 0x0002;
+const DARWIN_EV_ONESHOT: u16 = 0x0010;
+const DARWIN_EV_CLEAR: u16 = 0x0020;
+const DARWIN_EV_EOF: u16 = 0x8000;
+const DARWIN_EV_ERROR: u16 = 0x4000;
+
+/// Darwin `struct addrinfo` layout on `x86_64` (`ai_canonname` precedes `ai_addr`).
+#[repr(C)]
+pub struct DarwinAddrInfo {
+    pub ai_flags: c_int,
+    pub ai_family: c_int,
+    pub ai_socktype: c_int,
+    pub ai_protocol: c_int,
+    pub ai_addrlen: libc::socklen_t,
+    pub ai_canonname: *mut c_char,
+    pub ai_addr: *mut libc::sockaddr,
+    pub ai_next: *mut DarwinAddrInfo,
+}
+
+/// Darwin `struct kevent` layout on 64-bit `x86_64`.
+#[repr(C)]
+#[derive(Debug, Clone, Copy)]
+pub struct DarwinKevent {
+    pub ident: usize,
+    pub filter: i16,
+    pub flags: u16,
+    pub fflags: u32,
+    pub data: isize,
+    pub udata: *mut c_void,
+}
+
+#[must_use]
+pub fn darwin_af_to_linux(family: c_int) -> c_int {
+    match family {
+        DARWIN_AF_UNSPEC => libc::AF_UNSPEC,
+        DARWIN_AF_UNIX => libc::AF_UNIX,
+        DARWIN_AF_INET => libc::AF_INET,
+        DARWIN_AF_INET6 => libc::AF_INET6,
+        other => other,
+    }
+}
+
+#[must_use]
+pub fn linux_af_to_darwin(family: c_int) -> c_int {
+    match family {
+        libc::AF_UNSPEC => DARWIN_AF_UNSPEC,
+        libc::AF_UNIX => DARWIN_AF_UNIX,
+        libc::AF_INET => DARWIN_AF_INET,
+        libc::AF_INET6 => DARWIN_AF_INET6,
+        other => other,
+    }
+}
+
+/// Translates a Darwin `sockaddr` into a Linux `sockaddr_storage`.
+///
+/// # Safety
+/// `src` must be readable for `len` bytes.
+pub unsafe fn darwin_to_linux_sockaddr(
+    src: *const c_void,
+    len: libc::socklen_t,
+) -> Option<(libc::sockaddr_storage, libc::socklen_t)> {
+    if src.is_null() || (len as usize) < 2 {
+        return None;
+    }
+    // SAFETY: Caller guarantees `src` has at least `len` bytes.
+    let bytes = unsafe { std::slice::from_raw_parts(src.cast::<u8>(), len as usize) };
+    let darwin_family = c_int::from(bytes[1]);
+    let linux_family = darwin_af_to_linux(darwin_family);
+
+    // SAFETY: Zero-initialized `sockaddr_storage`.
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let storage_bytes = unsafe {
+        std::slice::from_raw_parts_mut(
+            (&raw mut storage).cast::<u8>(),
+            std::mem::size_of::<libc::sockaddr_storage>(),
+        )
+    };
+
+    match linux_family {
+        libc::AF_INET => {
+            let copy_len = (len as usize).min(std::mem::size_of::<libc::sockaddr_in>());
+            storage_bytes[..copy_len].copy_from_slice(&bytes[..copy_len]);
+            let fam_bytes = (libc::AF_INET as u16).to_ne_bytes();
+            storage_bytes[0] = fam_bytes[0];
+            storage_bytes[1] = fam_bytes[1];
+            Some((
+                storage,
+                std::mem::size_of::<libc::sockaddr_in>() as libc::socklen_t,
+            ))
+        }
+        libc::AF_INET6 => {
+            let copy_len = (len as usize).min(std::mem::size_of::<libc::sockaddr_in6>());
+            storage_bytes[..copy_len].copy_from_slice(&bytes[..copy_len]);
+            let fam_bytes = (libc::AF_INET6 as u16).to_ne_bytes();
+            storage_bytes[0] = fam_bytes[0];
+            storage_bytes[1] = fam_bytes[1];
+            Some((
+                storage,
+                std::mem::size_of::<libc::sockaddr_in6>() as libc::socklen_t,
+            ))
+        }
+        libc::AF_UNIX => {
+            let path_len = (len as usize).saturating_sub(2).min(108);
+            let fam_bytes = (libc::AF_UNIX as u16).to_ne_bytes();
+            storage_bytes[0] = fam_bytes[0];
+            storage_bytes[1] = fam_bytes[1];
+            storage_bytes[2..2 + path_len].copy_from_slice(&bytes[2..2 + path_len]);
+            Some((storage, (2 + path_len) as libc::socklen_t))
+        }
+        _ => None,
+    }
+}
+
+/// Writes a Linux `sockaddr_storage` into a Darwin `sockaddr` buffer.
+///
+/// # Safety
+/// `dst` must be writable for `*dst_len` bytes, and `dst_len` must be non-null.
+pub unsafe fn linux_to_darwin_sockaddr(
+    src: &libc::sockaddr_storage,
+    src_len: libc::socklen_t,
+    dst: *mut c_void,
+    dst_len: *mut libc::socklen_t,
+) {
+    if dst.is_null() || dst_len.is_null() {
+        return;
+    }
+    // SAFETY: Reading `src` bytes inside valid stack `sockaddr_storage`.
+    let src_bytes = unsafe {
+        std::slice::from_raw_parts(
+            (src as *const libc::sockaddr_storage).cast::<u8>(),
+            (src_len as usize).min(std::mem::size_of::<libc::sockaddr_storage>()),
+        )
+    };
+    if src_bytes.len() < 2 {
+        return;
+    }
+    let linux_fam = c_int::from(u16::from_ne_bytes([src_bytes[0], src_bytes[1]]));
+    let darwin_fam = linux_af_to_darwin(linux_fam) as u8;
+    // SAFETY: `dst_len` is valid and non-null.
+    let capacity = unsafe { *dst_len } as usize;
+    let darwin_total = match linux_fam {
+        libc::AF_INET => std::mem::size_of::<libc::sockaddr_in>(),
+        libc::AF_INET6 => std::mem::size_of::<libc::sockaddr_in6>(),
+        _ => src_bytes.len(),
+    };
+    let to_copy = capacity.min(darwin_total).min(src_bytes.len());
+    // SAFETY: Caller guarantees `dst` is writable for `capacity` bytes.
+    let dst_bytes = unsafe { std::slice::from_raw_parts_mut(dst.cast::<u8>(), to_copy) };
+    dst_bytes.copy_from_slice(&src_bytes[..to_copy]);
+    if to_copy >= 2 {
+        dst_bytes[0] = darwin_total as u8;
+        dst_bytes[1] = darwin_fam;
+    }
+    // SAFETY: Writing actual Darwin sockaddr length back.
+    unsafe { *dst_len = darwin_total as libc::socklen_t };
+}
+
+/// Darwin `socket(2)`.
+pub extern "C" fn darwin_socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int {
+    let linux_domain = darwin_af_to_linux(domain);
+    // SAFETY: Calling Linux `socket` with translated family.
+    unsafe { libc::socket(linux_domain, ty, protocol) }
+}
+
+/// Darwin `bind(2)`.
+///
+/// # Safety
+/// `addr` must point to a valid Darwin `sockaddr` of length `addrlen`.
+pub unsafe extern "C" fn darwin_bind(
+    sockfd: c_int,
+    addr: *const c_void,
+    addrlen: libc::socklen_t,
+) -> c_int {
+    // SAFETY: Caller provides readable `addr` of `addrlen` bytes.
+    let Some((linux_addr, linux_len)) = (unsafe { darwin_to_linux_sockaddr(addr, addrlen) }) else {
+        return -1;
+    };
+    // SAFETY: `linux_addr` is valid for `linux_len` bytes.
+    unsafe { libc::bind(sockfd, (&raw const linux_addr).cast(), linux_len) }
+}
+
+/// Darwin `connect(2)`.
+///
+/// # Safety
+/// `addr` must point to a valid Darwin `sockaddr` of length `addrlen`.
+pub unsafe extern "C" fn darwin_connect(
+    sockfd: c_int,
+    addr: *const c_void,
+    addrlen: libc::socklen_t,
+) -> c_int {
+    // SAFETY: Caller provides readable `addr` of `addrlen` bytes.
+    let Some((linux_addr, linux_len)) = (unsafe { darwin_to_linux_sockaddr(addr, addrlen) }) else {
+        return -1;
+    };
+    // SAFETY: `linux_addr` is valid for `linux_len` bytes.
+    unsafe { libc::connect(sockfd, (&raw const linux_addr).cast(), linux_len) }
+}
+
+/// Darwin `listen(2)`.
+pub extern "C" fn darwin_listen(sockfd: c_int, backlog: c_int) -> c_int {
+    // SAFETY: Standard POSIX `listen`.
+    unsafe { libc::listen(sockfd, backlog) }
+}
+
+/// Darwin `accept(2)`.
+///
+/// # Safety
+/// If `addr` is non-null, `addrlen` must be non-null and `addr` writable for `*addrlen` bytes.
+pub unsafe extern "C" fn darwin_accept(
+    sockfd: c_int,
+    addr: *mut c_void,
+    addrlen: *mut libc::socklen_t,
+) -> c_int {
+    if addr.is_null() || addrlen.is_null() {
+        // SAFETY: Null pointers are explicitly valid for `accept`.
+        return unsafe { libc::accept(sockfd, ptr::null_mut(), ptr::null_mut()) };
+    }
+    // SAFETY: Zeroed storage for peer address.
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut slen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // SAFETY: `storage` and `slen` are valid stack pointers.
+    let fd = unsafe { libc::accept(sockfd, (&raw mut storage).cast(), &raw mut slen) };
+    if fd >= 0 {
+        // SAFETY: Caller provides writable `addr` and `addrlen`.
+        unsafe { linux_to_darwin_sockaddr(&storage, slen, addr, addrlen) };
+    }
+    fd
+}
+
+/// Darwin `sendto(2)`.
+///
+/// # Safety
+/// `buf` must be readable for `len` bytes; `dest_addr` (if non-null) readable for `addrlen` bytes.
+pub unsafe extern "C" fn darwin_sendto(
+    sockfd: c_int,
+    buf: *const c_void,
+    len: usize,
+    flags: c_int,
+    dest_addr: *const c_void,
+    addrlen: libc::socklen_t,
+) -> isize {
+    if dest_addr.is_null() {
+        // SAFETY: Caller provides valid `buf`.
+        return unsafe { libc::sendto(sockfd, buf, len, flags, ptr::null(), 0) };
+    }
+    // SAFETY: Caller provides readable `dest_addr`.
+    let Some((linux_addr, linux_len)) = (unsafe { darwin_to_linux_sockaddr(dest_addr, addrlen) })
+    else {
+        return -1;
+    };
+    // SAFETY: Caller provides valid `buf` and `linux_addr` is valid.
+    unsafe {
+        libc::sendto(
+            sockfd,
+            buf,
+            len,
+            flags,
+            (&raw const linux_addr).cast(),
+            linux_len,
+        )
+    }
+}
+
+/// Darwin `recvfrom(2)`.
+///
+/// # Safety
+/// `buf` must be writable for `len` bytes; `src_addr` / `addrlen` valid if non-null.
+pub unsafe extern "C" fn darwin_recvfrom(
+    sockfd: c_int,
+    buf: *mut c_void,
+    len: usize,
+    flags: c_int,
+    src_addr: *mut c_void,
+    addrlen: *mut libc::socklen_t,
+) -> isize {
+    if src_addr.is_null() || addrlen.is_null() {
+        // SAFETY: Caller provides valid `buf`.
+        return unsafe {
+            libc::recvfrom(sockfd, buf, len, flags, ptr::null_mut(), ptr::null_mut())
+        };
+    }
+    // SAFETY: Zeroed stack `sockaddr_storage`.
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut slen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // SAFETY: Valid buffers.
+    let rc = unsafe {
+        libc::recvfrom(
+            sockfd,
+            buf,
+            len,
+            flags,
+            (&raw mut storage).cast(),
+            &raw mut slen,
+        )
+    };
+    if rc >= 0 {
+        // SAFETY: Caller provides writable `src_addr` and `addrlen`.
+        unsafe { linux_to_darwin_sockaddr(&storage, slen, src_addr, addrlen) };
+    }
+    rc
+}
+
+/// Darwin `getsockname(2)`.
+///
+/// # Safety
+/// `addr` and `addrlen` must be valid writable pointers.
+pub unsafe extern "C" fn darwin_getsockname(
+    sockfd: c_int,
+    addr: *mut c_void,
+    addrlen: *mut libc::socklen_t,
+) -> c_int {
+    // SAFETY: Zeroed stack `sockaddr_storage`.
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut slen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // SAFETY: Valid stack buffers.
+    let rc = unsafe { libc::getsockname(sockfd, (&raw mut storage).cast(), &raw mut slen) };
+    if rc == 0 {
+        // SAFETY: Caller provides writable `addr` and `addrlen`.
+        unsafe { linux_to_darwin_sockaddr(&storage, slen, addr, addrlen) };
+    }
+    rc
+}
+
+/// Darwin `getpeername(2)`.
+///
+/// # Safety
+/// `addr` and `addrlen` must be valid writable pointers.
+pub unsafe extern "C" fn darwin_getpeername(
+    sockfd: c_int,
+    addr: *mut c_void,
+    addrlen: *mut libc::socklen_t,
+) -> c_int {
+    // SAFETY: Zeroed stack `sockaddr_storage`.
+    let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+    let mut slen = std::mem::size_of::<libc::sockaddr_storage>() as libc::socklen_t;
+    // SAFETY: Valid stack buffers.
+    let rc = unsafe { libc::getpeername(sockfd, (&raw mut storage).cast(), &raw mut slen) };
+    if rc == 0 {
+        // SAFETY: Caller provides writable `addr` and `addrlen`.
+        unsafe { linux_to_darwin_sockaddr(&storage, slen, addr, addrlen) };
+    }
+    rc
+}
+
+fn translate_sockopt(level: c_int, optname: c_int) -> Option<(c_int, c_int)> {
+    match level {
+        DARWIN_SOL_SOCKET => {
+            let linux_opt = match optname {
+                0x0001 => libc::SO_DEBUG,
+                0x0004 => libc::SO_REUSEADDR,
+                0x0008 => libc::SO_KEEPALIVE,
+                0x0010 => libc::SO_DONTROUTE,
+                0x0020 => libc::SO_BROADCAST,
+                0x0080 => libc::SO_LINGER,
+                0x0200 => libc::SO_REUSEPORT,
+                0x1001 => libc::SO_SNDBUF,
+                0x1002 => libc::SO_RCVBUF,
+                0x1005 => libc::SO_SNDTIMEO,
+                0x1006 => libc::SO_RCVTIMEO,
+                0x1007 => libc::SO_ERROR,
+                0x1008 => libc::SO_TYPE,
+                _ => return None,
+            };
+            Some((libc::SOL_SOCKET, linux_opt))
+        }
+        libc::IPPROTO_IP => {
+            let linux_opt = match optname {
+                3 => libc::IP_TOS,
+                4 => libc::IP_TTL,
+                9 => libc::IP_MULTICAST_IF,
+                10 => libc::IP_MULTICAST_TTL,
+                11 => libc::IP_MULTICAST_LOOP,
+                12 => libc::IP_ADD_MEMBERSHIP,
+                13 => libc::IP_DROP_MEMBERSHIP,
+                _ => return None,
+            };
+            Some((libc::IPPROTO_IP, linux_opt))
+        }
+        libc::IPPROTO_IPV6 => {
+            let linux_opt = match optname {
+                12 => libc::IPV6_ADD_MEMBERSHIP,
+                13 => libc::IPV6_DROP_MEMBERSHIP,
+                27 => libc::IPV6_V6ONLY,
+                _ => return None,
+            };
+            Some((libc::IPPROTO_IPV6, linux_opt))
+        }
+        libc::IPPROTO_TCP => {
+            let linux_opt = match optname {
+                1 => libc::TCP_NODELAY,
+                _ => return None,
+            };
+            Some((libc::IPPROTO_TCP, linux_opt))
+        }
+        _ => None,
+    }
+}
+
+/// Darwin `setsockopt(2)`.
+///
+/// # Safety
+/// `optval` must be readable for `optlen` bytes.
+pub unsafe extern "C" fn darwin_setsockopt(
+    sockfd: c_int,
+    level: c_int,
+    optname: c_int,
+    optval: *const c_void,
+    optlen: libc::socklen_t,
+) -> c_int {
+    let Some((l_level, l_opt)) = translate_sockopt(level, optname) else {
+        tracing::warn!("Unsupported Darwin setsockopt level=0x{level:x} optname=0x{optname:x}");
+        return -1;
+    };
+    // SAFETY: Caller provides valid `optval` for `optlen` bytes.
+    unsafe { libc::setsockopt(sockfd, l_level, l_opt, optval, optlen) }
+}
+
+/// Darwin `getsockopt(2)`.
+///
+/// # Safety
+/// `optval` and `optlen` must be valid writable pointers.
+pub unsafe extern "C" fn darwin_getsockopt(
+    sockfd: c_int,
+    level: c_int,
+    optname: c_int,
+    optval: *mut c_void,
+    optlen: *mut libc::socklen_t,
+) -> c_int {
+    let Some((l_level, l_opt)) = translate_sockopt(level, optname) else {
+        tracing::warn!("Unsupported Darwin getsockopt level=0x{level:x} optname=0x{optname:x}");
+        return -1;
+    };
+    // SAFETY: Caller provides writable `optval` and `optlen`.
+    unsafe { libc::getsockopt(sockfd, l_level, l_opt, optval, optlen) }
+}
+
+extern "C" {
+    fn inet_pton(af: c_int, src: *const c_char, dst: *mut c_void) -> c_int;
+    fn inet_ntop(
+        af: c_int,
+        src: *const c_void,
+        dst: *mut c_char,
+        size: libc::socklen_t,
+    ) -> *const c_char;
+}
+
+/// Darwin `inet_pton(3)`.
+///
+/// # Safety
+/// `src` must be a valid C string and `dst` writable for the address family size.
+pub unsafe extern "C" fn darwin_inet_pton(
+    af: c_int,
+    src: *const c_char,
+    dst: *mut c_void,
+) -> c_int {
+    // SAFETY: Caller passes valid pointers; host glibc provides `inet_pton`.
+    unsafe { inet_pton(darwin_af_to_linux(af), src, dst) }
+}
+
+/// Darwin `inet_ntop(3)`.
+///
+/// # Safety
+/// `src` must point to a valid network address and `dst` must be writable for `size` bytes.
+pub unsafe extern "C" fn darwin_inet_ntop(
+    af: c_int,
+    src: *const c_void,
+    dst: *mut c_char,
+    size: libc::socklen_t,
+) -> *const c_char {
+    // SAFETY: Caller passes valid pointers; host glibc provides `inet_ntop`.
+    unsafe { inet_ntop(darwin_af_to_linux(af), src, dst, size) }
+}
+
+/// Darwin `getaddrinfo(3)` translating `addrinfo` field order and `sockaddr` headers.
+///
+/// # Safety
+/// Pointers must follow POSIX `getaddrinfo` preconditions.
+pub unsafe extern "C" fn darwin_getaddrinfo(
+    node: *const c_char,
+    service: *const c_char,
+    hints: *const DarwinAddrInfo,
+    res: *mut *mut DarwinAddrInfo,
+) -> c_int {
+    if res.is_null() {
+        return libc::EAI_FAIL;
+    }
+
+    let linux_hints = if hints.is_null() {
+        None
+    } else {
+        // SAFETY: Caller guarantees `hints` is readable.
+        let h = unsafe { &*hints };
+        Some(libc::addrinfo {
+            ai_flags: h.ai_flags,
+            ai_family: darwin_af_to_linux(h.ai_family),
+            ai_socktype: h.ai_socktype,
+            ai_protocol: h.ai_protocol,
+            ai_addrlen: 0,
+            ai_addr: ptr::null_mut(),
+            ai_canonname: ptr::null_mut(),
+            ai_next: ptr::null_mut(),
+        })
+    };
+
+    let mut linux_res: *mut libc::addrinfo = ptr::null_mut();
+    let hints_ptr = linux_hints
+        .as_ref()
+        .map_or(ptr::null(), |h| h as *const libc::addrinfo);
+
+    // SAFETY: Standard POSIX `getaddrinfo`.
+    let rc = unsafe { libc::getaddrinfo(node, service, hints_ptr, &raw mut linux_res) };
+    if rc != 0 {
+        return rc;
+    }
+
+    let mut head: *mut DarwinAddrInfo = ptr::null_mut();
+    let mut tail: *mut *mut DarwinAddrInfo = &raw mut head;
+    let mut cur = linux_res;
+
+    while !cur.is_null() {
+        // SAFETY: `cur` is a valid node from `libc::getaddrinfo`.
+        let node_ref = unsafe { &*cur };
+        let canon = if node_ref.ai_canonname.is_null() {
+            ptr::null_mut()
+        } else {
+            // SAFETY: Valid C string from `getaddrinfo`.
+            let cstr = unsafe { CStr::from_ptr(node_ref.ai_canonname) };
+            let bytes = cstr.to_bytes_with_nul();
+            // SAFETY: Allocates NUL-terminated buffer via `libc::malloc` freed in `darwin_freeaddrinfo`.
+            let dup = unsafe { libc::malloc(bytes.len()) }.cast::<u8>();
+            if !dup.is_null() {
+                // SAFETY: `dup` is valid for `bytes.len()` bytes.
+                unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), dup, bytes.len()) };
+            }
+            dup.cast::<c_char>()
+        };
+
+        let mut addr_len = node_ref.ai_addrlen;
+        let addr_buf = if node_ref.ai_addr.is_null() || addr_len == 0 {
+            ptr::null_mut()
+        } else {
+            // SAFETY: `ai_addr` points to `ai_addrlen` bytes.
+            let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
+            let copy_len = (addr_len as usize).min(std::mem::size_of::<libc::sockaddr_storage>());
+            // SAFETY: Copies Linux sockaddr bytes into aligned `sockaddr_storage`.
+            unsafe {
+                ptr::copy_nonoverlapping(
+                    node_ref.ai_addr.cast::<u8>(),
+                    (&raw mut storage).cast::<u8>(),
+                    copy_len,
+                );
+            }
+            // SAFETY: Allocates buffer freed in `darwin_freeaddrinfo`.
+            let out = unsafe { libc::malloc(copy_len.max(28)) };
+            if !out.is_null() {
+                let mut out_len = copy_len.max(28) as libc::socklen_t;
+                // SAFETY: `out` has `out_len` writable bytes.
+                unsafe { linux_to_darwin_sockaddr(&storage, addr_len, out, &raw mut out_len) };
+                addr_len = out_len;
+            }
+            out.cast::<libc::sockaddr>()
+        };
+
+        let boxed = Box::into_raw(Box::new(DarwinAddrInfo {
+            ai_flags: node_ref.ai_flags,
+            ai_family: linux_af_to_darwin(node_ref.ai_family),
+            ai_socktype: node_ref.ai_socktype,
+            ai_protocol: node_ref.ai_protocol,
+            ai_addrlen: addr_len,
+            ai_canonname: canon,
+            ai_addr: addr_buf,
+            ai_next: ptr::null_mut(),
+        }));
+        // SAFETY: `tail` points to `head` or previous node's `ai_next`.
+        unsafe { *tail = boxed };
+        // SAFETY: `boxed` was just allocated.
+        tail = unsafe { &raw mut (*boxed).ai_next };
+        cur = node_ref.ai_next;
+    }
+
+    // SAFETY: `linux_res` came from `libc::getaddrinfo`.
+    unsafe { libc::freeaddrinfo(linux_res) };
+    // SAFETY: Caller guarantees `res` is writable.
+    unsafe { *res = head };
+    0
+}
+
+/// Darwin `freeaddrinfo(3)` freeing nodes allocated by [`darwin_getaddrinfo`].
+///
+/// # Safety
+/// `ai` must be null or a list returned by [`darwin_getaddrinfo`].
+pub unsafe extern "C" fn darwin_freeaddrinfo(mut ai: *mut DarwinAddrInfo) {
+    while !ai.is_null() {
+        // SAFETY: `ai` was allocated via `Box::into_raw` in `darwin_getaddrinfo`.
+        let node = unsafe { Box::from_raw(ai) };
+        if !node.ai_canonname.is_null() {
+            // SAFETY: Allocated with `libc::malloc`.
+            unsafe { libc::free(node.ai_canonname.cast()) };
+        }
+        if !node.ai_addr.is_null() {
+            // SAFETY: Allocated with `libc::malloc`.
+            unsafe { libc::free(node.ai_addr.cast()) };
+        }
+        ai = node.ai_next;
+    }
+}
+
+/// Darwin `kqueue(2)` backed by Linux `epoll_create1`.
+pub extern "C" fn darwin_kqueue() -> c_int {
+    // SAFETY: Creates a new close-on-exec epoll instance.
+    unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) }
+}
+
+/// Darwin `kevent(2)` supporting `EVFILT_READ` and `EVFILT_WRITE` on Linux `epoll`.
+///
+/// # Safety
+/// `changelist` must be readable for `nchanges` entries and `eventlist` writable for `nevents` entries.
+pub unsafe extern "C" fn darwin_kevent(
+    kq: c_int,
+    changelist: *const DarwinKevent,
+    nchanges: c_int,
+    eventlist: *mut DarwinKevent,
+    nevents: c_int,
+    timeout: *const libc::timespec,
+) -> c_int {
+    if nchanges > 0 && !changelist.is_null() {
+        // SAFETY: Caller guarantees `changelist` has `nchanges` readable entries.
+        let changes = unsafe { std::slice::from_raw_parts(changelist, nchanges as usize) };
+        for ev in changes {
+            let fd = ev.ident as c_int;
+            let mut ep_events: u32 = match ev.filter {
+                DARWIN_EVFILT_READ => libc::EPOLLIN as u32,
+                DARWIN_EVFILT_WRITE => libc::EPOLLOUT as u32,
+                _ => {
+                    tracing::warn!("Unsupported kevent filter {}", ev.filter);
+                    continue;
+                }
+            };
+            if (ev.flags & DARWIN_EV_CLEAR) != 0 {
+                ep_events |= libc::EPOLLET as u32;
+            }
+            if (ev.flags & DARWIN_EV_ONESHOT) != 0 {
+                ep_events |= libc::EPOLLONESHOT as u32;
+            }
+
+            let mut ep_ev = libc::epoll_event {
+                events: ep_events,
+                u64: ev.udata as u64,
+            };
+
+            if (ev.flags & DARWIN_EV_DELETE) != 0 {
+                // SAFETY: Valid `kq` and `fd`.
+                unsafe { libc::epoll_ctl(kq, libc::EPOLL_CTL_DEL, fd, ptr::null_mut()) };
+            } else if (ev.flags & DARWIN_EV_ADD) != 0 {
+                // Try ADD, fall back to MOD if fd is already registered.
+                // SAFETY: `ep_ev` is valid on stack.
+                let rc = unsafe { libc::epoll_ctl(kq, libc::EPOLL_CTL_ADD, fd, &raw mut ep_ev) };
+                if rc != 0 {
+                    // SAFETY: Update existing interest registration.
+                    unsafe { libc::epoll_ctl(kq, libc::EPOLL_CTL_MOD, fd, &raw mut ep_ev) };
+                }
+            }
+        }
+    }
+
+    if nevents <= 0 || eventlist.is_null() {
+        return 0;
+    }
+
+    let timeout_ms: c_int = if timeout.is_null() {
+        -1
+    } else {
+        // SAFETY: Caller guarantees `timeout` is readable.
+        let ts = unsafe { &*timeout };
+        (ts.tv_sec.saturating_mul(1000) + ts.tv_nsec / 1_000_000).min(c_int::MAX as i64) as c_int
+    };
+
+    let max_events = (nevents as usize).min(256);
+    let mut ep_out = vec![libc::epoll_event { events: 0, u64: 0 }; max_events];
+    // SAFETY: `ep_out` has `max_events` capacity.
+    let n = unsafe { libc::epoll_wait(kq, ep_out.as_mut_ptr(), max_events as c_int, timeout_ms) };
+    if n < 0 {
+        return -1;
+    }
+
+    // SAFETY: Caller guarantees `eventlist` has `nevents` writable entries.
+    let out_slice = unsafe { std::slice::from_raw_parts_mut(eventlist, n as usize) };
+    for (i, ep) in ep_out[..n as usize].iter().enumerate() {
+        let mut flags = 0u16;
+        if (ep.events & (libc::EPOLLHUP as u32 | libc::EPOLLRDHUP as u32)) != 0 {
+            flags |= DARWIN_EV_EOF;
+        }
+        if (ep.events & libc::EPOLLERR as u32) != 0 {
+            flags |= DARWIN_EV_ERROR;
+        }
+        let filter = if (ep.events & libc::EPOLLOUT as u32) != 0
+            && (ep.events & libc::EPOLLIN as u32) == 0
+        {
+            DARWIN_EVFILT_WRITE
+        } else {
+            DARWIN_EVFILT_READ
+        };
+        out_slice[i] = DarwinKevent {
+            ident: 0,
+            filter,
+            flags,
+            fflags: 0,
+            data: 0,
+            udata: ep.u64 as *mut c_void,
+        };
+    }
+
+    n
+}
+
+/// Resolves a Darwin networking / kqueue symbol name to its host compatibility pointer.
+#[must_use]
+pub fn resolve_network_symbol(symbol_name: &str) -> Option<usize> {
+    let normalized = symbol_name.strip_prefix('_').unwrap_or(symbol_name);
+    let addr: usize = match normalized {
+        "socket" => darwin_socket as *const () as usize,
+        "bind" => darwin_bind as *const () as usize,
+        "connect" => darwin_connect as *const () as usize,
+        "listen" => darwin_listen as *const () as usize,
+        "accept" => darwin_accept as *const () as usize,
+        "send" => libc::send as *const () as usize,
+        "sendto" => darwin_sendto as *const () as usize,
+        "recv" => libc::recv as *const () as usize,
+        "recvfrom" => darwin_recvfrom as *const () as usize,
+        "shutdown" => libc::shutdown as *const () as usize,
+        "setsockopt" => darwin_setsockopt as *const () as usize,
+        "getsockopt" => darwin_getsockopt as *const () as usize,
+        "getsockname" => darwin_getsockname as *const () as usize,
+        "getpeername" => darwin_getpeername as *const () as usize,
+        "inet_pton" => darwin_inet_pton as *const () as usize,
+        "inet_ntop" => darwin_inet_ntop as *const () as usize,
+        "getaddrinfo" => darwin_getaddrinfo as *const () as usize,
+        "freeaddrinfo" => darwin_freeaddrinfo as *const () as usize,
+        "gai_strerror" => libc::gai_strerror as *const () as usize,
+        "poll" => libc::poll as *const () as usize,
+        "select" => libc::select as *const () as usize,
+        "kqueue" => darwin_kqueue as *const () as usize,
+        "kevent" => darwin_kevent as *const () as usize,
+        _ => return None,
+    };
+    Some(addr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn udp_loopback_roundtrip_and_sockaddr_translation() {
+        let rx = darwin_socket(DARWIN_AF_INET, libc::SOCK_DGRAM, 0);
+        let tx = darwin_socket(DARWIN_AF_INET, libc::SOCK_DGRAM, 0);
+        assert!(rx >= 0 && tx >= 0);
+
+        let one: c_int = 1;
+        // SAFETY: Valid stack integer pointer.
+        assert_eq!(
+            unsafe {
+                darwin_setsockopt(
+                    rx,
+                    DARWIN_SOL_SOCKET,
+                    0x0004, // SO_REUSEADDR
+                    (&raw const one).cast(),
+                    std::mem::size_of::<c_int>() as u32,
+                )
+            },
+            0
+        );
+
+        // Darwin sockaddr_in for 127.0.0.1:0
+        let mut darwin_addr = [0u8; 16];
+        darwin_addr[0] = 16; // sin_len
+        darwin_addr[1] = DARWIN_AF_INET as u8;
+        darwin_addr[4..8].copy_from_slice(&[127, 0, 0, 1]);
+
+        // SAFETY: Valid Darwin sockaddr_in buffer.
+        assert_eq!(
+            unsafe { darwin_bind(rx, darwin_addr.as_ptr().cast(), 16) },
+            0
+        );
+
+        let mut bound_addr = [0u8; 16];
+        let mut bound_len: libc::socklen_t = 16;
+        // SAFETY: Valid output buffer.
+        assert_eq!(
+            unsafe { darwin_getsockname(rx, bound_addr.as_mut_ptr().cast(), &raw mut bound_len) },
+            0
+        );
+        assert_eq!(bound_addr[0], 16);
+        assert_eq!(bound_addr[1], DARWIN_AF_INET as u8);
+
+        let msg = b"localsend-udp-test";
+        // SAFETY: Valid send buffer and bound loopback address.
+        let sent = unsafe {
+            darwin_sendto(
+                tx,
+                msg.as_ptr().cast(),
+                msg.len(),
+                0,
+                bound_addr.as_ptr().cast(),
+                bound_len,
+            )
+        };
+        assert_eq!(sent as usize, msg.len());
+
+        let mut recv_buf = [0u8; 64];
+        // SAFETY: Valid receive buffer.
+        let got = unsafe {
+            darwin_recvfrom(
+                rx,
+                recv_buf.as_mut_ptr().cast(),
+                recv_buf.len(),
+                0,
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+        };
+        assert_eq!(&recv_buf[..got as usize], msg);
+
+        // SAFETY: Closing valid test sockets.
+        unsafe {
+            libc::close(rx);
+            libc::close(tx);
+        }
+    }
+
+    #[test]
+    fn kqueue_detects_pipe_readiness() {
+        let mut fds = [0 as c_int; 2];
+        // SAFETY: Valid 2-element fd array.
+        assert_eq!(unsafe { libc::pipe(fds.as_mut_ptr()) }, 0);
+
+        let kq = darwin_kqueue();
+        assert!(kq >= 0);
+
+        let change = DarwinKevent {
+            ident: fds[0] as usize,
+            filter: DARWIN_EVFILT_READ,
+            flags: DARWIN_EV_ADD,
+            fflags: 0,
+            data: 0,
+            udata: 0x1234 as *mut c_void,
+        };
+        let mut out = DarwinKevent {
+            ident: 0,
+            filter: 0,
+            flags: 0,
+            fflags: 0,
+            data: 0,
+            udata: ptr::null_mut(),
+        };
+        let zero_timeout = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+
+        // Not ready yet
+        // SAFETY: Valid pointers.
+        assert_eq!(
+            unsafe {
+                darwin_kevent(
+                    kq,
+                    &raw const change,
+                    1,
+                    &raw mut out,
+                    1,
+                    &raw const zero_timeout,
+                )
+            },
+            0
+        );
+
+        // Write 1 byte -> becomes readable
+        // SAFETY: Valid pipe write fd.
+        unsafe { libc::write(fds[1], b"x".as_ptr().cast(), 1) };
+        // SAFETY: Valid output buffer.
+        let n =
+            unsafe { darwin_kevent(kq, ptr::null(), 0, &raw mut out, 1, &raw const zero_timeout) };
+        assert_eq!(n, 1);
+        assert_eq!(out.udata as usize, 0x1234);
+
+        // SAFETY: Clean up fds.
+        unsafe {
+            libc::close(kq);
+            libc::close(fds[0]);
+            libc::close(fds[1]);
+        }
+    }
 }

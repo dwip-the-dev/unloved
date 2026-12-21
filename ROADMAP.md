@@ -7,9 +7,9 @@
 | **Phase 0** | Research & Architecture | **Completed** | Documented architecture, Darwin ABI analysis, execution strategy, workspace, CI |
 | **Phase 1** | Mach-O Inspection | **Completed (Initial)** | `unloved inspect` & `unloved deps` safely parse 64-bit, Fat, and `.app` bundles with tests |
 | **Phase 2** | Minimal Executable Compatibility | **Completed** | Real `x86_64` Mach-O `hello_macos` executes via `unloved run` (`printf`/`puts` + raw Darwin `syscall`) |
-| **Phase 3** | Darwin Runtime | Planned | File, memory, thread, sync, time, networking, and errno layers with independent tests |
-| **Phase 4** | Dynamic Linking | Planned | Dylib loading, symbol resolution, relocations, chained fixups, init routines |
-| **Phase 5** | Objective-C & Foundation | Planned | Small Objective-C / Foundation macOS CLI binary executes under Unloved |
+| **Phase 3** | Darwin Runtime | **Completed (Core)** | Filesystem, `stat`, `mmap`, pthreads, `os_unfair_lock`, `sysctl`, TLV, Blocks/GCD, Mach VM/time/semaphores, BSD sockets & `kqueue` |
+| **Phase 4** | Dynamic Linking | **Completed (Core)** | `@rpath`/`@loader_path` multi-dylib loading, export trie, chained fixups & opcode binding, initializers |
+| **Phase 5** | Objective-C & Foundation | **Completed (Core)** | `objc_msgSend` asm dispatch, relative method lists, ARC/autorelease, `CoreFoundation` + `Foundation` classes |
 | **Phase 6** | Linux GUI Integration | Planned | Wayland & X11 windowing via `winit` + `wgpu` for an internal GUI guest test |
 | **Phase 7** | Flutter Compatibility | Planned | `FlutterMacOS.framework` embedder interfaces researched, implemented, and rendering |
 | **Phase 8** | LocalSend | Planned | LocalSend launches, renders UI, discovers peers, and transfers files on LAN |

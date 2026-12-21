@@ -544,7 +544,11 @@ dependencies = [
 name = "unloved-corefoundation"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "thiserror",
+ "tracing",
+ "unloved-darwin",
+ "unloved-objc",
 ]
 
 [[package]]
@@ -589,6 +593,8 @@ version = "0.1.0"
 dependencies = [
  "thiserror",
  "tracing",
+ "unloved-darwin",
+ "unloved-linker",
  "unloved-loader",
  "unloved-macho",
  "unloved-syscall",
@@ -598,7 +604,11 @@ dependencies = [
 name = "unloved-foundation"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "thiserror",
+ "tracing",
+ "unloved-corefoundation",
+ "unloved-objc",
 ]
 
 [[package]]
@@ -614,9 +624,14 @@ version = "0.1.0"
 dependencies = [
  "thiserror",
  "tracing",
+ "unloved-corefoundation",
  "unloved-darwin",
+ "unloved-foundation",
  "unloved-loader",
+ "unloved-mach",
  "unloved-macho",
+ "unloved-networking",
+ "unloved-objc",
 ]
 
 [[package]]
@@ -633,6 +648,7 @@ dependencies = [
 name = "unloved-mach"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "thiserror",
 ]
 
@@ -649,14 +665,18 @@ dependencies = [
 name = "unloved-networking"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]
 name = "unloved-objc"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]

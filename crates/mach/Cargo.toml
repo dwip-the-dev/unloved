@@ -1,6 +1,6 @@
 [package]
 name = "unloved-mach"
-description = "Mach kernel interface compatibility (ports, tasks, threads, VM) for Unloved"
+description = "Mach kernel interface compatibility (ports, tasks, threads, VM, time, semaphores) for Unloved"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,4 +10,5 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+libc.workspace = true
 thiserror.workspace = true

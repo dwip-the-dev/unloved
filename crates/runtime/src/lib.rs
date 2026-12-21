@@ -1,14 +1,14 @@
 //! Top-level runtime coordinator for Unloved.
 //!
-//! Coordinates Mach-O parsing, segment mapping, dynamic linking, and guest execution.
+//! Coordinates Mach-O parsing, multi-dylib loading, dynamic linking, and guest execution.
 
 use std::path::{Path, PathBuf};
 
 use thiserror::Error;
 use tracing::{error, info, warn};
-use unloved_execution::{execute_mapped, ExecutionError};
-use unloved_linker::{link_image, LinkerError, SymbolResolver};
-use unloved_loader::{LoaderError, MappedImage};
+use unloved_execution::{execute_linked_program, ExecutionError};
+use unloved_linker::{DynamicLinker, LinkerError};
+use unloved_loader::LoaderError;
 use unloved_macho::{parse_bytes, Architecture, MachFile, MachOError, MachOImage};
 
 /// Errors returned by the runtime coordinator.
@@ -37,21 +37,22 @@ pub enum RuntimeError {
     Execution(#[from] ExecutionError),
 }
 
-/// Loads, links, and executes a macOS Mach-O executable on Linux, returning its exit code.
+/// Loads, dynamically links (including `@rpath`/`@loader_path` guest dylibs),
+/// and executes a macOS Mach-O executable on Linux, returning its exit code.
 pub fn run_executable(path: &Path, args: &[String]) -> Result<i32, RuntimeError> {
     info!("Unloved Runtime v{}", env!("CARGO_PKG_VERSION"));
     info!("Host: {} {}", std::env::consts::OS, std::env::consts::ARCH);
 
-    let bytes = std::fs::read(path).map_err(|source| RuntimeError::Io {
+    let raw_bytes = std::fs::read(path).map_err(|source| RuntimeError::Io {
         path: path.to_path_buf(),
         source,
     })?;
 
     info!("Loading Mach-O executable: {}", path.display());
-    let mach_file = parse_bytes(&bytes)?;
+    let mach_file = parse_bytes(&raw_bytes)?;
 
-    let (image, slice_bytes): (MachOImage, &[u8]) = match mach_file {
-        MachFile::Single(img) => (*img, &bytes),
+    let (image, slice_bytes): (MachOImage, Vec<u8>) = match mach_file {
+        MachFile::Single(img) => (*img, raw_bytes),
         MachFile::Fat(fat) => {
             let slice = fat
                 .slices
@@ -60,7 +61,10 @@ pub fn run_executable(path: &Path, args: &[String]) -> Result<i32, RuntimeError>
                 .ok_or(RuntimeError::NoRunnableSlice)?;
             let start = slice.offset as usize;
             let end = start + slice.size as usize;
-            let sub = bytes.get(start..end).ok_or(RuntimeError::NoRunnableSlice)?;
+            let sub = raw_bytes
+                .get(start..end)
+                .ok_or(RuntimeError::NoRunnableSlice)?
+                .to_vec();
             (slice.image.unwrap(), sub)
         }
     };
@@ -70,35 +74,25 @@ pub fn run_executable(path: &Path, args: &[String]) -> Result<i32, RuntimeError>
         warn!("Unsupported feature: {} ({})", feat.feature, feat.reason);
     }
 
-    let mut mapped = MappedImage::load(&image, slice_bytes)?;
-    info!("Architecture validated and segments mapped");
-
-    info!(
-        "Resolving dependencies ({} declared)",
-        image.dependencies.len()
-    );
-    for dep in &image.dependencies {
-        if !dep.path.contains("libSystem") {
-            warn!("Unsupported or partial library dependency: {}", dep.path);
-        }
-    }
-
-    let resolver = SymbolResolver::new();
-    match link_image(&image, slice_bytes, &mut mapped, &resolver) {
-        Ok(summary) => {
+    let linker = DynamicLinker::new();
+    let program = match linker.load_and_link(path, image, slice_bytes) {
+        Ok(prog) => {
             info!(
-                "Dynamic linking complete ({} rebased, {} bound)",
-                summary.rebased_pointers, summary.bound_symbols
+                "Loaded {} image(s); dynamic linking complete ({} rebased, {} bound, {} initializer(s))",
+                prog.loaded_image_count(),
+                prog.summary.rebased_pointers,
+                prog.summary.bound_symbols,
+                prog.initializers().len()
             );
+            prog
         }
         Err(err) => {
             error!("Linking failed: {err}");
             return Err(err.into());
         }
-    }
+    };
 
-    mapped.finalize_protections()?;
     let exec_str = path.to_string_lossy();
-    let status = execute_mapped(&mapped, &exec_str, args)?;
+    let status = execute_linked_program(&program, &exec_str, args)?;
     Ok(status)
 }

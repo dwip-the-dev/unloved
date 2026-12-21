@@ -3,170 +3,30 @@
 //! Provides Darwin-facing `libSystem` / `libSystem.B.dylib` C-ABI symbols and
 //! flag/errno/struct translations backed by native Linux host facilities.
 
-use std::cell::Cell;
+pub mod dispatch;
+pub mod errno;
+pub mod fs;
+pub mod sync;
+pub mod sys;
+pub mod tlv;
+
 use std::ffi::{c_char, c_int, c_uint, c_void, CStr};
 use std::ptr;
 
 use thiserror::Error;
+
+pub use errno::{
+    darwin_error_ptr, linux_errno_to_darwin, set_darwin_errno, sync_darwin_errno_from_host,
+};
+pub use fs::darwin_open_flags_to_linux;
+pub use sys::set_guest_executable_path;
+pub use tlv::{darwin_tlv_get_addr, register_tlv_template, TlvDescriptor};
 
 /// Errors produced by Darwin compatibility operations.
 #[derive(Debug, Error)]
 pub enum DarwinError {
     #[error("Darwin compatibility operation is not yet implemented (Phase 3): {0}")]
     NotImplemented(&'static str),
-}
-
-// Darwin `errno` constants that differ numerically from Linux `x86_64`.
-const DARWIN_EAGAIN: c_int = 35;
-const DARWIN_EINPROGRESS: c_int = 36;
-const DARWIN_EALREADY: c_int = 37;
-const DARWIN_ENOTSOCK: c_int = 38;
-const DARWIN_EOPNOTSUPP: c_int = 45;
-const DARWIN_EADDRINUSE: c_int = 48;
-const DARWIN_ECONNREFUSED: c_int = 61;
-const DARWIN_ENAMETOOLONG: c_int = 63;
-const DARWIN_ENOTEMPTY: c_int = 66;
-const DARWIN_ENOSYS: c_int = 78;
-const DARWIN_ETIMEDOUT: c_int = 60;
-
-// Darwin `open(2)` flags (`<sys/fcntl.h>`).
-const DARWIN_O_ACCMODE: c_int = 0x0003;
-const DARWIN_O_APPEND: c_int = 0x0008;
-const DARWIN_O_NONBLOCK: c_int = 0x0004;
-const DARWIN_O_CREAT: c_int = 0x0200;
-const DARWIN_O_TRUNC: c_int = 0x0400;
-const DARWIN_O_EXCL: c_int = 0x0800;
-const DARWIN_O_CLOEXEC: c_int = 0x0100_0000;
-
-thread_local! {
-    static DARWIN_ERRNO: Cell<c_int> = const { Cell::new(0) };
-}
-
-/// Translates a Linux host `errno` value to its Darwin numerical equivalent.
-#[must_use]
-pub fn linux_errno_to_darwin(linux_err: c_int) -> c_int {
-    match linux_err {
-        libc::EAGAIN => DARWIN_EAGAIN,
-        libc::EINPROGRESS => DARWIN_EINPROGRESS,
-        libc::EALREADY => DARWIN_EALREADY,
-        libc::ENOTSOCK => DARWIN_ENOTSOCK,
-        libc::EOPNOTSUPP => DARWIN_EOPNOTSUPP,
-        libc::EADDRINUSE => DARWIN_EADDRINUSE,
-        libc::ECONNREFUSED => DARWIN_ECONNREFUSED,
-        libc::ENAMETOOLONG => DARWIN_ENAMETOOLONG,
-        libc::ENOTEMPTY => DARWIN_ENOTEMPTY,
-        libc::ENOSYS => DARWIN_ENOSYS,
-        libc::ETIMEDOUT => DARWIN_ETIMEDOUT,
-        other => other,
-    }
-}
-
-/// Updates the calling thread's Darwin `errno` from the host `errno`.
-pub fn sync_darwin_errno_from_host() -> c_int {
-    let host_err = std::io::Error::last_os_error()
-        .raw_os_error()
-        .unwrap_or(libc::EIO);
-    let darwin_err = linux_errno_to_darwin(host_err);
-    DARWIN_ERRNO.with(|cell| cell.set(darwin_err));
-    darwin_err
-}
-
-/// Translates Darwin `open` flags to Linux `open` flags.
-#[must_use]
-pub fn darwin_open_flags_to_linux(darwin_flags: c_int) -> c_int {
-    let mut linux_flags = darwin_flags & DARWIN_O_ACCMODE;
-    if (darwin_flags & DARWIN_O_APPEND) != 0 {
-        linux_flags |= libc::O_APPEND;
-    }
-    if (darwin_flags & DARWIN_O_NONBLOCK) != 0 {
-        linux_flags |= libc::O_NONBLOCK;
-    }
-    if (darwin_flags & DARWIN_O_CREAT) != 0 {
-        linux_flags |= libc::O_CREAT;
-    }
-    if (darwin_flags & DARWIN_O_TRUNC) != 0 {
-        linux_flags |= libc::O_TRUNC;
-    }
-    if (darwin_flags & DARWIN_O_EXCL) != 0 {
-        linux_flags |= libc::O_EXCL;
-    }
-    if (darwin_flags & DARWIN_O_CLOEXEC) != 0 {
-        linux_flags |= libc::O_CLOEXEC;
-    }
-    linux_flags
-}
-
-// ---- Darwin `libSystem` C-ABI thunks ----
-
-/// Darwin `__error()` returning a pointer to thread-local `errno`.
-pub extern "C" fn darwin_error_ptr() -> *mut c_int {
-    DARWIN_ERRNO.with(|cell| cell.as_ptr())
-}
-
-/// Darwin `write(2)` wrapper syncing Darwin `errno`.
-///
-/// # Safety
-/// `buf` must be valid for `count` readable bytes.
-pub unsafe extern "C" fn darwin_write(fd: c_int, buf: *const c_void, count: usize) -> isize {
-    // SAFETY: Caller provides valid `buf` for `count` bytes.
-    let rc = unsafe { libc::write(fd, buf, count) };
-    if rc < 0 {
-        sync_darwin_errno_from_host();
-    }
-    rc
-}
-
-/// Darwin `read(2)` wrapper syncing Darwin `errno`.
-///
-/// # Safety
-/// `buf` must be valid for `count` writable bytes.
-pub unsafe extern "C" fn darwin_read(fd: c_int, buf: *mut c_void, count: usize) -> isize {
-    // SAFETY: Caller provides valid `buf` for `count` bytes.
-    let rc = unsafe { libc::read(fd, buf, count) };
-    if rc < 0 {
-        sync_darwin_errno_from_host();
-    }
-    rc
-}
-
-/// Darwin `open(2)` wrapper translating Darwin `O_*` flags to Linux flags.
-///
-/// # Safety
-/// `path` must be a valid NUL-terminated C string.
-pub unsafe extern "C" fn darwin_open(path: *const c_char, flags: c_int, mode: c_uint) -> c_int {
-    let linux_flags = darwin_open_flags_to_linux(flags);
-    // SAFETY: Caller provides a valid NUL-terminated `path`.
-    let fd = unsafe { libc::open(path, linux_flags, mode as libc::mode_t) };
-    if fd < 0 {
-        sync_darwin_errno_from_host();
-    }
-    fd
-}
-
-/// Darwin `close(2)` wrapper syncing Darwin `errno`.
-pub extern "C" fn darwin_close(fd: c_int) -> c_int {
-    // SAFETY: Forwarding standard file descriptor close to host libc.
-    let rc = unsafe { libc::close(fd) };
-    if rc < 0 {
-        sync_darwin_errno_from_host();
-    }
-    rc
-}
-
-/// Darwin `lseek(2)` wrapper syncing Darwin `errno`.
-pub extern "C" fn darwin_lseek(fd: c_int, offset: i64, whence: c_int) -> i64 {
-    // SAFETY: Forwarding standard `lseek` to host libc.
-    let rc = unsafe { libc::lseek(fd, offset, whence) };
-    if rc < 0 {
-        sync_darwin_errno_from_host();
-    }
-    rc
-}
-
-/// Darwin `isatty(3)` wrapper.
-pub extern "C" fn darwin_isatty(fd: c_int) -> c_int {
-    // SAFETY: Standard POSIX `isatty`.
-    unsafe { libc::isatty(fd) }
 }
 
 /// Darwin `exit(3)` wrapper flushing stdio before exiting.
@@ -233,31 +93,26 @@ pub unsafe extern "C" fn darwin_getenv(name: *const c_char) -> *mut c_char {
     unsafe { libc::getenv(name) }
 }
 
-/// Darwin `getpid(2)` wrapper.
 pub extern "C" fn darwin_getpid() -> c_int {
     // SAFETY: Standard POSIX `getpid`.
     unsafe { libc::getpid() }
 }
 
-/// Darwin `getuid(2)` wrapper.
 pub extern "C" fn darwin_getuid() -> c_uint {
     // SAFETY: Standard POSIX `getuid`.
     unsafe { libc::getuid() }
 }
 
-/// Darwin `geteuid(2)` wrapper.
 pub extern "C" fn darwin_geteuid() -> c_uint {
     // SAFETY: Standard POSIX `geteuid`.
     unsafe { libc::geteuid() }
 }
 
-/// Darwin `usleep(3)` wrapper.
 pub extern "C" fn darwin_usleep(usec: c_uint) -> c_int {
     // SAFETY: Standard POSIX `usleep`.
     unsafe { libc::usleep(usec) }
 }
 
-/// Darwin `sleep(3)` wrapper.
 pub extern "C" fn darwin_sleep(seconds: c_uint) -> c_uint {
     // SAFETY: Standard POSIX `sleep`.
     unsafe { libc::sleep(seconds) }
@@ -268,8 +123,6 @@ pub extern "C" fn darwin_sleep(seconds: c_uint) -> c_uint {
 /// # Safety
 /// `tp` must point to a writable `libc::timespec`.
 pub unsafe extern "C" fn darwin_clock_gettime(clk_id: c_int, tp: *mut libc::timespec) -> c_int {
-    // Darwin clock IDs (`<time.h>`):
-    // CLOCK_REALTIME = 0, CLOCK_MONOTONIC_RAW = 4, CLOCK_MONOTONIC = 6, CLOCK_UPTIME_RAW = 8
     let linux_clk = match clk_id {
         0 => libc::CLOCK_REALTIME,
         4 => libc::CLOCK_MONOTONIC_RAW,
@@ -277,7 +130,7 @@ pub unsafe extern "C" fn darwin_clock_gettime(clk_id: c_int, tp: *mut libc::time
         12 => libc::CLOCK_PROCESS_CPUTIME_ID,
         16 => libc::CLOCK_THREAD_CPUTIME_ID,
         other => {
-            DARWIN_ERRNO.with(|cell| cell.set(libc::EINVAL));
+            set_darwin_errno(libc::EINVAL);
             tracing::warn!("Unsupported Darwin clock_gettime clk_id={other}");
             return -1;
         }
@@ -290,7 +143,7 @@ pub unsafe extern "C" fn darwin_clock_gettime(clk_id: c_int, tp: *mut libc::time
     rc
 }
 
-/// Darwin `dyld_stub_binder` placeholder diagnostic if a lazy pointer is left unbound.
+/// Darwin `dyld_stub_binder` diagnostic if a lazy pointer is left unbound.
 pub extern "C" fn darwin_dyld_stub_binder() -> ! {
     tracing::error!("Reached unbound lazy pointer (dyld_stub_binder)");
     // SAFETY: Abort immediately rather than continuing with corrupt state.
@@ -303,8 +156,12 @@ pub extern "C" fn darwin_dyld_stub_binder() -> ! {
 pub fn resolve_libsystem_symbol(symbol_name: &str) -> Option<usize> {
     let normalized = symbol_name.strip_prefix('_').unwrap_or(symbol_name);
 
+    if let Some(addr) = dispatch::resolve_dispatch_symbol(symbol_name) {
+        return Some(addr);
+    }
+
     let addr: usize = match normalized {
-        // Process & runtime
+        // Process, runtime, TLS
         "exit" => darwin_exit as *const () as usize,
         "_exit" => darwin_underscore_exit as *const () as usize,
         "abort" => libc::abort as *const () as usize,
@@ -312,10 +169,13 @@ pub fn resolve_libsystem_symbol(symbol_name: &str) -> Option<usize> {
         "__cxa_atexit" => darwin_cxa_atexit as *const () as usize,
         "__stack_chk_fail" => darwin_stack_chk_fail as *const () as usize,
         "__stack_chk_guard" => (&raw const DARWIN_STACK_CHK_GUARD) as usize,
+        "_Unwind_Resume" => darwin_stack_chk_fail as *const () as usize,
         "dyld_stub_binder" => darwin_dyld_stub_binder as *const () as usize,
         "__error" => darwin_error_ptr as *const () as usize,
+        "_tlv_bootstrap" | "tlv_get_addr" => darwin_tlv_get_addr as *const () as usize,
+        "_NSGetExecutablePath" => sys::darwin_ns_get_executable_path as *const () as usize,
 
-        // Stdio & formatted output (System V AMD64 variadic ABI matches Linux x86_64!)
+        // Stdio & formatted output
         "printf" => libc::printf as *const () as usize,
         "puts" => darwin_puts as *const () as usize,
         "putchar" => libc::putchar as *const () as usize,
@@ -328,13 +188,30 @@ pub fn resolve_libsystem_symbol(symbol_name: &str) -> Option<usize> {
         "fputc" => libc::fputc as *const () as usize,
         "fprintf" => libc::fprintf as *const () as usize,
 
-        // File descriptors
-        "write" => darwin_write as *const () as usize,
-        "read" => darwin_read as *const () as usize,
-        "open" => darwin_open as *const () as usize,
-        "close" => darwin_close as *const () as usize,
-        "lseek" => darwin_lseek as *const () as usize,
-        "isatty" => darwin_isatty as *const () as usize,
+        // File descriptors, stat, FS, memory mapping
+        "write" => fs::darwin_write as *const () as usize,
+        "read" => fs::darwin_read as *const () as usize,
+        "open" => fs::darwin_open as *const () as usize,
+        "close" => fs::darwin_close as *const () as usize,
+        "lseek" => fs::darwin_lseek as *const () as usize,
+        "isatty" => fs::darwin_isatty as *const () as usize,
+        "dup" => fs::darwin_dup as *const () as usize,
+        "dup2" => fs::darwin_dup2 as *const () as usize,
+        "pipe" => fs::darwin_pipe as *const () as usize,
+        "fcntl" => fs::darwin_fcntl as *const () as usize,
+        "stat" | "stat$INODE64" => fs::darwin_stat as *const () as usize,
+        "lstat" | "lstat$INODE64" => fs::darwin_lstat as *const () as usize,
+        "fstat" | "fstat$INODE64" => fs::darwin_fstat as *const () as usize,
+        "mkdir" => fs::darwin_mkdir as *const () as usize,
+        "rmdir" => fs::darwin_rmdir as *const () as usize,
+        "unlink" => fs::darwin_unlink as *const () as usize,
+        "rename" => fs::darwin_rename as *const () as usize,
+        "access" => fs::darwin_access as *const () as usize,
+        "getcwd" => fs::darwin_getcwd as *const () as usize,
+        "chdir" => fs::darwin_chdir as *const () as usize,
+        "mmap" => fs::darwin_mmap as *const () as usize,
+        "munmap" => fs::darwin_munmap as *const () as usize,
+        "mprotect" => fs::darwin_mprotect as *const () as usize,
 
         // Memory allocation
         "malloc" => libc::malloc as *const () as usize,
@@ -362,7 +239,45 @@ pub fn resolve_libsystem_symbol(symbol_name: &str) -> Option<usize> {
         "strtol" => libc::strtol as *const () as usize,
         "strtoul" => libc::strtoul as *const () as usize,
 
-        // Process, environment, time
+        // Threading & synchronization
+        "pthread_create" => libc::pthread_create as *const () as usize,
+        "pthread_join" => libc::pthread_join as *const () as usize,
+        "pthread_detach" => libc::pthread_detach as *const () as usize,
+        "pthread_self" => libc::pthread_self as *const () as usize,
+        "pthread_equal" => libc::pthread_equal as *const () as usize,
+        "pthread_mutexattr_init" => sync::darwin_pthread_mutexattr_init as *const () as usize,
+        "pthread_mutexattr_destroy" => sync::darwin_pthread_mutexattr_destroy as *const () as usize,
+        "pthread_mutexattr_settype" => sync::darwin_pthread_mutexattr_settype as *const () as usize,
+        "pthread_mutex_init" => sync::darwin_pthread_mutex_init as *const () as usize,
+        "pthread_mutex_destroy" => sync::darwin_pthread_mutex_destroy as *const () as usize,
+        "pthread_mutex_lock" => sync::darwin_pthread_mutex_lock as *const () as usize,
+        "pthread_mutex_trylock" => sync::darwin_pthread_mutex_trylock as *const () as usize,
+        "pthread_mutex_unlock" => sync::darwin_pthread_mutex_unlock as *const () as usize,
+        "pthread_cond_init" => sync::darwin_pthread_cond_init as *const () as usize,
+        "pthread_cond_destroy" => sync::darwin_pthread_cond_destroy as *const () as usize,
+        "pthread_cond_wait" => sync::darwin_pthread_cond_wait as *const () as usize,
+        "pthread_cond_timedwait" => sync::darwin_pthread_cond_timedwait as *const () as usize,
+        "pthread_cond_signal" => sync::darwin_pthread_cond_signal as *const () as usize,
+        "pthread_cond_broadcast" => sync::darwin_pthread_cond_broadcast as *const () as usize,
+        "pthread_rwlock_init" => sync::darwin_pthread_rwlock_init as *const () as usize,
+        "pthread_rwlock_rdlock" => sync::darwin_pthread_rwlock_rdlock as *const () as usize,
+        "pthread_rwlock_wrlock" => sync::darwin_pthread_rwlock_wrlock as *const () as usize,
+        "pthread_rwlock_unlock" => sync::darwin_pthread_rwlock_unlock as *const () as usize,
+        "pthread_rwlock_destroy" => sync::darwin_pthread_rwlock_destroy as *const () as usize,
+        "pthread_once" => sync::darwin_pthread_once as *const () as usize,
+        "pthread_key_create" => libc::pthread_key_create as *const () as usize,
+        "pthread_key_delete" => libc::pthread_key_delete as *const () as usize,
+        "pthread_getspecific" => libc::pthread_getspecific as *const () as usize,
+        "pthread_setspecific" => libc::pthread_setspecific as *const () as usize,
+        "sched_yield" => libc::sched_yield as *const () as usize,
+        "os_unfair_lock_lock" => sync::darwin_os_unfair_lock_lock as *const () as usize,
+        "os_unfair_lock_trylock" => sync::darwin_os_unfair_lock_trylock as *const () as usize,
+        "os_unfair_lock_unlock" => sync::darwin_os_unfair_lock_unlock as *const () as usize,
+        "os_unfair_lock_assert_owner" => {
+            sync::darwin_os_unfair_lock_assert_owner as *const () as usize
+        }
+
+        // Process, sysctl, environment, time
         "getenv" => darwin_getenv as *const () as usize,
         "getpid" => darwin_getpid as *const () as usize,
         "getuid" => darwin_getuid as *const () as usize,
@@ -371,8 +286,10 @@ pub fn resolve_libsystem_symbol(symbol_name: &str) -> Option<usize> {
         "sleep" => darwin_sleep as *const () as usize,
         "clock_gettime" => darwin_clock_gettime as *const () as usize,
         "gettimeofday" => libc::gettimeofday as *const () as usize,
+        "sysctl" => sys::darwin_sysctl as *const () as usize,
+        "sysctlbyname" => sys::darwin_sysctlbyname as *const () as usize,
 
-        // Host stdio FILE* pointers (`__stdinp`, `__stdoutp`, `__stderrp`)
+        // Host stdio FILE* pointers
         "__stdinp" => host_stdio_ptr(b"stdin\0")?,
         "__stdoutp" => host_stdio_ptr(b"stdout\0")?,
         "__stderrp" => host_stdio_ptr(b"stderr\0")?,
@@ -401,17 +318,45 @@ mod tests {
     #[test]
     fn resolves_core_libsystem_symbols() {
         assert!(resolve_libsystem_symbol("_printf").is_some());
-        assert!(resolve_libsystem_symbol("_puts").is_some());
-        assert!(resolve_libsystem_symbol("_exit").is_some());
-        assert!(resolve_libsystem_symbol("_malloc").is_some());
+        assert!(resolve_libsystem_symbol("_pthread_mutex_lock").is_some());
+        assert!(resolve_libsystem_symbol("_os_unfair_lock_lock").is_some());
+        assert!(resolve_libsystem_symbol("_sysctlbyname").is_some());
         assert!(resolve_libsystem_symbol("___stdoutp").is_some());
         assert!(resolve_libsystem_symbol("_definitely_missing_symbol").is_none());
     }
 
     #[test]
     fn translates_darwin_open_flags_and_errno() {
-        let flags = darwin_open_flags_to_linux(DARWIN_O_CREAT | DARWIN_O_TRUNC | 1);
+        let flags = darwin_open_flags_to_linux(0x0200 | 0x0400 | 1);
         assert_eq!(flags, libc::O_WRONLY | libc::O_CREAT | libc::O_TRUNC);
         assert_eq!(linux_errno_to_darwin(libc::EAGAIN), 35);
+    }
+
+    #[test]
+    fn darwin_static_mutex_and_unfair_lock_work() {
+        let mut mutex = sync::DarwinPthreadMutex {
+            sig: 0x32AA_ABA7,
+            opaque: [0; 56],
+        };
+        // SAFETY: Valid stack DarwinPthreadMutex with Darwin static magic.
+        unsafe {
+            assert_eq!(sync::darwin_pthread_mutex_lock(&raw mut mutex), 0);
+            assert_eq!(sync::darwin_pthread_mutex_unlock(&raw mut mutex), 0);
+            assert_eq!(sync::darwin_pthread_mutex_destroy(&raw mut mutex), 0);
+        }
+
+        let lock = std::sync::atomic::AtomicU32::new(0);
+        // SAFETY: Valid AtomicU32 pointer.
+        unsafe {
+            assert!(sync::darwin_os_unfair_lock_trylock(
+                (&raw const lock).cast_mut()
+            ));
+            assert!(!sync::darwin_os_unfair_lock_trylock(
+                (&raw const lock).cast_mut()
+            ));
+            sync::darwin_os_unfair_lock_unlock((&raw const lock).cast_mut());
+            sync::darwin_os_unfair_lock_lock((&raw const lock).cast_mut());
+            sync::darwin_os_unfair_lock_unlock((&raw const lock).cast_mut());
+        }
     }
 }

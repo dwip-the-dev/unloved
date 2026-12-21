@@ -1,12 +1,572 @@
 //! Foundation framework compatibility subsystem for Unloved.
 //!
-//! Status: Phase 5 (not yet implemented).
+//! Registers core Foundation Objective-C classes (`NSString`, `NSMutableString`,
+//! `NSArray`, `NSMutableArray`, `NSDictionary`, `NSMutableDictionary`,
+//! `NSData`, `NSNumber`, `NSURL`, `NSBundle`, `NSProcessInfo`, `NSFileManager`,
+//! `NSAutoreleasePool`, `NSRunLoop`) backed by toll-free CoreFoundation storage
+//! and Linux host APIs, plus `NSLog`.
+
+use std::ffi::{c_char, CStr, CString};
+use std::ptr;
+use std::sync::Once;
 
 use thiserror::Error;
+use unloved_corefoundation::{
+    cf_array_append_value, cf_array_create, cf_array_create_mutable, cf_array_get_count,
+    cf_array_get_value_at_index, cf_bundle_get_main_bundle, cf_data_create, cf_data_get_byte_ptr,
+    cf_data_get_length, cf_dictionary_create_mutable, cf_dictionary_get_count,
+    cf_dictionary_get_value, cf_dictionary_set_value, cf_payload_ref, cf_release, cf_retain,
+    cf_run_loop_get_main, cf_run_loop_run, cf_run_loop_stop, cf_string_get_length,
+    cfstring_from_str, cfstring_to_rust, CfPayload, CF_CONSTANT_STRING_CLASS_REF,
+};
+use unloved_objc::{
+    class_add_method, objc_autorelease_pool_pop, objc_autorelease_pool_push, register_native_class,
+    sel_register_name, Id, ObjcObject, Sel,
+};
 
 /// Errors produced by Foundation compatibility APIs.
 #[derive(Debug, Error)]
 pub enum FoundationError {
-    #[error("Foundation API is not yet implemented (Phase 5): {0}")]
+    #[error("Foundation API is not yet implemented: {0}")]
     NotImplemented(&'static str),
+}
+
+static INIT_FOUNDATION: Once = Once::new();
+
+/// Ensures all Foundation Objective-C classes are registered in `unloved-objc`.
+pub fn ensure_foundation_initialized() {
+    INIT_FOUNDATION.call_once(|| {
+        register_nsstring();
+        register_nsarray();
+        register_nsdictionary();
+        register_nsdata();
+        register_nsnumber();
+        register_nsurl();
+        register_nsbundle();
+        register_nsprocessinfo();
+        register_nsfilemanager();
+        register_nsautoreleasepool();
+        register_nsrunloop();
+    });
+}
+
+// ---- NSString / __NSCFString / __NSCFConstantString ----
+
+extern "C" fn nsstring_string_with_utf8(_cls: Id, _cmd: Sel, cstr: *const c_char) -> Id {
+    if cstr.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: Caller passes NUL-terminated UTF-8 string.
+    let s = unsafe { CStr::from_ptr(cstr) }.to_string_lossy();
+    cfstring_from_str(&s).cast_mut().cast()
+}
+
+extern "C" fn nsstring_init_with_utf8(_this: Id, _cmd: Sel, cstr: *const c_char) -> Id {
+    nsstring_string_with_utf8(ptr::null_mut(), ptr::null(), cstr)
+}
+
+extern "C" fn nsstring_utf8_string(this: Id, _cmd: Sel) -> *const c_char {
+    let Some(s) = cfstring_to_rust(this.cast()) else {
+        return c"".as_ptr();
+    };
+    // Intern C string buffer (or return leaked CString for lifetime safety on `UTF8String`).
+    CString::new(s)
+        .map(|cs| cs.into_raw() as *const c_char)
+        .unwrap_or_else(|_| c"".as_ptr())
+}
+
+extern "C" fn nsstring_length(this: Id, _cmd: Sel) -> usize {
+    cf_string_get_length(this.cast()).max(0) as usize
+}
+
+extern "C" fn nsstring_is_equal_to_string(this: Id, _cmd: Sel, other: Id) -> bool {
+    match (
+        cfstring_to_rust(this.cast()),
+        cfstring_to_rust(other.cast()),
+    ) {
+        (Some(a), Some(b)) => a == b,
+        _ => false,
+    }
+}
+
+extern "C" fn nsstring_string_by_appending_string(this: Id, _cmd: Sel, other: Id) -> Id {
+    let a = cfstring_to_rust(this.cast()).unwrap_or_default();
+    let b = cfstring_to_rust(other.cast()).unwrap_or_default();
+    cfstring_from_str(&(a + &b)).cast_mut().cast()
+}
+
+extern "C" fn nsstring_description(this: Id, _cmd: Sel) -> Id {
+    this
+}
+
+extern "C" fn cf_retain_imp(this: Id, _cmd: Sel) -> Id {
+    cf_retain(this.cast()).cast_mut().cast()
+}
+
+extern "C" fn cf_release_imp(this: Id, _cmd: Sel) {
+    cf_release(this.cast());
+}
+
+fn register_nsstring() {
+    let inst: &[(&str, usize)] = &[
+        (
+            "initWithUTF8String:",
+            nsstring_init_with_utf8 as *const () as usize,
+        ),
+        ("UTF8String", nsstring_utf8_string as *const () as usize),
+        ("length", nsstring_length as *const () as usize),
+        (
+            "isEqualToString:",
+            nsstring_is_equal_to_string as *const () as usize,
+        ),
+        (
+            "isEqual:",
+            nsstring_is_equal_to_string as *const () as usize,
+        ),
+        (
+            "stringByAppendingString:",
+            nsstring_string_by_appending_string as *const () as usize,
+        ),
+        ("description", nsstring_description as *const () as usize),
+        ("retain", cf_retain_imp as *const () as usize),
+        ("release", cf_release_imp as *const () as usize),
+    ];
+    let cls: &[(&str, usize)] = &[(
+        "stringWithUTF8String:",
+        nsstring_string_with_utf8 as *const () as usize,
+    )];
+
+    register_native_class("NSString", Some("NSObject"), 64, inst, cls);
+    register_native_class("NSMutableString", Some("NSString"), 64, inst, cls);
+    register_native_class("__NSCFString", Some("NSString"), 64, inst, cls);
+    register_native_class("__NSCFConstantString", Some("NSString"), 64, inst, cls);
+
+    // Wire `CF_CONSTANT_STRING_CLASS_REF` ISA & methods so `@"literal"` responds to NSString methods!
+    let const_cls_ptr = &raw mut CF_CONSTANT_STRING_CLASS_REF;
+    let ns_str_cls = unsafe { unloved_objc::objc_get_class(c"NSString".as_ptr()) };
+    // SAFETY: Setting superclass of `CF_CONSTANT_STRING_CLASS_REF` to `NSString`.
+    unsafe {
+        (*const_cls_ptr).superclass = ns_str_cls;
+    }
+    for &(name, imp) in inst {
+        let sel = sel_register_name(CString::new(name).unwrap().as_ptr());
+        class_add_method(const_cls_ptr, sel, imp, ptr::null());
+    }
+}
+
+// ---- NSArray / NSMutableArray ----
+
+extern "C" fn nsarray_empty(_cls: Id, _cmd: Sel) -> Id {
+    unsafe { cf_array_create(ptr::null(), ptr::null(), 0, ptr::null()) }
+        .cast_mut()
+        .cast()
+}
+
+extern "C" fn nsarray_mutable(_cls: Id, _cmd: Sel) -> Id {
+    cf_array_create_mutable(ptr::null(), 0, ptr::null()).cast()
+}
+
+extern "C" fn nsarray_count(this: Id, _cmd: Sel) -> usize {
+    cf_array_get_count(this.cast()).max(0) as usize
+}
+
+extern "C" fn nsarray_object_at_index(this: Id, _cmd: Sel, idx: usize) -> Id {
+    cf_array_get_value_at_index(this.cast(), idx as isize)
+        .cast_mut()
+        .cast()
+}
+
+extern "C" fn nsarray_add_object(this: Id, _cmd: Sel, obj: Id) {
+    cf_array_append_value(this.cast(), obj.cast());
+}
+
+fn register_nsarray() {
+    let inst: &[(&str, usize)] = &[
+        ("count", nsarray_count as *const () as usize),
+        (
+            "objectAtIndex:",
+            nsarray_object_at_index as *const () as usize,
+        ),
+        (
+            "objectAtIndexedSubscript:",
+            nsarray_object_at_index as *const () as usize,
+        ),
+        ("addObject:", nsarray_add_object as *const () as usize),
+        ("retain", cf_retain_imp as *const () as usize),
+        ("release", cf_release_imp as *const () as usize),
+    ];
+    let cls: &[(&str, usize)] = &[("array", nsarray_empty as *const () as usize)];
+    register_native_class("NSArray", Some("NSObject"), 64, inst, cls);
+    register_native_class(
+        "NSMutableArray",
+        Some("NSArray"),
+        64,
+        inst,
+        &[("array", nsarray_mutable as *const () as usize)],
+    );
+    register_native_class("__NSCFArray", Some("NSMutableArray"), 64, inst, cls);
+}
+
+// ---- NSDictionary / NSMutableDictionary ----
+
+extern "C" fn nsdict_mutable(_cls: Id, _cmd: Sel) -> Id {
+    cf_dictionary_create_mutable(ptr::null(), 0, ptr::null(), ptr::null()).cast()
+}
+
+extern "C" fn nsdict_count(this: Id, _cmd: Sel) -> usize {
+    cf_dictionary_get_count(this.cast()).max(0) as usize
+}
+
+extern "C" fn nsdict_object_for_key(this: Id, _cmd: Sel, key: Id) -> Id {
+    cf_dictionary_get_value(this.cast(), key.cast())
+        .cast_mut()
+        .cast()
+}
+
+extern "C" fn nsdict_set_object_for_key(this: Id, _cmd: Sel, obj: Id, key: Id) {
+    cf_dictionary_set_value(this.cast(), key.cast(), obj.cast());
+}
+
+fn register_nsdictionary() {
+    let inst: &[(&str, usize)] = &[
+        ("count", nsdict_count as *const () as usize),
+        ("objectForKey:", nsdict_object_for_key as *const () as usize),
+        (
+            "objectForKeyedSubscript:",
+            nsdict_object_for_key as *const () as usize,
+        ),
+        (
+            "setObject:forKey:",
+            nsdict_set_object_for_key as *const () as usize,
+        ),
+        ("retain", cf_retain_imp as *const () as usize),
+        ("release", cf_release_imp as *const () as usize),
+    ];
+    let cls: &[(&str, usize)] = &[("dictionary", nsdict_mutable as *const () as usize)];
+    register_native_class("NSDictionary", Some("NSObject"), 64, inst, cls);
+    register_native_class("NSMutableDictionary", Some("NSDictionary"), 64, inst, cls);
+    register_native_class(
+        "__NSCFDictionary",
+        Some("NSMutableDictionary"),
+        64,
+        inst,
+        cls,
+    );
+}
+
+// ---- NSData ----
+
+extern "C" fn nsdata_with_bytes(_cls: Id, _cmd: Sel, bytes: *const u8, len: usize) -> Id {
+    unsafe { cf_data_create(ptr::null(), bytes, len as isize) }
+        .cast_mut()
+        .cast()
+}
+
+extern "C" fn nsdata_length(this: Id, _cmd: Sel) -> usize {
+    cf_data_get_length(this.cast()).max(0) as usize
+}
+
+extern "C" fn nsdata_bytes(this: Id, _cmd: Sel) -> *const u8 {
+    cf_data_get_byte_ptr(this.cast())
+}
+
+fn register_nsdata() {
+    let inst: &[(&str, usize)] = &[
+        ("length", nsdata_length as *const () as usize),
+        ("bytes", nsdata_bytes as *const () as usize),
+        ("retain", cf_retain_imp as *const () as usize),
+        ("release", cf_release_imp as *const () as usize),
+    ];
+    let cls: &[(&str, usize)] = &[(
+        "dataWithBytes:length:",
+        nsdata_with_bytes as *const () as usize,
+    )];
+    register_native_class("NSData", Some("NSObject"), 64, inst, cls);
+    register_native_class("NSMutableData", Some("NSData"), 64, inst, cls);
+    register_native_class("__NSCFData", Some("NSMutableData"), 64, inst, cls);
+}
+
+// ---- NSNumber ----
+
+extern "C" fn nsnumber_with_int(_cls: Id, _cmd: Sel, v: i32) -> Id {
+    let n = i64::from(v);
+    unsafe { unloved_corefoundation::cf_number_create(ptr::null(), 3, (&raw const n).cast()) }
+        .cast_mut()
+        .cast()
+}
+
+extern "C" fn nsnumber_with_integer(_cls: Id, _cmd: Sel, v: isize) -> Id {
+    let n = v as i64;
+    unsafe { unloved_corefoundation::cf_number_create(ptr::null(), 4, (&raw const n).cast()) }
+        .cast_mut()
+        .cast()
+}
+
+extern "C" fn nsnumber_int_value(this: Id, _cmd: Sel) -> i32 {
+    let mut out: i32 = 0;
+    unsafe {
+        unloved_corefoundation::cf_number_get_value(this.cast(), 3, (&raw mut out).cast());
+    }
+    out
+}
+
+extern "C" fn nsnumber_integer_value(this: Id, _cmd: Sel) -> isize {
+    let mut out: i64 = 0;
+    unsafe {
+        unloved_corefoundation::cf_number_get_value(this.cast(), 4, (&raw mut out).cast());
+    }
+    out as isize
+}
+
+fn register_nsnumber() {
+    let inst: &[(&str, usize)] = &[
+        ("intValue", nsnumber_int_value as *const () as usize),
+        ("integerValue", nsnumber_integer_value as *const () as usize),
+        (
+            "longLongValue",
+            nsnumber_integer_value as *const () as usize,
+        ),
+        ("retain", cf_retain_imp as *const () as usize),
+        ("release", cf_release_imp as *const () as usize),
+    ];
+    let cls: &[(&str, usize)] = &[
+        ("numberWithInt:", nsnumber_with_int as *const () as usize),
+        (
+            "numberWithInteger:",
+            nsnumber_with_integer as *const () as usize,
+        ),
+    ];
+    register_native_class("NSNumber", Some("NSObject"), 64, inst, cls);
+    register_native_class("__NSCFNumber", Some("NSNumber"), 64, inst, cls);
+}
+
+// ---- NSURL, NSBundle, NSProcessInfo, NSFileManager, NSAutoreleasePool, NSRunLoop ----
+
+extern "C" fn nsurl_file_url_with_path(_cls: Id, _cmd: Sel, path: Id) -> Id {
+    unloved_corefoundation::cf_url_create_with_file_system_path(ptr::null(), path.cast(), 0, 0)
+        .cast_mut()
+        .cast()
+}
+
+extern "C" fn nsurl_path(this: Id, _cmd: Sel) -> Id {
+    unloved_corefoundation::cf_url_copy_file_system_path(this.cast(), 0)
+        .cast_mut()
+        .cast()
+}
+
+fn register_nsurl() {
+    register_native_class(
+        "NSURL",
+        Some("NSObject"),
+        64,
+        &[
+            ("path", nsurl_path as *const () as usize),
+            ("retain", cf_retain_imp as *const () as usize),
+            ("release", cf_release_imp as *const () as usize),
+        ],
+        &[(
+            "fileURLWithPath:",
+            nsurl_file_url_with_path as *const () as usize,
+        )],
+    );
+}
+
+extern "C" fn nsbundle_main(_cls: Id, _cmd: Sel) -> Id {
+    cf_bundle_get_main_bundle().cast_mut().cast()
+}
+
+extern "C" fn nsbundle_bundle_path(this: Id, _cmd: Sel) -> Id {
+    match unsafe { cf_payload_ref(this.cast()) } {
+        Some(CfPayload::Bundle(p)) => cfstring_from_str(&p.to_string_lossy()).cast_mut().cast(),
+        _ => cfstring_from_str(".").cast_mut().cast(),
+    }
+}
+
+fn register_nsbundle() {
+    register_native_class(
+        "NSBundle",
+        Some("NSObject"),
+        64,
+        &[("bundlePath", nsbundle_bundle_path as *const () as usize)],
+        &[("mainBundle", nsbundle_main as *const () as usize)],
+    );
+}
+
+extern "C" fn nsprocessinfo_process_info(cls: Id, _cmd: Sel) -> Id {
+    unloved_objc::objc_alloc_instance(cls.cast())
+}
+
+extern "C" fn nsprocessinfo_proc_count(_this: Id, _cmd: Sel) -> usize {
+    std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+}
+
+extern "C" fn nsprocessinfo_os_ver(_this: Id, _cmd: Sel) -> Id {
+    cfstring_from_str("macOS 14.0 (Unloved Linux)")
+        .cast_mut()
+        .cast()
+}
+
+fn register_nsprocessinfo() {
+    register_native_class(
+        "NSProcessInfo",
+        Some("NSObject"),
+        std::mem::size_of::<ObjcObject>(),
+        &[
+            (
+                "processorCount",
+                nsprocessinfo_proc_count as *const () as usize,
+            ),
+            (
+                "activeProcessorCount",
+                nsprocessinfo_proc_count as *const () as usize,
+            ),
+            (
+                "operatingSystemVersionString",
+                nsprocessinfo_os_ver as *const () as usize,
+            ),
+        ],
+        &[(
+            "processInfo",
+            nsprocessinfo_process_info as *const () as usize,
+        )],
+    );
+}
+
+extern "C" fn nsfm_default(cls: Id, _cmd: Sel) -> Id {
+    unloved_objc::objc_alloc_instance(cls.cast())
+}
+
+extern "C" fn nsfm_file_exists_at_path(_this: Id, _cmd: Sel, path: Id) -> bool {
+    let Some(p) = cfstring_to_rust(path.cast()) else {
+        return false;
+    };
+    std::path::Path::new(&p).exists()
+}
+
+fn register_nsfilemanager() {
+    register_native_class(
+        "NSFileManager",
+        Some("NSObject"),
+        std::mem::size_of::<ObjcObject>(),
+        &[(
+            "fileExistsAtPath:",
+            nsfm_file_exists_at_path as *const () as usize,
+        )],
+        &[("defaultManager", nsfm_default as *const () as usize)],
+    );
+}
+
+extern "C" fn nsautoreleasepool_init(this: Id, _cmd: Sel) -> Id {
+    objc_autorelease_pool_push();
+    this
+}
+
+extern "C" fn nsautoreleasepool_drain(_this: Id, _cmd: Sel) {
+    objc_autorelease_pool_pop(1 as *mut _);
+}
+
+fn register_nsautoreleasepool() {
+    register_native_class(
+        "NSAutoreleasePool",
+        Some("NSObject"),
+        std::mem::size_of::<ObjcObject>(),
+        &[
+            ("init", nsautoreleasepool_init as *const () as usize),
+            ("drain", nsautoreleasepool_drain as *const () as usize),
+            ("release", nsautoreleasepool_drain as *const () as usize),
+        ],
+        &[],
+    );
+}
+
+extern "C" fn nsrunloop_main(_cls: Id, _cmd: Sel) -> Id {
+    cf_run_loop_get_main().cast()
+}
+
+extern "C" fn nsrunloop_run(_this: Id, _cmd: Sel) {
+    cf_run_loop_run();
+}
+
+extern "C" fn nsrunloop_stop(this: Id, _cmd: Sel) {
+    cf_run_loop_stop(this.cast());
+}
+
+fn register_nsrunloop() {
+    register_native_class(
+        "NSRunLoop",
+        Some("NSObject"),
+        64,
+        &[
+            ("run", nsrunloop_run as *const () as usize),
+            ("stop", nsrunloop_stop as *const () as usize),
+        ],
+        &[
+            ("mainRunLoop", nsrunloop_main as *const () as usize),
+            ("currentRunLoop", nsrunloop_main as *const () as usize),
+        ],
+    );
+}
+
+/// Basic `NSLog(NSString *format, ...)` implementation printing the format string
+/// (or formatted value) to stderr.
+pub extern "C" fn foundation_nslog(format: Id) {
+    let msg = cfstring_to_rust(format.cast()).unwrap_or_else(|| "<nil>".to_string());
+    eprintln!("[NSLog] {msg}");
+}
+
+/// Resolves Foundation framework symbols (`Foundation.framework`) and ensures
+/// Foundation Objective-C classes are registered.
+#[must_use]
+pub fn resolve_foundation_symbol(symbol_name: &str) -> Option<usize> {
+    ensure_foundation_initialized();
+
+    if let Some(addr) = unloved_objc::resolve_objc_symbol(symbol_name) {
+        return Some(addr);
+    }
+    if let Some(addr) = unloved_corefoundation::resolve_corefoundation_symbol(symbol_name) {
+        return Some(addr);
+    }
+
+    let normalized = symbol_name.strip_prefix('_').unwrap_or(symbol_name);
+    let addr: usize = match normalized {
+        "NSLog" => foundation_nslog as *const () as usize,
+        _ => return None,
+    };
+    Some(addr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use unloved_objc::msg_send::unloved_objc_msgSend;
+
+    #[test]
+    fn foundation_nsstring_and_nsarray_msg_send_work() {
+        ensure_foundation_initialized();
+        let ns_str_cls = unsafe { unloved_objc::objc_get_class(c"NSString".as_ptr()) };
+        let ns_arr_cls = unsafe { unloved_objc::objc_get_class(c"NSMutableArray".as_ptr()) };
+        assert!(!ns_str_cls.is_null() && !ns_arr_cls.is_null());
+
+        let msg1: extern "C" fn(Id, Sel, *const c_char) -> Id =
+            unsafe { std::mem::transmute(unloved_objc_msgSend as *const () as usize) };
+        let msg0_id: extern "C" fn(Id, Sel) -> Id =
+            unsafe { std::mem::transmute(unloved_objc_msgSend as *const () as usize) };
+        let msg0_usize: extern "C" fn(Id, Sel) -> usize =
+            unsafe { std::mem::transmute(unloved_objc_msgSend as *const () as usize) };
+        let msg_add: extern "C" fn(Id, Sel, Id) =
+            unsafe { std::mem::transmute(unloved_objc_msgSend as *const () as usize) };
+
+        let s = msg1(
+            ns_str_cls.cast(),
+            sel_register_name(c"stringWithUTF8String:".as_ptr()),
+            c"hello-foundation".as_ptr(),
+        );
+        assert_eq!(msg0_usize(s, sel_register_name(c"length".as_ptr())), 16);
+
+        let arr = msg0_id(ns_arr_cls.cast(), sel_register_name(c"array".as_ptr()));
+        msg_add(arr, sel_register_name(c"addObject:".as_ptr()), s);
+        assert_eq!(msg0_usize(arr, sel_register_name(c"count".as_ptr())), 1);
+    }
 }

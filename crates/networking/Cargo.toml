@@ -1,6 +1,6 @@
 [package]
 name = "unloved-networking"
-description = "Networking compatibility layer for Unloved"
+description = "Darwin BSD sockets, addrinfo, multicast, and kqueue compatibility layer for Unloved"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,4 +10,6 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+libc.workspace = true
 thiserror.workspace = true
+tracing.workspace = true

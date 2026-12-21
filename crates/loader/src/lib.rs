@@ -4,6 +4,7 @@
 //! loadable segments into a contiguous virtual memory region on Linux.
 
 use std::ptr;
+use std::sync::{Arc, Mutex};
 
 use thiserror::Error;
 use tracing::debug;
@@ -43,10 +44,104 @@ pub struct MappedSegment {
     pub maxprot: u32,
 }
 
+/// A contiguous virtual memory reservation (`PROT_NONE`) used to place the main
+/// executable and all guest dylibs within one bounding range for Syscall User Dispatch.
+pub struct GuestArena {
+    base_ptr: *mut u8,
+    total_len: usize,
+    next_offset: Mutex<usize>,
+}
+
+// SAFETY: `base_ptr` is an owned `mmap` reservation synchronized via `next_offset` mutex.
+unsafe impl Send for GuestArena {}
+// SAFETY: `base_ptr` is an owned `mmap` reservation synchronized via `next_offset` mutex.
+unsafe impl Sync for GuestArena {}
+
+impl GuestArena {
+    /// Reserves `total_len` bytes of contiguous virtual address space (`PROT_NONE`).
+    pub fn reserve(total_len: usize) -> Result<Arc<Self>, LoaderError> {
+        let page_size = host_page_size();
+        let aligned = align_up(total_len.max(page_size), page_size);
+        // SAFETY: Anonymous `PROT_NONE` reservation released in `Drop`.
+        let raw = unsafe {
+            libc::mmap(
+                ptr::null_mut(),
+                aligned,
+                libc::PROT_NONE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                -1,
+                0,
+            )
+        };
+        if raw == libc::MAP_FAILED {
+            return Err(LoaderError::MmapFailed(std::io::Error::last_os_error()));
+        }
+        Ok(Arc::new(Self {
+            base_ptr: raw.cast(),
+            total_len: aligned,
+            next_offset: Mutex::new(0),
+        }))
+    }
+
+    /// Allocates a page-aligned RW sub-region inside the arena.
+    fn alloc_slice(&self, len: usize) -> Result<*mut u8, LoaderError> {
+        let page_size = host_page_size();
+        let aligned = align_up(len.max(page_size), page_size);
+        let mut cur = self
+            .next_offset
+            .lock()
+            .map_err(|_| LoaderError::InvalidImage("arena mutex poisoned".into()))?;
+        let end = cur
+            .checked_add(aligned)
+            .filter(|&e| e <= self.total_len)
+            .ok_or_else(|| LoaderError::InvalidImage("guest arena exhausted".into()))?;
+        // SAFETY: `(*cur)..end` lies inside the reserved `mmap` block.
+        let target_ptr = unsafe { self.base_ptr.add(*cur) };
+        let mapped = unsafe {
+            libc::mmap(
+                target_ptr.cast(),
+                aligned,
+                libc::PROT_READ | libc::PROT_WRITE,
+                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS | libc::MAP_FIXED,
+                -1,
+                0,
+            )
+        };
+        if mapped == libc::MAP_FAILED {
+            return Err(LoaderError::MmapFailed(std::io::Error::last_os_error()));
+        }
+        *cur = end;
+        Ok(mapped.cast())
+    }
+
+    #[must_use]
+    pub fn base_addr(&self) -> usize {
+        self.base_ptr as usize
+    }
+
+    #[must_use]
+    pub fn total_len(&self) -> usize {
+        self.total_len
+    }
+}
+
+impl Drop for GuestArena {
+    fn drop(&mut self) {
+        if !self.base_ptr.is_null() && self.total_len > 0 {
+            // SAFETY: Releases the entire reserved arena.
+            unsafe {
+                libc::munmap(self.base_ptr.cast(), self.total_len);
+            }
+        }
+    }
+}
+
 /// A mapped Mach-O executable image in host virtual memory.
 ///
-/// The underlying `mmap` allocation is automatically unmapped on [`Drop`].
+/// The underlying `mmap` allocation is automatically unmapped on [`Drop`] (or
+/// when its owning [`GuestArena`] drops).
 pub struct MappedImage {
+    arena: Option<Arc<GuestArena>>,
     base_ptr: *mut u8,
     mapped_len: usize,
     preferred_base: u64,
@@ -94,12 +189,25 @@ impl MappedImage {
         Ok(())
     }
 
-    /// Maps all loadable segments of `image` from `bytes` into writable host memory.
-    ///
-    /// Call [`MappedImage::finalize_protections`] after applying relocations and
-    /// symbol bindings so read-only / executable segments receive their final
-    /// `initprot` permissions.
+    /// Maps all loadable segments of `image` from `bytes` into standalone writable host memory.
     pub fn load(image: &MachOImage, bytes: &[u8]) -> Result<Self, LoaderError> {
+        Self::load_internal(image, bytes, None)
+    }
+
+    /// Maps all loadable segments of `image` from `bytes` into a shared [`GuestArena`].
+    pub fn load_in_arena(
+        image: &MachOImage,
+        bytes: &[u8],
+        arena: Arc<GuestArena>,
+    ) -> Result<Self, LoaderError> {
+        Self::load_internal(image, bytes, Some(arena))
+    }
+
+    fn load_internal(
+        image: &MachOImage,
+        bytes: &[u8],
+        arena: Option<Arc<GuestArena>>,
+    ) -> Result<Self, LoaderError> {
         Self::validate(image)?;
 
         let loadable: Vec<&SegmentInfo> = image
@@ -133,22 +241,26 @@ impl MappedImage {
             page_size,
         );
 
-        // SAFETY: Anonymous private RW mapping of `mapped_len` bytes, owned exclusively
-        // by `MappedImage` and released in `Drop`.
-        let raw_ptr = unsafe {
-            libc::mmap(
-                ptr::null_mut(),
-                mapped_len,
-                libc::PROT_READ | libc::PROT_WRITE,
-                libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
-                -1,
-                0,
-            )
+        let base_ptr = if let Some(ref a) = arena {
+            a.alloc_slice(mapped_len)?
+        } else {
+            // SAFETY: Anonymous private RW mapping of `mapped_len` bytes, owned exclusively
+            // by `MappedImage` and released in `Drop`.
+            let raw_ptr = unsafe {
+                libc::mmap(
+                    ptr::null_mut(),
+                    mapped_len,
+                    libc::PROT_READ | libc::PROT_WRITE,
+                    libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+                    -1,
+                    0,
+                )
+            };
+            if raw_ptr == libc::MAP_FAILED {
+                return Err(LoaderError::MmapFailed(std::io::Error::last_os_error()));
+            }
+            raw_ptr.cast::<u8>()
         };
-        if raw_ptr == libc::MAP_FAILED {
-            return Err(LoaderError::MmapFailed(std::io::Error::last_os_error()));
-        }
-        let base_ptr = raw_ptr.cast::<u8>();
         let base_addr = base_ptr as usize;
         let slide = (base_addr as i128) - (min_vmaddr as i128);
         let slide = i64::try_from(slide)
@@ -243,6 +355,7 @@ impl MappedImage {
         }
 
         Ok(Self {
+            arena,
             base_ptr,
             mapped_len,
             preferred_base: min_vmaddr,
@@ -397,8 +510,8 @@ impl MappedImage {
 
 impl Drop for MappedImage {
     fn drop(&mut self) {
-        if !self.base_ptr.is_null() && self.mapped_len > 0 {
-            // SAFETY: `base_ptr` and `mapped_len` come from a successful `mmap` in `load`.
+        if self.arena.is_none() && !self.base_ptr.is_null() && self.mapped_len > 0 {
+            // SAFETY: `base_ptr` and `mapped_len` come from a standalone `mmap` in `load`.
             unsafe {
                 libc::munmap(self.base_ptr.cast(), self.mapped_len);
             }

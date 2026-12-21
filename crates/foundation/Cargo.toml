@@ -10,4 +10,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+libc.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
+unloved-corefoundation.workspace = true
+unloved-objc.workspace = true

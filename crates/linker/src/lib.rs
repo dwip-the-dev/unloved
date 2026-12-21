@@ -1,24 +1,53 @@
 //! Dynamic-linking compatibility subsystem for Unloved.
 //!
-//! Resolves Darwin dylib imports (`LC_DYLD_CHAINED_FIXUPS`, `LC_DYLD_INFO`,
-//! `LC_DYLD_INFO_ONLY`) and binds them against Unloved's host compatibility
-//! implementations (`unloved-darwin`, etc.).
+//! Resolves Darwin dylib dependencies (`@rpath`, `@loader_path`,
+//! `@executable_path`), parses Mach-O export tries, applies `LC_DYLD_CHAINED_FIXUPS`
+//! and `LC_DYLD_INFO*` rebases/bindings, initializes Mach-O thread-local
+//! variables (`__thread_vars`), and collects image initializers.
+
+pub mod exports;
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use thiserror::Error;
-use tracing::{debug, error};
-use unloved_darwin::resolve_libsystem_symbol;
-use unloved_loader::{LoaderError, MappedImage};
-use unloved_macho::MachOImage;
+use tracing::{debug, error, info, warn};
+use unloved_corefoundation::resolve_corefoundation_symbol;
+use unloved_darwin::{darwin_tlv_get_addr, register_tlv_template, resolve_libsystem_symbol};
+use unloved_foundation::{ensure_foundation_initialized, resolve_foundation_symbol};
+use unloved_loader::{GuestArena, LoaderError, MappedImage};
+use unloved_mach::resolve_mach_symbol;
+use unloved_macho::{parse_bytes, Architecture, DependencyKind, MachFile, MachOError, MachOImage};
+use unloved_networking::resolve_network_symbol;
+use unloved_objc::{realize_guest_objc_sections, resolve_objc_symbol};
+
+use crate::exports::{parse_export_trie, read_sleb128, read_uleb128, ExportTarget};
 
 /// Errors returned by the dynamic linker subsystem.
 #[derive(Debug, Error)]
 pub enum LinkerError {
+    #[error("failed to read dylib {path}: {source}")]
+    Io {
+        path: PathBuf,
+        #[source]
+        source: std::io::Error,
+    },
+
+    #[error("failed to parse dylib Mach-O {path}: {source}")]
+    MachO {
+        path: PathBuf,
+        #[source]
+        source: MachOError,
+    },
+
+    #[error("dylib {0} does not contain an x86_64 slice")]
+    NoX86_64Slice(PathBuf),
+
     #[error("missing symbol {symbol} (from library {library})")]
     MissingSymbol { library: String, symbol: String },
 
-    #[error("unsupported library dependency: {0}")]
+    #[error("unsupported or missing library dependency: {0}")]
     UnsupportedDependency(String),
 
     #[error("malformed dyld fixup or binding metadata: {0}")]
@@ -31,12 +60,49 @@ pub enum LinkerError {
     Loader(#[from] LoaderError),
 }
 
-/// Result summary after dynamically linking a mapped image.
+/// Result summary after dynamically linking a single mapped image.
 #[derive(Debug, Clone, Default)]
 pub struct LinkSummary {
     pub rebased_pointers: usize,
     pub bound_symbols: usize,
     pub resolved_names: Vec<String>,
+}
+
+/// A fully mapped, relocated, and bound Mach-O executable plus its loaded dylibs.
+pub struct LinkedProgram {
+    arena: Arc<GuestArena>,
+    images: Vec<MappedImage>,
+    main_index: usize,
+    initializers: Vec<usize>,
+    executable_ranges: Vec<(usize, usize)>,
+    pub summary: LinkSummary,
+}
+
+impl LinkedProgram {
+    #[must_use]
+    pub fn arena_range(&self) -> (usize, usize) {
+        (self.arena.base_addr(), self.arena.total_len())
+    }
+
+    #[must_use]
+    pub fn main_image(&self) -> &MappedImage {
+        &self.images[self.main_index]
+    }
+
+    #[must_use]
+    pub fn initializers(&self) -> &[usize] {
+        &self.initializers
+    }
+
+    #[must_use]
+    pub fn executable_ranges(&self) -> &[(usize, usize)] {
+        &self.executable_ranges
+    }
+
+    #[must_use]
+    pub fn loaded_image_count(&self) -> usize {
+        self.images.len()
+    }
 }
 
 /// Symbol resolver bridging Darwin dylib dependencies to Unloved host implementations.
@@ -46,7 +112,7 @@ pub struct SymbolResolver {
 }
 
 impl SymbolResolver {
-    /// Creates a new resolver with built-in Darwin compatibility symbols.
+    /// Creates a new resolver with built-in Darwin/Mach/Networking compatibility symbols.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
@@ -57,7 +123,7 @@ impl SymbolResolver {
         self.overrides.insert(name.into(), addr);
     }
 
-    /// Resolves a Darwin symbol from the specified dependency path.
+    /// Resolves a Darwin symbol from the specified HLE-backed system library path.
     pub fn resolve(&self, library: &str, symbol: &str) -> Option<usize> {
         if let Some(&addr) = self.overrides.get(symbol) {
             return Some(addr);
@@ -67,14 +133,21 @@ impl SymbolResolver {
             return Some(addr);
         }
 
-        // Handle libSystem.B.dylib and umbrella libsystem_* sub-libraries.
-        if is_libsystem(library) {
-            return resolve_libsystem_symbol(symbol);
+        if is_hle_system_library(library) {
+            ensure_foundation_initialized();
+            return resolve_libsystem_symbol(symbol)
+                .or_else(|| resolve_mach_symbol(symbol))
+                .or_else(|| resolve_network_symbol(symbol))
+                .or_else(|| resolve_objc_symbol(symbol))
+                .or_else(|| resolve_corefoundation_symbol(symbol))
+                .or_else(|| resolve_foundation_symbol(symbol));
         }
 
-        // Fallback: allow dyld_stub_binder or core C runtime symbols even when
-        // bound against a generic ordinal.
-        if normalized == "dyld_stub_binder" {
+        if is_hle_framework(library) {
+            return resolve_foundation_symbol(symbol);
+        }
+
+        if normalized == "dyld_stub_binder" || normalized == "_tlv_bootstrap" {
             return resolve_libsystem_symbol(symbol);
         }
 
@@ -82,7 +155,7 @@ impl SymbolResolver {
     }
 }
 
-fn is_libsystem(library: &str) -> bool {
+fn is_hle_system_library(library: &str) -> bool {
     library == "self"
         || library.contains("libSystem")
         || library.contains("libsystem_")
@@ -90,7 +163,529 @@ fn is_libsystem(library: &str) -> bool {
         || library.contains("libobjc")
 }
 
-/// Applies all rebases, symbol bindings, and fixups to `mapped` using `bytes` and `image`.
+fn is_hle_framework(library: &str) -> bool {
+    library.contains("CoreFoundation.framework") || library.contains("Foundation.framework")
+}
+
+struct LoadedUnit {
+    image: MachOImage,
+    bytes: Vec<u8>,
+    mapped: MappedImage,
+    exports: HashMap<String, ExportTarget>,
+    dep_indices: Vec<Option<usize>>,
+}
+
+/// Multi-image dynamic linker implementing `dyld` dependency loading,
+/// two-level namespace symbol resolution, TLV setup, and initializers.
+pub struct DynamicLinker {
+    resolver: SymbolResolver,
+}
+
+impl Default for DynamicLinker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl DynamicLinker {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            resolver: SymbolResolver::new(),
+        }
+    }
+
+    #[must_use]
+    pub fn resolver_mut(&mut self) -> &mut SymbolResolver {
+        &mut self.resolver
+    }
+
+    /// Loads `exec_path` and all required guest dylibs, binds symbols, sets up TLVs,
+    /// finalizes segment protections, and collects bottom-up initializers.
+    pub fn load_and_link(
+        &self,
+        exec_path: &Path,
+        exec_image: MachOImage,
+        exec_bytes: Vec<u8>,
+    ) -> Result<LinkedProgram, LinkerError> {
+        let executable_dir = exec_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+
+        let arena = GuestArena::reserve(256 * 1024 * 1024)?;
+        let mut units: Vec<LoadedUnit> = Vec::new();
+        let mut by_path: HashMap<PathBuf, usize> = HashMap::new();
+        let mut post_order: Vec<usize> = Vec::new();
+
+        let main_idx = self.load_unit_recursive(
+            exec_path,
+            exec_image,
+            exec_bytes,
+            &executable_dir,
+            &[],
+            &arena,
+            &mut units,
+            &mut by_path,
+            &mut post_order,
+        )?;
+
+        let mut total_summary = LinkSummary::default();
+
+        // Bind and initialize in dependency post-order.
+        for &idx in &post_order {
+            let (image, bytes, mut mapped, dep_indices) = {
+                let unit = &mut units[idx];
+                // Temporarily swap out `mapped` isn't needed if we split borrow cleanly:
+                (
+                    unit.image.clone(),
+                    std::mem::take(&mut unit.bytes),
+                    // We'll mutate unit.mapped via index helper below.
+                    (),
+                    unit.dep_indices.clone(),
+                )
+            };
+            let _ = &mut mapped;
+
+            // Borrow `units` split via raw pointer? No, safe Rust:
+            // Collect a lookup snapshot of exports for all units first!
+            let lookup_table: Vec<UnitExportEntry> = units
+                .iter()
+                .map(|u| {
+                    (
+                        u.mapped.base_addr(),
+                        u.exports
+                            .iter()
+                            .map(|(k, v)| (k.clone(), v.clone()))
+                            .collect(),
+                        u.dep_indices.clone(),
+                    )
+                })
+                .collect();
+
+            let target_mapped = &mut units[idx].mapped;
+
+            let mut unit_summary = LinkSummary::default();
+            let ctx = GuestExportLookup {
+                tables: &lookup_table,
+                dep_indices: &dep_indices,
+                self_index: idx,
+            };
+
+            if let Some(fixups) = image.dyld_chained_fixups {
+                apply_chained_fixups_with_guest(
+                    &image,
+                    &bytes,
+                    fixups.dataoff,
+                    fixups.datasize,
+                    target_mapped,
+                    &self.resolver,
+                    Some(&ctx),
+                    &mut unit_summary,
+                )?;
+            }
+            if let Some(dyld_info) = image.dyld_info {
+                apply_dyld_info_opcodes_with_guest(
+                    &image,
+                    &bytes,
+                    &dyld_info,
+                    target_mapped,
+                    &self.resolver,
+                    Some(&ctx),
+                    &mut unit_summary,
+                )?;
+            }
+
+            setup_tlv_for_unit(&image, &bytes, target_mapped)?;
+            realize_objc_for_unit(&image, target_mapped);
+            total_summary.rebased_pointers += unit_summary.rebased_pointers;
+            total_summary.bound_symbols += unit_summary.bound_symbols;
+            total_summary
+                .resolved_names
+                .extend(unit_summary.resolved_names);
+
+            units[idx].bytes = bytes;
+        }
+
+        let mut initializers = Vec::new();
+        let mut executable_ranges = Vec::new();
+        for &idx in &post_order {
+            let unit = &units[idx];
+            collect_initializers(&unit.image, &unit.mapped, &mut initializers)?;
+            unit.mapped.finalize_protections()?;
+            executable_ranges.extend_from_slice(unit.mapped.executable_ranges());
+        }
+
+        let images = units.into_iter().map(|u| u.mapped).collect();
+        Ok(LinkedProgram {
+            arena,
+            images,
+            main_index: main_idx,
+            initializers,
+            executable_ranges,
+            summary: total_summary,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn load_unit_recursive(
+        &self,
+        unit_path: &Path,
+        image: MachOImage,
+        bytes: Vec<u8>,
+        executable_dir: &Path,
+        parent_rpaths: &[PathBuf],
+        arena: &Arc<GuestArena>,
+        units: &mut Vec<LoadedUnit>,
+        by_path: &mut HashMap<PathBuf, usize>,
+        post_order: &mut Vec<usize>,
+    ) -> Result<usize, LinkerError> {
+        let canonical = unit_path
+            .canonicalize()
+            .unwrap_or_else(|_| unit_path.to_path_buf());
+        if let Some(&existing) = by_path.get(&canonical) {
+            return Ok(existing);
+        }
+
+        let loader_dir = unit_path.parent().unwrap_or(executable_dir);
+        let mut current_rpaths: Vec<PathBuf> = image
+            .rpaths
+            .iter()
+            .map(|r| expand_dyld_variables(r, executable_dir, loader_dir))
+            .collect();
+        current_rpaths.extend_from_slice(parent_rpaths);
+
+        let mapped = MappedImage::load_in_arena(&image, &bytes, Arc::clone(arena))?;
+        let exports = extract_exports(&image, &bytes, mapped.slide())?;
+        let dep_count = image.dependencies.len();
+
+        let idx = units.len();
+        by_path.insert(canonical, idx);
+        units.push(LoadedUnit {
+            image: image.clone(),
+            bytes,
+            mapped,
+            exports,
+            dep_indices: vec![None; dep_count],
+        });
+
+        for (dep_idx, dep) in image.dependencies.iter().enumerate() {
+            if is_hle_system_library(&dep.path) || is_hle_framework(&dep.path) {
+                continue;
+            }
+            if let Some(resolved_path) =
+                resolve_dylib_path(&dep.path, executable_dir, loader_dir, &current_rpaths)
+            {
+                info!("Loading guest dylib: {}", resolved_path.display());
+                let (dep_img, dep_bytes) = read_x86_64_macho_file(&resolved_path)?;
+                let child_idx = self.load_unit_recursive(
+                    &resolved_path,
+                    dep_img,
+                    dep_bytes,
+                    executable_dir,
+                    &current_rpaths,
+                    arena,
+                    units,
+                    by_path,
+                    post_order,
+                )?;
+                units[idx].dep_indices[dep_idx] = Some(child_idx);
+            } else if dep.kind == DependencyKind::Weak {
+                debug!("Weak guest dylib {} not found; skipping", dep.path);
+            } else {
+                warn!(
+                    "Guest dependency {} not found on disk (requires HLE or framework support)",
+                    dep.path
+                );
+            }
+        }
+
+        post_order.push(idx);
+        Ok(idx)
+    }
+}
+
+type UnitExportEntry = (usize, Vec<(String, ExportTarget)>, Vec<Option<usize>>);
+
+struct GuestExportLookup<'a> {
+    tables: &'a [UnitExportEntry],
+    dep_indices: &'a [Option<usize>],
+    self_index: usize,
+}
+
+impl<'a> GuestExportLookup<'a> {
+    fn resolve(&self, lib_ordinal: i32, symbol: &str) -> Option<usize> {
+        let target_unit = if lib_ordinal <= 0 {
+            self.self_index
+        } else {
+            let dep_slot = (lib_ordinal - 1) as usize;
+            (*self.dep_indices.get(dep_slot)?)?
+        };
+        self.resolve_in_unit(target_unit, symbol, 0)
+    }
+
+    fn resolve_in_unit(&self, unit_idx: usize, symbol: &str, depth: usize) -> Option<usize> {
+        if depth > 16 {
+            return None;
+        }
+        let (base_addr, exports, unit_deps) = self.tables.get(unit_idx)?;
+        for (name, target) in exports {
+            if name == symbol {
+                return match target {
+                    ExportTarget::Address {
+                        offset,
+                        is_absolute,
+                    } => {
+                        if *is_absolute {
+                            Some(*offset as usize)
+                        } else {
+                            Some(base_addr.wrapping_add(*offset as usize))
+                        }
+                    }
+                    ExportTarget::Reexport {
+                        lib_ordinal,
+                        import_name,
+                    } => {
+                        if *lib_ordinal > 0 {
+                            if let Some(Some(next_unit)) =
+                                unit_deps.get((*lib_ordinal - 1) as usize)
+                            {
+                                return self.resolve_in_unit(*next_unit, import_name, depth + 1);
+                            }
+                        }
+                        None
+                    }
+                };
+            }
+        }
+        None
+    }
+}
+
+fn expand_dyld_variables(raw: &str, executable_dir: &Path, loader_dir: &Path) -> PathBuf {
+    if let Some(rest) = raw.strip_prefix("@executable_path/") {
+        return executable_dir.join(rest);
+    }
+    if raw == "@executable_path" {
+        return executable_dir.to_path_buf();
+    }
+    if let Some(rest) = raw.strip_prefix("@loader_path/") {
+        return loader_dir.join(rest);
+    }
+    if raw == "@loader_path" {
+        return loader_dir.to_path_buf();
+    }
+    PathBuf::from(raw)
+}
+
+fn resolve_dylib_path(
+    dep_path: &str,
+    executable_dir: &Path,
+    loader_dir: &Path,
+    rpaths: &[PathBuf],
+) -> Option<PathBuf> {
+    if let Some(rest) = dep_path.strip_prefix("@rpath/") {
+        for rpath in rpaths {
+            let candidate = rpath.join(rest);
+            if candidate.is_file() {
+                return Some(candidate);
+            }
+        }
+        // Also check common `.app/Contents/Frameworks` relative to `executable_dir`
+        let frameworks_candidate = executable_dir.join("../Frameworks").join(rest);
+        if frameworks_candidate.is_file() {
+            return Some(frameworks_candidate);
+        }
+        return None;
+    }
+
+    let expanded = expand_dyld_variables(dep_path, executable_dir, loader_dir);
+    if expanded.is_file() {
+        return Some(expanded);
+    }
+    None
+}
+
+fn read_x86_64_macho_file(path: &Path) -> Result<(MachOImage, Vec<u8>), LinkerError> {
+    let bytes = std::fs::read(path).map_err(|source| LinkerError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let parsed = parse_bytes(&bytes).map_err(|source| LinkerError::MachO {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    match parsed {
+        MachFile::Single(img) => {
+            if img.header.architecture != Architecture::X86_64 {
+                return Err(LinkerError::NoX86_64Slice(path.to_path_buf()));
+            }
+            Ok((*img, bytes))
+        }
+        MachFile::Fat(fat) => {
+            let slice = fat
+                .slices
+                .into_iter()
+                .find(|s| s.architecture == Architecture::X86_64 && s.image.is_some())
+                .ok_or_else(|| LinkerError::NoX86_64Slice(path.to_path_buf()))?;
+            let start = slice.offset as usize;
+            let end = start + slice.size as usize;
+            let sub = bytes
+                .get(start..end)
+                .ok_or_else(|| LinkerError::NoX86_64Slice(path.to_path_buf()))?
+                .to_vec();
+            Ok((slice.image.unwrap(), sub))
+        }
+    }
+}
+
+fn extract_exports(
+    image: &MachOImage,
+    bytes: &[u8],
+    slide: i64,
+) -> Result<HashMap<String, ExportTarget>, LinkerError> {
+    if let Some(span) = image.dyld_exports_trie {
+        let start = span.dataoff as usize;
+        let end = start.saturating_add(span.datasize as usize);
+        if let Some(slice) = bytes.get(start..end) {
+            return parse_export_trie(slice);
+        }
+    }
+    if let Some(info) = image.dyld_info {
+        if info.export_size > 0 {
+            let start = info.export_off as usize;
+            let end = start.saturating_add(info.export_size as usize);
+            if let Some(slice) = bytes.get(start..end) {
+                return parse_export_trie(slice);
+            }
+        }
+    }
+
+    // Fallback to defined external symbols in LC_SYMTAB.
+    let mut map = HashMap::new();
+    let base = image
+        .segments
+        .iter()
+        .find(|s| s.name != "__PAGEZERO" && s.vmsize > 0)
+        .map(|s| s.vmaddr)
+        .unwrap_or(0);
+    let _ = slide;
+    for sym in &image.symbols {
+        if sym.is_external && !sym.is_undefined && !sym.is_debug && sym.n_value >= base {
+            map.insert(
+                sym.name.clone(),
+                ExportTarget::Address {
+                    offset: sym.n_value - base,
+                    is_absolute: false,
+                },
+            );
+        }
+    }
+    Ok(map)
+}
+
+fn setup_tlv_for_unit(
+    image: &MachOImage,
+    bytes: &[u8],
+    mapped: &mut MappedImage,
+) -> Result<(), LinkerError> {
+    let mut thread_vars_sect = None;
+    let mut thread_data_sect = None;
+    let mut thread_bss_size = 0usize;
+
+    for seg in &image.segments {
+        for sec in &seg.sections {
+            match sec.sectname.as_str() {
+                "__thread_vars" => thread_vars_sect = Some(sec),
+                "__thread_data" => thread_data_sect = Some(sec),
+                "__thread_bss" => {
+                    thread_bss_size = thread_bss_size.saturating_add(sec.size as usize)
+                }
+                _ => {}
+            }
+        }
+    }
+
+    let Some(tv_sec) = thread_vars_sect else {
+        return Ok(());
+    };
+
+    let init_data = if let Some(td) = thread_data_sect {
+        let start = td.offset as usize;
+        let end = start.saturating_add(td.size as usize);
+        bytes.get(start..end).unwrap_or(&[]).to_vec()
+    } else {
+        Vec::new()
+    };
+    let total_size = init_data.len().saturating_add(thread_bss_size);
+    let tlv_key = register_tlv_template(init_data, total_size);
+    let thunk_addr = darwin_tlv_get_addr as *const () as u64;
+
+    // Each TLVDescriptor is 24 bytes: [thunk: u64, key: u64, offset: u64].
+    let desc_count = (tv_sec.size as usize) / 24;
+    for i in 0..desc_count {
+        let desc_va = tv_sec.addr.wrapping_add((i * 24) as u64);
+        mapped.write_u64_at_guest_va(desc_va, thunk_addr)?;
+        mapped.write_u64_at_guest_va(desc_va + 8, tlv_key as u64)?;
+    }
+    debug!("Initialized {desc_count} Mach-O TLV descriptors (key={tlv_key})");
+    Ok(())
+}
+
+fn realize_objc_for_unit(image: &MachOImage, mapped: &MappedImage) {
+    ensure_foundation_initialized();
+    let mut objc_sections = Vec::new();
+    for seg in &image.segments {
+        for sec in &seg.sections {
+            if matches!(
+                sec.sectname.as_str(),
+                "__objc_selrefs" | "__objc_classlist" | "__objc_catlist"
+            ) {
+                if let Some(ptr) = mapped.resolve_guest_va(sec.addr) {
+                    objc_sections.push((sec.sectname.as_str(), ptr as usize, sec.size as usize));
+                }
+            }
+        }
+    }
+    if !objc_sections.is_empty() {
+        // SAFETY: Section addresses come from validated mapped segments before `finalize_protections`.
+        unsafe { realize_guest_objc_sections(&objc_sections) };
+    }
+}
+
+fn collect_initializers(
+    image: &MachOImage,
+    mapped: &MappedImage,
+    out: &mut Vec<usize>,
+) -> Result<(), LinkerError> {
+    for seg in &image.segments {
+        for sec in &seg.sections {
+            if sec.sectname == "__mod_init_func" {
+                let count = (sec.size as usize) / 8;
+                for i in 0..count {
+                    let va = sec.addr.wrapping_add((i * 8) as u64);
+                    let fn_ptr = mapped.read_u64_at_guest_va(va)? as usize;
+                    if fn_ptr != 0 {
+                        out.push(fn_ptr);
+                    }
+                }
+            } else if sec.sectname == "__init_offsets" {
+                let count = (sec.size as usize) / 4;
+                for i in 0..count {
+                    let va = sec.addr.wrapping_add((i * 4) as u64);
+                    let raw = mapped.read_u64_at_guest_va(va)?;
+                    let offset = (raw & 0xffff_ffff) as usize;
+                    if offset != 0 {
+                        out.push(mapped.base_addr().wrapping_add(offset));
+                    }
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Applies all rebases, symbol bindings, and fixups to a single mapped image.
 pub fn link_image(
     image: &MachOImage,
     bytes: &[u8],
@@ -100,20 +695,31 @@ pub fn link_image(
     let mut summary = LinkSummary::default();
 
     if let Some(fixups) = image.dyld_chained_fixups {
-        apply_chained_fixups(
+        apply_chained_fixups_with_guest(
             image,
             bytes,
             fixups.dataoff,
             fixups.datasize,
             mapped,
             resolver,
+            None,
             &mut summary,
         )?;
     }
 
     if let Some(dyld_info) = image.dyld_info {
-        apply_dyld_info_opcodes(image, bytes, &dyld_info, mapped, resolver, &mut summary)?;
+        apply_dyld_info_opcodes_with_guest(
+            image,
+            bytes,
+            &dyld_info,
+            mapped,
+            resolver,
+            None,
+            &mut summary,
+        )?;
     }
+
+    setup_tlv_for_unit(image, bytes, mapped)?;
 
     Ok(summary)
 }
@@ -160,13 +766,15 @@ fn read_cstr(buf: &[u8], off: usize) -> Option<String> {
     Some(String::from_utf8_lossy(&rest[..nul]).into_owned())
 }
 
-fn apply_chained_fixups(
+#[allow(clippy::too_many_arguments)]
+fn apply_chained_fixups_with_guest(
     image: &MachOImage,
     bytes: &[u8],
     dataoff: u32,
     datasize: u32,
     mapped: &mut MappedImage,
     resolver: &SymbolResolver,
+    guest_exports: Option<&GuestExportLookup<'_>>,
     summary: &mut LinkSummary,
 ) -> Result<(), LinkerError> {
     let start = dataoff as usize;
@@ -275,7 +883,14 @@ fn apply_chained_fixups(
                         ))
                     })?;
                     let lib_name = dependency_name(image, imp.lib_ordinal);
-                    let resolved = resolve_import_address(lib_name, &imp.name, imp.weak, resolver)?;
+                    let resolved = resolve_import_address(
+                        lib_name,
+                        imp.lib_ordinal,
+                        &imp.name,
+                        imp.weak,
+                        resolver,
+                        guest_exports,
+                    )?;
                     let target_val =
                         (resolved as i128 + imp.addend as i128 + inline_addend as i128) as u64;
                     mapped.write_u64_at_image_offset(cur_off, target_val)?;
@@ -395,12 +1010,14 @@ fn parse_chained_imports(
 
 // ---- LC_DYLD_INFO / LC_DYLD_INFO_ONLY opcodes ----
 
-fn apply_dyld_info_opcodes(
+#[allow(clippy::too_many_arguments)]
+fn apply_dyld_info_opcodes_with_guest(
     image: &MachOImage,
     bytes: &[u8],
     info: &unloved_macho::DyldInfoSpan,
     mapped: &mut MappedImage,
     resolver: &SymbolResolver,
+    guest_exports: Option<&GuestExportLookup<'_>>,
     summary: &mut LinkSummary,
 ) -> Result<(), LinkerError> {
     if info.rebase_size > 0 {
@@ -423,52 +1040,19 @@ fn apply_dyld_info_opcodes(
             let stream = bytes.get(start..end).ok_or_else(|| {
                 LinkerError::MalformedMetadata("dyld bind opcodes out of bounds".into())
             })?;
-            run_bind_opcodes(image, stream, is_lazy, mapped, resolver, summary)?;
+            run_bind_opcodes(
+                image,
+                stream,
+                is_lazy,
+                mapped,
+                resolver,
+                guest_exports,
+                summary,
+            )?;
         }
     }
 
     Ok(())
-}
-
-fn read_uleb128(stream: &[u8], pos: &mut usize) -> Result<u64, LinkerError> {
-    let mut result = 0u64;
-    let mut shift = 0u32;
-    loop {
-        let byte = *stream
-            .get(*pos)
-            .ok_or_else(|| LinkerError::MalformedMetadata("truncated uleb128".into()))?;
-        *pos += 1;
-        result |= u64::from(byte & 0x7f) << shift;
-        if (byte & 0x80) == 0 {
-            return Ok(result);
-        }
-        shift += 7;
-        if shift >= 64 {
-            return Err(LinkerError::MalformedMetadata("uleb128 overflow".into()));
-        }
-    }
-}
-
-fn read_sleb128(stream: &[u8], pos: &mut usize) -> Result<i64, LinkerError> {
-    let mut result = 0i64;
-    let mut shift = 0u32;
-    loop {
-        let byte = *stream
-            .get(*pos)
-            .ok_or_else(|| LinkerError::MalformedMetadata("truncated sleb128".into()))?;
-        *pos += 1;
-        result |= i64::from(byte & 0x7f) << shift;
-        shift += 7;
-        if (byte & 0x80) == 0 {
-            if shift < 64 && (byte & 0x40) != 0 {
-                result |= !0i64 << shift;
-            }
-            return Ok(result);
-        }
-        if shift >= 64 {
-            return Err(LinkerError::MalformedMetadata("sleb128 overflow".into()));
-        }
-    }
 }
 
 fn run_rebase_opcodes(
@@ -489,7 +1073,7 @@ fn run_rebase_opcodes(
         let imm = u64::from(op_byte & 0x0f);
 
         match opcode {
-            0x00 => break, // REBASE_OPCODE_DONE
+            0x00 => break,
             0x10 => rebase_type = imm as u8,
             0x20 => {
                 seg_index = imm as usize;
@@ -544,7 +1128,6 @@ fn apply_rebase_at(
     summary: &mut LinkSummary,
 ) -> Result<(), LinkerError> {
     if rebase_type != 1 {
-        // REBASE_TYPE_POINTER = 1
         return Err(LinkerError::UnsupportedFormat(format!(
             "rebase type {rebase_type}"
         )));
@@ -560,12 +1143,14 @@ fn apply_rebase_at(
     Ok(())
 }
 
+#[allow(clippy::too_many_arguments)]
 fn run_bind_opcodes(
     image: &MachOImage,
     stream: &[u8],
     is_lazy: bool,
     mapped: &mut MappedImage,
     resolver: &SymbolResolver,
+    guest_exports: Option<&GuestExportLookup<'_>>,
     summary: &mut LinkSummary,
 ) -> Result<(), LinkerError> {
     let mut pos = 0usize;
@@ -584,7 +1169,6 @@ fn run_bind_opcodes(
 
         match opcode {
             0x00 => {
-                // BIND_OPCODE_DONE
                 if !is_lazy {
                     break;
                 }
@@ -603,7 +1187,7 @@ fn run_bind_opcodes(
                 symbol_name = String::from_utf8_lossy(&rest[..nul]).into_owned();
                 pos += nul + 1;
             }
-            0x50 => {} // BIND_OPCODE_SET_TYPE_IMM
+            0x50 => {}
             0x60 => addend = read_sleb128(stream, &mut pos)?,
             0x70 => {
                 seg_index = imm as usize;
@@ -621,6 +1205,7 @@ fn run_bind_opcodes(
                     addend,
                     mapped,
                     resolver,
+                    guest_exports,
                     summary,
                 )?;
                 seg_offset = seg_offset.wrapping_add(8);
@@ -636,6 +1221,7 @@ fn run_bind_opcodes(
                     addend,
                     mapped,
                     resolver,
+                    guest_exports,
                     summary,
                 )?;
                 seg_offset = seg_offset.wrapping_add(8 + read_uleb128(stream, &mut pos)?);
@@ -651,6 +1237,7 @@ fn run_bind_opcodes(
                     addend,
                     mapped,
                     resolver,
+                    guest_exports,
                     summary,
                 )?;
                 seg_offset = seg_offset.wrapping_add(8 + u64::from(imm) * 8);
@@ -669,6 +1256,7 @@ fn run_bind_opcodes(
                         addend,
                         mapped,
                         resolver,
+                        guest_exports,
                         summary,
                     )?;
                     seg_offset = seg_offset.wrapping_add(8 + skip);
@@ -696,6 +1284,7 @@ fn apply_bind_at(
     addend: i64,
     mapped: &mut MappedImage,
     resolver: &SymbolResolver,
+    guest_exports: Option<&GuestExportLookup<'_>>,
     summary: &mut LinkSummary,
 ) -> Result<(), LinkerError> {
     let seg = image.segments.get(seg_index).ok_or_else(|| {
@@ -703,7 +1292,14 @@ fn apply_bind_at(
     })?;
     let va = seg.vmaddr.wrapping_add(seg_offset);
     let lib_name = dependency_name(image, lib_ordinal);
-    let resolved = resolve_import_address(lib_name, symbol_name, weak, resolver)?;
+    let resolved = resolve_import_address(
+        lib_name,
+        lib_ordinal,
+        symbol_name,
+        weak,
+        resolver,
+        guest_exports,
+    )?;
     let val = (resolved as i128 + addend as i128) as u64;
     mapped.write_u64_at_guest_va(va, val)?;
     summary.bound_symbols += 1;
@@ -726,10 +1322,17 @@ fn dependency_name(image: &MachOImage, lib_ordinal: i32) -> &str {
 
 fn resolve_import_address(
     library: &str,
+    lib_ordinal: i32,
     symbol: &str,
     weak: bool,
     resolver: &SymbolResolver,
+    guest_exports: Option<&GuestExportLookup<'_>>,
 ) -> Result<usize, LinkerError> {
+    if let Some(guest) = guest_exports {
+        if let Some(addr) = guest.resolve(lib_ordinal, symbol) {
+            return Ok(addr);
+        }
+    }
     if let Some(addr) = resolver.resolve(library, symbol) {
         return Ok(addr);
     }
@@ -749,10 +1352,19 @@ mod tests {
     use super::*;
 
     #[test]
-    fn symbol_resolver_binds_libsystem_and_rejects_unknown() {
+    fn symbol_resolver_binds_libsystem_mach_and_network() {
         let resolver = SymbolResolver::new();
         assert!(resolver
             .resolve("/usr/lib/libSystem.B.dylib", "_printf")
+            .is_some());
+        assert!(resolver
+            .resolve("/usr/lib/libSystem.B.dylib", "_mach_absolute_time")
+            .is_some());
+        assert!(resolver
+            .resolve("/usr/lib/libSystem.B.dylib", "_kqueue")
+            .is_some());
+        assert!(resolver
+            .resolve("/usr/lib/libSystem.B.dylib", "_socket")
             .is_some());
         assert!(resolver
             .resolve(

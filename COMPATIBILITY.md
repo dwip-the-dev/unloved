@@ -5,8 +5,8 @@
 | Application | Architecture | Status | Notes |
 |---|---|---|---|
 | `hello_macos` (minimal C) | `x86_64` | Functional | Compiled with `clang --target=x86_64-apple-darwin` + `ld64.lld`; runs via `unloved run` (`printf`, `puts`, raw Darwin `syscall`) |
-| Objective-C test | `x86_64` | Not tested | Targeted in Phase 5 |
-| Foundation test | `x86_64` | Not tested | Targeted in Phase 5 |
+| Objective-C test | `x86_64` | Functional | Compiled with `clang --target=x86_64-apple-macos13.0 -fobjc-arc -fblocks`; runs via `unloved run` |
+| Foundation test | `x86_64` | Functional | Tested `NSString`, `@"..."` constant strings, `NSMutableArray`, `NSProcessInfo`, `NSLog`, `@autoreleasepool` |
 | Flutter test | `x86_64` | Not tested | Targeted in Phase 7 |
 | LocalSend | `x86_64` | Not tested | Targeted in Phase 8 (inspection ready via `unloved inspect LocalSend.app`) |
 
@@ -22,11 +22,13 @@ Status definitions: `Not tested` | `Unsupported` | `Partially working` | `Launch
 | CLI | `unloved-cli` | **Implemented (Phase 2)** | `inspect`, `deps`, `run`, `system-info`, `.app` bundle inspection |
 | Loader | `unloved-loader` | **Implemented (Phase 2)** | Segment `mmap`, BSS zeroing, `mprotect` protections, VA translation |
 | Execution | `unloved-execution` | **Implemented (Phase 2)** | Native Hybrid ABI (`LC_MAIN` invocation on `x86_64`) |
-| Syscall / Darwin | `unloved-syscall`, `unloved-darwin` | **In progress (Phase 2–3)** | Linux SUD (`PR_SET_SYSCALL_USER_DISPATCH`) + core `libSystem` C thunks |
-| Dynamic Linker | `unloved-linker` | **In progress (Phase 2/4)** | `LC_DYLD_CHAINED_FIXUPS` & `LC_DYLD_INFO_ONLY` binding (`libSystem` symbols) |
-| Mach | `unloved-mach` | Not implemented | Phase 3 |
-| Objective-C & Frameworks | `unloved-objc`, `unloved-foundation`, `unloved-corefoundation`, `unloved-coregraphics`, `unloved-appkit` | Not implemented | Phase 5–7 |
-| Window & Graphics | `unloved-window`, `unloved-graphics` | Not implemented | Phase 6–7 |
+| Syscall / Darwin | `unloved-syscall`, `unloved-darwin` | **Implemented (Core)** | Linux SUD, `stat`/`mmap`/`fcntl`, pthreads, `os_unfair_lock`, `sysctl`, TLV, Blocks/GCD |
+| Mach | `unloved-mach` | **Implemented (Core)** | Task/host/thread ports, `mach_timebase_info`/`mach_absolute_time`, `vm_allocate`/`vm_protect`, semaphores |
+| Networking | `unloved-networking` | **Implemented (Core)** | `sockaddr`/`addrinfo`/`setsockopt` translation, UDP/TCP sockets, `kqueue`/`kevent` (`epoll`) |
+| Dynamic Linker | `unloved-linker` | **Implemented (Core)** | Multi-dylib `@rpath`/`@loader_path` loader, export trie, chained fixups, opcode binding, initializers |
+| Objective-C | `unloved-objc` | **Implemented (Core)** | `objc_msgSend`/`Super2` asm, class realization, relative method lists, ARC, autorelease pools |
+| CoreFoundation & Foundation | `unloved-corefoundation`, `unloved-foundation` | **Implemented (Core)** | Toll-free `CFString`/`NSString`, `CFArray`/`NSArray`, `CFDictionary`/`NSDictionary`, `CFData`/`NSData`, `CFNumber`/`NSNumber`, `CFURL`/`NSURL`, `CFBundle`/`NSBundle`, `CFRunLoop`/`NSRunLoop` |
+| Graphics / AppKit | `unloved-coregraphics`, `unloved-appkit`, `unloved-window`, `unloved-graphics` | Not implemented | Phase 6–7 |
 
 ## Known Limitations
 

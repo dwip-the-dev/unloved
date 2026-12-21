@@ -1,6 +1,6 @@
 [package]
 name = "unloved-linker"
-description = "Dynamic-linking compatibility subsystem (dyld fixups and symbol resolution) for Unloved"
+description = "Dynamic-linking compatibility subsystem (dyld fixups, export tries, multi-dylib resolution) for Unloved"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -12,6 +12,11 @@ workspace = true
 [dependencies]
 thiserror.workspace = true
 tracing.workspace = true
+unloved-corefoundation.workspace = true
 unloved-darwin.workspace = true
+unloved-foundation.workspace = true
 unloved-loader.workspace = true
+unloved-mach.workspace = true
 unloved-macho.workspace = true
+unloved-networking.workspace = true
+unloved-objc.workspace = true

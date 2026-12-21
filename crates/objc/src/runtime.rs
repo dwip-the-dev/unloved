@@ -1,0 +1,1102 @@
+//! Objective-C runtime registry, selector interning, class realization,
+//! reference counting, and autorelease pools.
+
+use std::collections::HashMap;
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
+use std::ptr;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{OnceLock, RwLock};
+
+use crate::abi::{
+    CategoryEntry, ClassRo, IvarEntry, IvarList, MethodEntry, MethodList, ObjcClass, ObjcObject,
+    ObjcSuper, RelativeMethodEntry, FAST_DATA_MASK, METHOD_LIST_RELATIVE_FLAG, OBJC_TAG_MASK,
+};
+use crate::msg_send::{unloved_objc_msgSend, unloved_objc_msgSendSuper2};
+
+pub type Sel = *const c_char;
+pub type Id = *mut ObjcObject;
+pub type Imp = usize;
+
+#[unsafe(no_mangle)]
+pub static mut OBJC_EMPTY_CACHE: [usize; 2] = [0, 0];
+
+#[unsafe(no_mangle)]
+pub static mut OBJC_EMPTY_VTABLE: usize = 0;
+
+struct ClassMeta {
+    name: String,
+    instance_size: usize,
+    methods: HashMap<usize, Imp>,
+    superclass: usize,
+    metaclass: usize,
+}
+
+struct ObjcRegistry {
+    selectors: HashMap<String, usize>,
+    classes_by_name: HashMap<String, usize>,
+    classes: HashMap<usize, ClassMeta>,
+    refcounts: HashMap<usize, usize>,
+    ns_object_class: usize,
+    ns_object_meta: usize,
+}
+
+impl ObjcRegistry {
+    fn new() -> Self {
+        let mut reg = Self {
+            selectors: HashMap::new(),
+            classes_by_name: HashMap::new(),
+            classes: HashMap::new(),
+            refcounts: HashMap::new(),
+            ns_object_class: 0,
+            ns_object_meta: 0,
+        };
+        reg.init_root_nsobject();
+        reg
+    }
+
+    fn intern_selector(&mut self, name: &str) -> usize {
+        if let Some(&ptr) = self.selectors.get(name) {
+            return ptr;
+        }
+        let cstr = CString::new(name).unwrap_or_else(|_| CString::new("").unwrap());
+        let ptr = cstr.into_raw() as usize;
+        self.selectors.insert(name.to_string(), ptr);
+        ptr
+    }
+
+    fn init_root_nsobject(&mut self) {
+        let meta = Box::into_raw(Box::new(ObjcClass {
+            isa: ptr::null_mut(),
+            superclass: ptr::null_mut(),
+            cache_buckets: (&raw mut OBJC_EMPTY_CACHE).cast(),
+            cache_mask: 0,
+            cache_occupied: 0,
+            bits: 0,
+        }));
+        let cls = Box::into_raw(Box::new(ObjcClass {
+            isa: meta,
+            superclass: ptr::null_mut(),
+            cache_buckets: (&raw mut OBJC_EMPTY_CACHE).cast(),
+            cache_mask: 0,
+            cache_occupied: 0,
+            bits: 0,
+        }));
+        // SAFETY: Setting self-isa on root metaclass and superclass on metaclass -> NSObject.
+        unsafe {
+            (*meta).isa = meta;
+            (*meta).superclass = cls;
+        }
+        let meta_addr = meta as usize;
+        let cls_addr = cls as usize;
+
+        let mut cls_methods = HashMap::new();
+        cls_methods.insert(
+            self.intern_selector("init"),
+            nsobject_init as *const () as usize,
+        );
+        cls_methods.insert(
+            self.intern_selector("retain"),
+            objc_retain_imp as *const () as usize,
+        );
+        cls_methods.insert(
+            self.intern_selector("release"),
+            objc_release_imp as *const () as usize,
+        );
+        cls_methods.insert(
+            self.intern_selector("autorelease"),
+            objc_autorelease_imp as *const () as usize,
+        );
+        cls_methods.insert(
+            self.intern_selector("dealloc"),
+            nsobject_dealloc as *const () as usize,
+        );
+        cls_methods.insert(
+            self.intern_selector("class"),
+            nsobject_class as *const () as usize,
+        );
+        cls_methods.insert(
+            self.intern_selector("superclass"),
+            nsobject_superclass as *const () as usize,
+        );
+        cls_methods.insert(
+            self.intern_selector("isKindOfClass:"),
+            nsobject_is_kind_of_class as *const () as usize,
+        );
+        cls_methods.insert(
+            self.intern_selector("respondsToSelector:"),
+            nsobject_responds_to_selector as *const () as usize,
+        );
+        cls_methods.insert(
+            self.intern_selector("self"),
+            nsobject_self as *const () as usize,
+        );
+        cls_methods.insert(
+            self.intern_selector("hash"),
+            nsobject_hash as *const () as usize,
+        );
+        cls_methods.insert(
+            self.intern_selector("isEqual:"),
+            nsobject_is_equal as *const () as usize,
+        );
+
+        let mut meta_methods = HashMap::new();
+        meta_methods.insert(
+            self.intern_selector("alloc"),
+            nsobject_alloc as *const () as usize,
+        );
+        meta_methods.insert(
+            self.intern_selector("allocWithZone:"),
+            nsobject_alloc_with_zone as *const () as usize,
+        );
+        meta_methods.insert(
+            self.intern_selector("new"),
+            nsobject_new as *const () as usize,
+        );
+        meta_methods.insert(
+            self.intern_selector("initialize"),
+            nsobject_noop as *const () as usize,
+        );
+        meta_methods.insert(
+            self.intern_selector("load"),
+            nsobject_noop as *const () as usize,
+        );
+        meta_methods.insert(
+            self.intern_selector("class"),
+            nsobject_self as *const () as usize,
+        );
+        meta_methods.insert(
+            self.intern_selector("superclass"),
+            nsobject_class_superclass as *const () as usize,
+        );
+        meta_methods.insert(
+            self.intern_selector("instancesRespondToSelector:"),
+            nsobject_instances_respond_to_selector as *const () as usize,
+        );
+
+        self.classes.insert(
+            cls_addr,
+            ClassMeta {
+                name: "NSObject".to_string(),
+                instance_size: std::mem::size_of::<ObjcObject>(),
+                methods: cls_methods,
+                superclass: 0,
+                metaclass: meta_addr,
+            },
+        );
+        self.classes.insert(
+            meta_addr,
+            ClassMeta {
+                name: "NSObject".to_string(),
+                instance_size: std::mem::size_of::<ObjcClass>(),
+                methods: meta_methods,
+                superclass: cls_addr,
+                metaclass: meta_addr,
+            },
+        );
+        self.classes_by_name
+            .insert("NSObject".to_string(), cls_addr);
+        self.ns_object_class = cls_addr;
+        self.ns_object_meta = meta_addr;
+    }
+
+    fn lookup_imp(&self, cls_addr: usize, sel_ptr: usize) -> Option<Imp> {
+        let mut cur = cls_addr;
+        let mut depth = 0;
+        while cur != 0 && depth < 64 {
+            if let Some(meta) = self.classes.get(&cur) {
+                if let Some(&imp) = meta.methods.get(&sel_ptr) {
+                    return Some(imp);
+                }
+                cur = meta.superclass;
+            } else {
+                // SAFETY: Fallback to raw `ObjcClass.superclass` pointer for guest classes.
+                let raw = unsafe { &*(cur as *const ObjcClass) };
+                cur = raw.superclass as usize;
+            }
+            depth += 1;
+        }
+        None
+    }
+}
+
+fn registry() -> &'static RwLock<ObjcRegistry> {
+    static REG: OnceLock<RwLock<ObjcRegistry>> = OnceLock::new();
+    REG.get_or_init(|| RwLock::new(ObjcRegistry::new()))
+}
+
+// ---- Autorelease Pool (per-thread stack of released objects) ----
+
+thread_local! {
+    static AUTORELEASE_POOLS: std::cell::RefCell<Vec<Vec<Id>>> =
+        const { std::cell::RefCell::new(Vec::new()) };
+}
+
+pub extern "C" fn objc_autorelease_pool_push() -> *mut c_void {
+    AUTORELEASE_POOLS.with(|cell| {
+        let mut stack = cell.borrow_mut();
+        stack.push(Vec::new());
+        stack.len() as *mut c_void
+    })
+}
+
+pub extern "C" fn objc_autorelease_pool_pop(token: *mut c_void) {
+    let target_len = token as usize;
+    let to_release = AUTORELEASE_POOLS.with(|cell| {
+        let mut stack = cell.borrow_mut();
+        let mut items = Vec::new();
+        while stack.len() >= target_len && !stack.is_empty() {
+            if let Some(frame) = stack.pop() {
+                items.extend(frame);
+            }
+        }
+        items
+    });
+    for obj in to_release {
+        objc_release(obj);
+    }
+}
+
+// ---- Core NSObject & ARC IMPs ----
+
+extern "C" fn nsobject_noop(_self: Id, _cmd: Sel) {}
+extern "C" fn nsobject_init(this: Id, _cmd: Sel) -> Id {
+    this
+}
+extern "C" fn nsobject_self(this: Id, _cmd: Sel) -> Id {
+    this
+}
+
+extern "C" fn nsobject_alloc(cls: *mut ObjcClass, _cmd: Sel) -> Id {
+    objc_alloc_instance(cls)
+}
+
+extern "C" fn nsobject_alloc_with_zone(cls: *mut ObjcClass, _cmd: Sel, _zone: *mut c_void) -> Id {
+    objc_alloc_instance(cls)
+}
+
+extern "C" fn nsobject_new(cls: *mut ObjcClass, _cmd: Sel) -> Id {
+    let obj = objc_alloc_instance(cls);
+    if obj.is_null() {
+        return ptr::null_mut();
+    }
+    let init_sel = sel_register_name(c"init".as_ptr());
+    let imp = unloved_objc_resolve_imp(obj, init_sel);
+    if imp != 0 {
+        // SAFETY: `imp` is resolved `init(id, SEL) -> id`.
+        let init_fn: extern "C" fn(Id, Sel) -> Id = unsafe { std::mem::transmute(imp) };
+        return init_fn(obj, init_sel);
+    }
+    obj
+}
+
+extern "C" fn nsobject_dealloc(obj: Id, _cmd: Sel) {
+    if obj.is_null() || is_tagged_pointer(obj as usize) {
+        return;
+    }
+    if let Ok(mut reg) = registry().write() {
+        reg.refcounts.remove(&(obj as usize));
+    }
+    // SAFETY: Instances allocated by `objc_alloc_instance` use `libc::calloc`.
+    unsafe { libc::free(obj.cast()) };
+}
+
+extern "C" fn nsobject_class(obj: Id, _cmd: Sel) -> *mut ObjcClass {
+    object_get_class(obj)
+}
+
+extern "C" fn nsobject_superclass(obj: Id, _cmd: Sel) -> *mut ObjcClass {
+    let cls = object_get_class(obj);
+    class_get_superclass(cls)
+}
+
+extern "C" fn nsobject_class_superclass(cls: *mut ObjcClass, _cmd: Sel) -> *mut ObjcClass {
+    class_get_superclass(cls)
+}
+
+extern "C" fn nsobject_is_kind_of_class(obj: Id, _cmd: Sel, target: *mut ObjcClass) -> bool {
+    if obj.is_null() || target.is_null() {
+        return false;
+    }
+    let mut cur = object_get_class(obj);
+    let mut depth = 0;
+    while !cur.is_null() && depth < 64 {
+        if cur == target {
+            return true;
+        }
+        cur = class_get_superclass(cur);
+        depth += 1;
+    }
+    false
+}
+
+extern "C" fn nsobject_responds_to_selector(obj: Id, _cmd: Sel, sel: Sel) -> bool {
+    let cls = object_get_class(obj);
+    if cls.is_null() || sel.is_null() {
+        return false;
+    }
+    registry()
+        .read()
+        .ok()
+        .and_then(|reg| reg.lookup_imp(cls as usize, sel as usize))
+        .is_some()
+}
+
+extern "C" fn nsobject_instances_respond_to_selector(
+    cls: *mut ObjcClass,
+    _cmd: Sel,
+    sel: Sel,
+) -> bool {
+    if cls.is_null() || sel.is_null() {
+        return false;
+    }
+    registry()
+        .read()
+        .ok()
+        .and_then(|reg| reg.lookup_imp(cls as usize, sel as usize))
+        .is_some()
+}
+
+extern "C" fn nsobject_hash(obj: Id, _cmd: Sel) -> usize {
+    obj as usize
+}
+
+extern "C" fn nsobject_is_equal(obj: Id, _cmd: Sel, other: Id) -> bool {
+    obj == other
+}
+
+extern "C" fn objc_retain_imp(obj: Id, _cmd: Sel) -> Id {
+    objc_retain(obj)
+}
+
+extern "C" fn objc_release_imp(obj: Id, _cmd: Sel) {
+    objc_release(obj);
+}
+
+extern "C" fn objc_autorelease_imp(obj: Id, _cmd: Sel) -> Id {
+    objc_autorelease(obj)
+}
+
+// ---- Public Objective-C Runtime API ----
+
+#[inline]
+fn is_tagged_pointer(ptr_val: usize) -> bool {
+    (ptr_val & OBJC_TAG_MASK) != 0 || (ptr_val >> 63) != 0
+}
+
+/// Allocates a zero-initialized instance of `cls`.
+pub extern "C" fn objc_alloc_instance(cls: *mut ObjcClass) -> Id {
+    if cls.is_null() {
+        return ptr::null_mut();
+    }
+    let size = registry()
+        .read()
+        .ok()
+        .and_then(|reg| reg.classes.get(&(cls as usize)).map(|c| c.instance_size))
+        .unwrap_or(std::mem::size_of::<ObjcObject>())
+        .max(std::mem::size_of::<ObjcObject>());
+    // SAFETY: Allocates zeroed instance memory freed in `nsobject_dealloc`.
+    let raw = unsafe { libc::calloc(1, size) }.cast::<ObjcObject>();
+    if raw.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: `raw` is non-null and at least `size_of::<ObjcObject>()`.
+    unsafe { (*raw).isa = cls };
+    if let Ok(mut reg) = registry().write() {
+        reg.refcounts.insert(raw as usize, 1);
+    }
+    raw
+}
+
+pub extern "C" fn objc_retain(obj: Id) -> Id {
+    if obj.is_null() || is_tagged_pointer(obj as usize) {
+        return obj;
+    }
+    if let Ok(mut reg) = registry().write() {
+        if let Some(rc) = reg.refcounts.get_mut(&(obj as usize)) {
+            *rc = rc.saturating_add(1);
+        }
+    }
+    obj
+}
+
+pub extern "C" fn objc_release(obj: Id) {
+    if obj.is_null() || is_tagged_pointer(obj as usize) {
+        return;
+    }
+    let should_dealloc = {
+        let Ok(mut reg) = registry().write() else {
+            return;
+        };
+        if let Some(rc) = reg.refcounts.get_mut(&(obj as usize)) {
+            if *rc <= 1 {
+                reg.refcounts.remove(&(obj as usize));
+                true
+            } else {
+                *rc -= 1;
+                false
+            }
+        } else {
+            false
+        }
+    };
+    if should_dealloc {
+        let dealloc_sel = sel_register_name(c"dealloc".as_ptr());
+        let imp = unloved_objc_resolve_imp(obj, dealloc_sel);
+        if imp != 0 {
+            // SAFETY: Resolved `dealloc` IMP.
+            let dealloc_fn: extern "C" fn(Id, Sel) = unsafe { std::mem::transmute(imp) };
+            dealloc_fn(obj, dealloc_sel);
+        }
+    }
+}
+
+pub extern "C" fn objc_autorelease(obj: Id) -> Id {
+    if obj.is_null() || is_tagged_pointer(obj as usize) {
+        return obj;
+    }
+    AUTORELEASE_POOLS.with(|cell| {
+        if let Some(top) = cell.borrow_mut().last_mut() {
+            top.push(obj);
+        }
+    });
+    obj
+}
+
+pub extern "C" fn objc_autorelease_return_value(obj: Id) -> Id {
+    objc_autorelease(obj)
+}
+
+pub extern "C" fn objc_retain_autoreleased_return_value(obj: Id) -> Id {
+    objc_retain(obj)
+}
+
+/// # Safety
+/// `location` must be a valid writable pointer to an `Id`.
+pub unsafe extern "C" fn objc_store_strong(location: *mut Id, obj: Id) {
+    if location.is_null() {
+        return;
+    }
+    // SAFETY: Caller guarantees `location` is valid.
+    let prev = unsafe { *location };
+    if prev == obj {
+        return;
+    }
+    objc_retain(obj);
+    // SAFETY: Store retained object before releasing old value.
+    unsafe { *location = obj };
+    objc_release(prev);
+}
+
+/// # Safety
+/// `name` must be a valid NUL-terminated C string.
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn sel_register_name(name: *const c_char) -> Sel {
+    if name.is_null() {
+        return ptr::null();
+    }
+    // SAFETY: Caller provides valid NUL-terminated selector name.
+    let s = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+    let Ok(mut reg) = registry().write() else {
+        return ptr::null();
+    };
+    reg.intern_selector(&s) as Sel
+}
+
+/// # Safety
+/// `sel` must be a valid registered selector.
+pub unsafe extern "C" fn sel_get_name(sel: Sel) -> *const c_char {
+    if sel.is_null() {
+        return c"<null selector>".as_ptr();
+    }
+    sel
+}
+
+/// # Safety
+/// `name` must be a valid C string.
+pub unsafe extern "C" fn objc_get_class(name: *const c_char) -> *mut ObjcClass {
+    if name.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: Caller provides valid NUL-terminated class name.
+    let s = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+    registry()
+        .read()
+        .ok()
+        .and_then(|reg| reg.classes_by_name.get(s.as_ref()).copied())
+        .unwrap_or(0) as *mut ObjcClass
+}
+
+/// # Safety
+/// `name` must be a valid C string.
+pub unsafe extern "C" fn objc_get_meta_class(name: *const c_char) -> *mut ObjcClass {
+    // SAFETY: Same contract as `objc_get_class`.
+    let cls = unsafe { objc_get_class(name) };
+    if cls.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: `cls` is a valid class pointer.
+    unsafe { (*cls).isa }
+}
+
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn object_get_class(obj: Id) -> *mut ObjcClass {
+    if obj.is_null() {
+        return ptr::null_mut();
+    }
+    if is_tagged_pointer(obj as usize) {
+        return registry()
+            .read()
+            .map(|r| r.ns_object_class as *mut ObjcClass)
+            .unwrap_or(ptr::null_mut());
+    }
+    // SAFETY: `obj` is non-null and not a tagged pointer.
+    unsafe { (*obj).isa }
+}
+
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn class_get_superclass(cls: *mut ObjcClass) -> *mut ObjcClass {
+    if cls.is_null() {
+        return ptr::null_mut();
+    }
+    if let Ok(reg) = registry().read() {
+        if let Some(meta) = reg.classes.get(&(cls as usize)) {
+            return meta.superclass as *mut ObjcClass;
+        }
+    }
+    // SAFETY: `cls` is non-null.
+    unsafe { (*cls).superclass }
+}
+
+pub extern "C" fn class_get_name(cls: *mut ObjcClass) -> *const c_char {
+    if cls.is_null() {
+        return c"nil".as_ptr();
+    }
+    if let Ok(mut reg) = registry().write() {
+        if let Some(name) = reg.classes.get(&(cls as usize)).map(|m| m.name.clone()) {
+            return reg.intern_selector(&name) as *const c_char;
+        }
+    }
+    c"UnknownClass".as_ptr()
+}
+
+/// Registers a new class pair dynamically (or from Rust framework crates like `Foundation`).
+pub fn register_native_class(
+    name: &str,
+    superclass_name: Option<&str>,
+    instance_size: usize,
+    instance_methods: &[(&str, Imp)],
+    class_methods: &[(&str, Imp)],
+) -> *mut ObjcClass {
+    let mut reg = registry().write().expect("objc registry lock poisoned");
+    if let Some(&existing) = reg.classes_by_name.get(name) {
+        for &(m_name, imp) in instance_methods {
+            let sel = reg.intern_selector(m_name);
+            if let Some(c) = reg.classes.get_mut(&existing) {
+                c.methods.insert(sel, imp);
+            }
+        }
+        let meta_addr = reg.classes.get(&existing).map(|c| c.metaclass).unwrap_or(0);
+        if meta_addr != 0 {
+            for &(m_name, imp) in class_methods {
+                let sel = reg.intern_selector(m_name);
+                if let Some(m) = reg.classes.get_mut(&meta_addr) {
+                    m.methods.insert(sel, imp);
+                }
+            }
+        }
+        return existing as *mut ObjcClass;
+    }
+
+    let super_addr = superclass_name
+        .and_then(|s| reg.classes_by_name.get(s).copied())
+        .unwrap_or(reg.ns_object_class);
+    let super_meta_addr = reg
+        .classes
+        .get(&super_addr)
+        .map(|c| c.metaclass)
+        .unwrap_or(reg.ns_object_meta);
+
+    let meta = Box::into_raw(Box::new(ObjcClass {
+        isa: reg.ns_object_meta as *mut ObjcClass,
+        superclass: super_meta_addr as *mut ObjcClass,
+        cache_buckets: (&raw mut OBJC_EMPTY_CACHE).cast(),
+        cache_mask: 0,
+        cache_occupied: 0,
+        bits: 0,
+    }));
+    let cls = Box::into_raw(Box::new(ObjcClass {
+        isa: meta,
+        superclass: super_addr as *mut ObjcClass,
+        cache_buckets: (&raw mut OBJC_EMPTY_CACHE).cast(),
+        cache_mask: 0,
+        cache_occupied: 0,
+        bits: 0,
+    }));
+
+    let mut inst_map = HashMap::new();
+    for &(m_name, imp) in instance_methods {
+        let sel = reg.intern_selector(m_name);
+        inst_map.insert(sel, imp);
+    }
+    let mut cls_map = HashMap::new();
+    for &(m_name, imp) in class_methods {
+        let sel = reg.intern_selector(m_name);
+        cls_map.insert(sel, imp);
+    }
+
+    let cls_addr = cls as usize;
+    let meta_addr = meta as usize;
+
+    reg.classes.insert(
+        cls_addr,
+        ClassMeta {
+            name: name.to_string(),
+            instance_size: instance_size.max(std::mem::size_of::<ObjcObject>()),
+            methods: inst_map,
+            superclass: super_addr,
+            metaclass: meta_addr,
+        },
+    );
+    let ns_meta = reg.ns_object_meta;
+    reg.classes.insert(
+        meta_addr,
+        ClassMeta {
+            name: name.to_string(),
+            instance_size: std::mem::size_of::<ObjcClass>(),
+            methods: cls_map,
+            superclass: super_meta_addr,
+            metaclass: ns_meta,
+        },
+    );
+    reg.classes_by_name.insert(name.to_string(), cls_addr);
+    cls
+}
+
+/// Dynamic `objc_allocateClassPair(superclass, name, extraBytes)`.
+///
+/// # Safety
+/// `name` must be a valid NUL-terminated C string.
+pub unsafe extern "C" fn objc_allocate_class_pair(
+    superclass: *mut ObjcClass,
+    name: *const c_char,
+    extra_bytes: usize,
+) -> *mut ObjcClass {
+    if name.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: Caller passes valid C string.
+    let name_str = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+    let super_name = if superclass.is_null() {
+        None
+    } else {
+        registry().read().ok().and_then(|r| {
+            r.classes
+                .get(&(superclass as usize))
+                .map(|c| c.name.clone())
+        })
+    };
+    let base_size = if superclass.is_null() {
+        std::mem::size_of::<ObjcObject>()
+    } else {
+        registry()
+            .read()
+            .ok()
+            .and_then(|r| {
+                r.classes
+                    .get(&(superclass as usize))
+                    .map(|c| c.instance_size)
+            })
+            .unwrap_or(std::mem::size_of::<ObjcObject>())
+    };
+    register_native_class(
+        &name_str,
+        super_name.as_deref(),
+        base_size + extra_bytes,
+        &[],
+        &[],
+    )
+}
+
+pub extern "C" fn objc_register_class_pair(_cls: *mut ObjcClass) {}
+
+/// Adds or replaces a method implementation on `cls`.
+pub extern "C" fn class_add_method(
+    cls: *mut ObjcClass,
+    sel: Sel,
+    imp: Imp,
+    _types: *const c_char,
+) -> bool {
+    if cls.is_null() || sel.is_null() {
+        return false;
+    }
+    let Ok(mut reg) = registry().write() else {
+        return false;
+    };
+    if let Some(meta) = reg.classes.get_mut(&(cls as usize)) {
+        meta.methods.insert(sel as usize, imp);
+        return true;
+    }
+    false
+}
+
+/// Realizes Objective-C metadata sections (`__objc_selrefs`, `__objc_classlist`,
+/// `__objc_catlist`) inside a newly mapped & bound guest Mach-O image.
+///
+/// # Safety
+/// Section virtual addresses must belong to a valid mapped image.
+pub unsafe fn realize_guest_objc_sections(sections: &[(&str, usize, usize)]) {
+    for &(sectname, addr, size) in sections {
+        match sectname {
+            "__objc_selrefs" => unsafe { realize_selrefs(addr, size) },
+            "__objc_classlist" => unsafe { realize_classlist(addr, size) },
+            "__objc_catlist" => unsafe { realize_catlist(addr, size) },
+            _ => {}
+        }
+    }
+}
+
+unsafe fn realize_selrefs(addr: usize, size: usize) {
+    let count = size / 8;
+    let ptr = addr as *mut *const c_char;
+    for i in 0..count {
+        // SAFETY: `addr..addr+size` is mapped `__objc_selrefs` pointer array.
+        let cur = unsafe { *ptr.add(i) };
+        if !cur.is_null() {
+            let canonical = sel_register_name(cur);
+            // SAFETY: Updates slot in place with canonical interned `SEL`.
+            unsafe { *ptr.add(i) = canonical };
+        }
+    }
+}
+
+unsafe fn realize_classlist(addr: usize, size: usize) {
+    let count = size / 8;
+    let ptr = addr as *const *mut ObjcClass;
+    for i in 0..count {
+        // SAFETY: `addr..addr+size` is mapped `__objc_classlist` pointer array.
+        let cls = unsafe { *ptr.add(i) };
+        if !cls.is_null() {
+            unsafe { realize_single_guest_class(cls) };
+        }
+    }
+}
+
+unsafe fn realize_single_guest_class(cls: *mut ObjcClass) {
+    // SAFETY: Caller passes valid guest `objc_class` pointer from `__objc_classlist`.
+    let cls_ref = unsafe { &mut *cls };
+    let ro_ptr = (cls_ref.bits & FAST_DATA_MASK) as *const ClassRo;
+    if ro_ptr.is_null() {
+        return;
+    }
+    // SAFETY: `ro_ptr` points to guest `class_ro_t`.
+    let ro = unsafe { &*ro_ptr };
+    let name = if ro.name.is_null() {
+        "UnnamedGuestClass".to_string()
+    } else {
+        // SAFETY: Guest class name C string.
+        unsafe { CStr::from_ptr(ro.name) }
+            .to_string_lossy()
+            .into_owned()
+    };
+
+    // Realize ivar offsets if non-zero layout.
+    if !ro.ivars.is_null() {
+        // SAFETY: `ro.ivars` is valid guest `ivar_list_t`.
+        let ivars = unsafe { &*ro.ivars };
+        let base_ivars = unsafe { (ro.ivars.cast::<u8>()).add(std::mem::size_of::<IvarList>()) };
+        for i in 0..(ivars.count as usize) {
+            let entry_ptr = unsafe {
+                base_ivars
+                    .add(i * ivars.entsize as usize)
+                    .cast::<IvarEntry>()
+            };
+            let entry = unsafe { &*entry_ptr };
+            if !entry.offset.is_null() && unsafe { *entry.offset } == 0 {
+                // Keep compiler-assigned offset or minimum header offset.
+            }
+        }
+    }
+
+    let inst_methods = unsafe { extract_guest_methods(ro.base_methods) };
+    let mut cls_methods = Vec::new();
+    let meta = cls_ref.isa;
+    if !meta.is_null() {
+        // SAFETY: Guest metaclass `bits` points to metaclass `class_ro_t`.
+        let meta_ro_ptr = unsafe { ((*meta).bits & FAST_DATA_MASK) as *const ClassRo };
+        if !meta_ro_ptr.is_null() {
+            let meta_ro = unsafe { &*meta_ro_ptr };
+            cls_methods = unsafe { extract_guest_methods(meta_ro.base_methods) };
+        }
+    }
+
+    let Ok(mut reg) = registry().write() else {
+        return;
+    };
+    let super_addr = if cls_ref.superclass.is_null() {
+        0
+    } else {
+        cls_ref.superclass as usize
+    };
+    let meta_addr = meta as usize;
+
+    let mut inst_map = HashMap::new();
+    for (m_name, imp) in inst_methods {
+        let sel = reg.intern_selector(&m_name);
+        inst_map.insert(sel, imp);
+    }
+    let mut meta_map = HashMap::new();
+    for (m_name, imp) in cls_methods {
+        let sel = reg.intern_selector(&m_name);
+        meta_map.insert(sel, imp);
+    }
+
+    let cls_addr = cls as usize;
+    reg.classes.insert(
+        cls_addr,
+        ClassMeta {
+            name: name.clone(),
+            instance_size: ro.instance_size as usize,
+            methods: inst_map,
+            superclass: super_addr,
+            metaclass: meta_addr,
+        },
+    );
+    if meta_addr != 0 {
+        let super_meta = if super_addr != 0 {
+            reg.classes
+                .get(&super_addr)
+                .map(|c| c.metaclass)
+                .unwrap_or(0)
+        } else {
+            reg.ns_object_meta
+        };
+        let ns_meta = reg.ns_object_meta;
+        reg.classes.insert(
+            meta_addr,
+            ClassMeta {
+                name: name.clone(),
+                instance_size: std::mem::size_of::<ObjcClass>(),
+                methods: meta_map,
+                superclass: super_meta,
+                metaclass: ns_meta,
+            },
+        );
+    }
+    reg.classes_by_name.insert(name, cls_addr);
+}
+
+unsafe fn realize_catlist(addr: usize, size: usize) {
+    let count = size / 8;
+    let ptr = addr as *const *const CategoryEntry;
+    for i in 0..count {
+        // SAFETY: `addr..addr+size` is mapped `__objc_catlist`.
+        let cat_ptr = unsafe { *ptr.add(i) };
+        if cat_ptr.is_null() {
+            continue;
+        }
+        let cat = unsafe { &*cat_ptr };
+        if cat.cls.is_null() {
+            continue;
+        }
+        let inst_methods = unsafe { extract_guest_methods(cat.instance_methods) };
+        let cls_methods = unsafe { extract_guest_methods(cat.class_methods) };
+        let Ok(mut reg) = registry().write() else {
+            continue;
+        };
+        let cls_addr = cat.cls as usize;
+        for (m_name, imp) in inst_methods {
+            let sel = reg.intern_selector(&m_name);
+            if let Some(meta) = reg.classes.get_mut(&cls_addr) {
+                meta.methods.insert(sel, imp);
+            }
+        }
+        let meta_addr = reg.classes.get(&cls_addr).map(|c| c.metaclass).unwrap_or(0);
+        if meta_addr != 0 {
+            for (m_name, imp) in cls_methods {
+                let sel = reg.intern_selector(&m_name);
+                if let Some(meta) = reg.classes.get_mut(&meta_addr) {
+                    meta.methods.insert(sel, imp);
+                }
+            }
+        }
+    }
+}
+
+unsafe fn extract_guest_methods(list_ptr: *const MethodList) -> Vec<(String, Imp)> {
+    if list_ptr.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: Caller passes valid guest `method_list_t`.
+    let list = unsafe { &*list_ptr };
+    let is_relative = (list.entsize_and_flags & METHOD_LIST_RELATIVE_FLAG) != 0;
+    let entsize = (list.entsize_and_flags & 0x0000_fffc) as usize;
+    let base = unsafe { list_ptr.cast::<u8>().add(std::mem::size_of::<MethodList>()) };
+    let mut out = Vec::with_capacity(list.count as usize);
+
+    if is_relative {
+        if entsize < std::mem::size_of::<RelativeMethodEntry>() {
+            return out;
+        }
+        for i in 0..(list.count as usize) {
+            let entry_ptr = unsafe { base.add(i * entsize).cast::<RelativeMethodEntry>() };
+            let entry = unsafe { &*entry_ptr };
+            let name_slot = unsafe {
+                (&raw const entry.name_off)
+                    .cast::<u8>()
+                    .offset(entry.name_off as isize)
+                    .cast::<*const c_char>()
+            };
+            let sel_str_ptr = unsafe { *name_slot };
+            let imp_addr = unsafe {
+                (&raw const entry.imp_off)
+                    .cast::<u8>()
+                    .offset(entry.imp_off as isize) as usize
+            };
+            if !sel_str_ptr.is_null() {
+                let name = unsafe { CStr::from_ptr(sel_str_ptr) }
+                    .to_string_lossy()
+                    .into_owned();
+                out.push((name, imp_addr));
+            }
+        }
+        return out;
+    }
+
+    if entsize < std::mem::size_of::<MethodEntry>() {
+        return out;
+    }
+    for i in 0..(list.count as usize) {
+        let entry = unsafe { &*base.add(i * entsize).cast::<MethodEntry>() };
+        if !entry.name.is_null() {
+            let name = unsafe { CStr::from_ptr(entry.name) }
+                .to_string_lossy()
+                .into_owned();
+            out.push((name, entry.imp));
+        }
+    }
+    out
+}
+
+/// Called from `unloved_objc_msgSend` (`global_asm!`) to resolve `(self, _cmd) -> IMP`.
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn unloved_objc_resolve_imp(receiver: Id, sel: Sel) -> usize {
+    if receiver.is_null() || sel.is_null() {
+        return 0;
+    }
+    let cls = object_get_class(receiver) as usize;
+    let Ok(reg) = registry().read() else {
+        return 0;
+    };
+    if let Some(imp) = reg.lookup_imp(cls, sel as usize) {
+        return imp;
+    }
+    // SAFETY: `sel` is a valid C string if registered, or falls back safely.
+    let sel_name = unsafe { CStr::from_ptr(sel) }.to_string_lossy();
+    let cls_name = reg
+        .classes
+        .get(&cls)
+        .map(|c| c.name.as_str())
+        .unwrap_or("<unknown>");
+    tracing::warn!("Unrecognized Objective-C selector [{cls_name} {sel_name}]");
+    0
+}
+
+/// Called from `unloved_objc_msgSendSuper2` (`global_asm!`) to resolve `super` IMP.
+#[unsafe(no_mangle)]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub extern "C" fn unloved_objc_resolve_super2_imp(sup: *const ObjcSuper, sel: Sel) -> usize {
+    if sup.is_null() || sel.is_null() {
+        return 0;
+    }
+    // SAFETY: Caller passes valid `ObjcSuper`.
+    let sup_ref = unsafe { &*sup };
+    let super_cls = class_get_superclass(sup_ref.super_class) as usize;
+    let Ok(reg) = registry().read() else {
+        return 0;
+    };
+    reg.lookup_imp(super_cls, sel as usize).unwrap_or(0)
+}
+
+static SYNC_COUNTER: AtomicUsize = AtomicUsize::new(0);
+pub extern "C" fn objc_sync_enter(_obj: Id) -> c_int {
+    SYNC_COUNTER.fetch_add(1, Ordering::Relaxed);
+    0
+}
+pub extern "C" fn objc_sync_exit(_obj: Id) -> c_int {
+    0
+}
+
+pub extern "C" fn objc_personality_v0(
+    _version: c_int,
+    _actions: c_int,
+    _exception_class: u64,
+    _exception_object: *mut c_void,
+    _context: *mut c_void,
+) -> c_int {
+    // _URC_CONTINUE_UNWIND = 8
+    8
+}
+
+/// # Safety
+/// Aborts on uncaught Objective-C exception in current phase.
+pub extern "C" fn objc_exception_throw(exception: Id) -> ! {
+    tracing::error!("Uncaught Objective-C exception: {:?}", exception);
+    // SAFETY: Terminates process cleanly on uncaught ObjC exception.
+    unsafe { libc::abort() }
+}
+
+/// Resolves Objective-C runtime (`libobjc.A.dylib`) symbols and `OBJC_CLASS_$_*` references.
+#[must_use]
+pub fn resolve_objc_symbol(symbol_name: &str) -> Option<usize> {
+    if let Some(class_name) = symbol_name.strip_prefix("_OBJC_CLASS_$_") {
+        let reg = registry().read().ok()?;
+        return reg.classes_by_name.get(class_name).copied();
+    }
+    if let Some(meta_name) = symbol_name.strip_prefix("_OBJC_METACLASS_$_") {
+        let reg = registry().read().ok()?;
+        let cls_addr = reg.classes_by_name.get(meta_name).copied()?;
+        return reg.classes.get(&cls_addr).map(|c| c.metaclass);
+    }
+
+    let normalized = symbol_name.strip_prefix('_').unwrap_or(symbol_name);
+    let addr: usize = match normalized {
+        "objc_msgSend" => unloved_objc_msgSend as *const () as usize,
+        "objc_msgSendSuper2" => unloved_objc_msgSendSuper2 as *const () as usize,
+        "objc_alloc" => nsobject_alloc as *const () as usize,
+        "objc_alloc_init" => nsobject_new as *const () as usize,
+        "objc_opt_new" => nsobject_new as *const () as usize,
+        "objc_opt_self" => nsobject_self as *const () as usize,
+        "objc_opt_class" => object_get_class as *const () as usize,
+        "objc_opt_isKindOfClass" => nsobject_is_kind_of_class as *const () as usize,
+        "objc_opt_respondsToSelector" => nsobject_responds_to_selector as *const () as usize,
+        "objc_retain" => objc_retain as *const () as usize,
+        "objc_release" => objc_release as *const () as usize,
+        "objc_autorelease" => objc_autorelease as *const () as usize,
+        "objc_autoreleaseReturnValue" => objc_autorelease_return_value as *const () as usize,
+        "objc_retainAutoreleasedReturnValue" => {
+            objc_retain_autoreleased_return_value as *const () as usize
+        }
+        "objc_storeStrong" => objc_store_strong as *const () as usize,
+        "objc_autoreleasePoolPush" => objc_autorelease_pool_push as *const () as usize,
+        "objc_autoreleasePoolPop" => objc_autorelease_pool_pop as *const () as usize,
+        "objc_getClass" | "objc_lookUpClass" => objc_get_class as *const () as usize,
+        "objc_getMetaClass" => objc_get_meta_class as *const () as usize,
+        "objc_allocateClassPair" => objc_allocate_class_pair as *const () as usize,
+        "objc_registerClassPair" => objc_register_class_pair as *const () as usize,
+        "class_addMethod" => class_add_method as *const () as usize,
+        "class_getSuperclass" => class_get_superclass as *const () as usize,
+        "class_getName" => class_get_name as *const () as usize,
+        "object_getClass" => object_get_class as *const () as usize,
+        "sel_registerName" => sel_register_name as *const () as usize,
+        "sel_getName" => sel_get_name as *const () as usize,
+        "objc_sync_enter" => objc_sync_enter as *const () as usize,
+        "objc_sync_exit" => objc_sync_exit as *const () as usize,
+        "__objc_personality_v0" => objc_personality_v0 as *const () as usize,
+        "objc_exception_throw" => objc_exception_throw as *const () as usize,
+        "_objc_empty_cache" => (&raw const OBJC_EMPTY_CACHE) as usize,
+        "_objc_empty_vtable" => (&raw const OBJC_EMPTY_VTABLE) as usize,
+        _ => return None,
+    };
+    Some(addr)
+}
