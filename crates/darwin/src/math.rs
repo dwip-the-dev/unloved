@@ -523,10 +523,23 @@ pub fn resolve_math_and_runtime_symbol(normalized: &str) -> Option<usize> {
         "__strncpy_chk" => darwin_strncpy_chk as *const () as usize,
         "__udivti3" => darwin_udivti3 as *const () as usize,
         "__umodti3" => darwin_umodti3 as *const () as usize,
+        "__divti3" => darwin_divti3 as *const () as usize,
+        "__modti3" => darwin_modti3 as *const () as usize,
+        "__truncsfhf2" => darwin_truncsfhf2 as *const () as usize,
         "__assert_rtn" => darwin_assert_rtn as *const () as usize,
         "_tlv_atexit" => darwin_tlv_atexit as *const () as usize,
         "_availability_version_check" => darwin_availability_version_check as *const () as usize,
+        "_dyld_is_objc_constant" => darwin_dyld_is_objc_constant as *const () as usize,
+        "_os_system_version_get_current_version" => {
+            darwin_os_system_version_get_current_version as *const () as usize
+        }
+        "_os_signpost_id_generate" => darwin_os_signpost_id_generate as *const () as usize,
         "clock_gettime_nsec_np" => darwin_clock_gettime_nsec_np as *const () as usize,
+        "csops" => darwin_csops as *const () as usize,
+        "pthread_get_stackaddr_np" => darwin_pthread_get_stackaddr_np as *const () as usize,
+        "pthread_get_stacksize_np" => darwin_pthread_get_stacksize_np as *const () as usize,
+        "pthread_key_init_np" => libc::pthread_key_create as *const () as usize,
+        "arc4random_buf" => darwin_arc4random_buf as *const () as usize,
 
         "_os_log_default" => (&raw const OS_LOG_DEFAULT_STRUCT) as usize,
         "_os_log_impl" | "_os_log_error_impl" | "_os_log_debug_impl" | "_os_log_fault_impl" => {
@@ -537,11 +550,18 @@ pub fn resolve_math_and_runtime_symbol(normalized: &str) -> Option<usize> {
         "__cxa_guard_acquire" => darwin_cxa_guard_acquire as *const () as usize,
         "__cxa_guard_release" => darwin_cxa_guard_release as *const () as usize,
         "__cxa_guard_abort" => darwin_cxa_guard_abort as *const () as usize,
-        "_Znwm" | "_Znam" => darwin_cxx_new as *const () as usize,
-        "_ZdlPv" | "_ZdaPv" => darwin_cxx_delete as *const () as usize,
+        "_Znwm" | "_Znam" | "_ZnwmSt11align_val_t" => darwin_cxx_new as *const () as usize,
+        "_ZdlPv" | "_ZdaPv" | "_ZdlPvm" | "_ZdlPvmSt11align_val_t" => {
+            darwin_cxx_delete as *const () as usize
+        }
         "_ZNSt3__15mutex4lockEv" => darwin_cxx_mutex_lock as *const () as usize,
         "_ZNSt3__15mutex6unlockEv" => darwin_cxx_mutex_unlock as *const () as usize,
         "_ZNSt3__15mutexD1Ev" => darwin_cxx_mutex_destroy as *const () as usize,
+        "_ZNSt3__16thread20hardware_concurrencyEv" => {
+            darwin_hardware_concurrency as *const () as usize
+        }
+        "_ZNSt3__112__next_primeEm" => darwin_next_prime as *const () as usize,
+        "__gxx_personality_v0" => darwin_gxx_personality_v0 as *const () as usize,
 
         "sin" => darwin_sin as *const () as usize,
         "sinf" => darwin_sinf as *const () as usize,
@@ -595,7 +615,39 @@ pub fn resolve_math_and_runtime_symbol(normalized: &str) -> Option<usize> {
         "copysignf" => darwin_copysignf as *const () as usize,
         "fma" => darwin_fma as *const () as usize,
         "fmaf" => darwin_fmaf as *const () as usize,
-        "ldexp" | "frexp" | "modf" | "nextafter" | "scalbn" | "nan" | "nanf" => {
+        "_pthread_cond_wait$NOCANCEL" | "pthread_cond_wait$NOCANCEL" => {
+            crate::sync::darwin_pthread_cond_wait as *const () as usize
+        }
+        "pthread_mach_thread_np" => crate::dyld::darwin_dyld_image_count as *const () as usize,
+        "malloc_size" => host_rtld_sym("malloc_usable_size")
+            .unwrap_or(darwin_malloc_good_size as *const () as usize),
+        "malloc_good_size" => darwin_malloc_good_size as *const () as usize,
+        "malloc_default_zone" | "malloc_zone_from_ptr" => {
+            darwin_malloc_default_zone as *const () as usize
+        }
+        "issetugid" => darwin_issetugid as *const () as usize,
+        "os_log_create" => darwin_os_log_create as *const () as usize,
+        "os_signpost_enabled" => darwin_os_signpost_enabled as *const () as usize,
+        "__tolower_l" | "___tolower_l" => crate::ctype::darwin_tolower as *const () as usize,
+        "__toupper_l" | "___toupper_l" => crate::ctype::darwin_toupper as *const () as usize,
+        "fopen$DARWIN_EXTSN" => host_rtld_sym("fopen").unwrap_or(0),
+        "asl_log" => darwin_os_signpost_emit as *const () as usize,
+        "ldexp" | "frexp" | "modf" | "nextafter" | "scalbn" | "nan" | "nanf" | "remainder"
+        | "remainderf" | "remainderl" | "sinl" | "cosl" | "ceill" | "floorl" | "roundl"
+        | "truncl" | "rintl" | "expl" | "exp2l" | "logl" | "log2l" | "log10l" | "nearbyintl"
+        | "fmal" | "fmodl" | "asprintf" | "vasprintf" | "vfprintf" | "vsnprintf" | "sscanf"
+        | "fopen" | "fclose" | "fseek" | "fseeko" | "ftell" | "ftello" | "getc" | "getline"
+        | "ungetc" | "flockfile" | "funlockfile" | "putc" | "rewind" | "memchr" | "nanosleep"
+        | "sysconf" | "strerror_r" | "strtod" | "strtof" | "strtold" | "strtoll" | "strtoull"
+        | "strtod_l" | "strtof_l" | "strtold_l" | "strtoll_l" | "strtoull_l" | "strcoll_l"
+        | "strxfrm_l" | "strftime_l" | "localeconv_l" | "newlocale" | "freelocale"
+        | "setlocale" | "btowc_l" | "mbrlen_l" | "mbrtowc_l" | "mbsnrtowcs_l" | "mbsrtowcs_l"
+        | "mbtowc_l" | "wcrtomb_l" | "wcscoll_l" | "wcsxfrm_l" | "wcsnrtombs_l" | "wctob_l"
+        | "wcslen" | "wcstod" | "wcstof" | "wcstol" | "wcstold" | "wcstoll" | "wcstoul"
+        | "wcstoull" | "wmemchr" | "wmemcmp" | "wmemcpy" | "wmemmove" | "wmemset" | "swprintf"
+        | "catopen" | "catgets" | "catclose" | "dlopen" | "dlsym" | "dlerror" | "backtrace"
+        | "sigaction" | "signal" | "sigaltstack" | "waitpid" | "posix_spawn" | "environ"
+        | "__progname" => {
             return host_rtld_sym(normalized);
         }
 
@@ -604,4 +656,151 @@ pub fn resolve_math_and_runtime_symbol(normalized: &str) -> Option<usize> {
 
     let _unused: (c_uint,) = (0,);
     Some(addr)
+}
+
+pub extern "C" fn darwin_divti3(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> i128 {
+    let a = ((i128::from(a_hi as i64)) << 64) | i128::from(a_lo);
+    let b = ((i128::from(b_hi as i64)) << 64) | i128::from(b_lo);
+    a / b
+}
+
+pub extern "C" fn darwin_modti3(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> i128 {
+    let a = ((i128::from(a_hi as i64)) << 64) | i128::from(a_lo);
+    let b = ((i128::from(b_hi as i64)) << 64) | i128::from(b_lo);
+    a % b
+}
+
+pub extern "C" fn darwin_truncsfhf2(val: f32) -> u16 {
+    let bits = val.to_bits();
+    let sign = ((bits >> 16) & 0x8000) as u16;
+    let exp = ((bits >> 23) & 0xff) as i32;
+    let mant = bits & 0x007f_ffff;
+    if exp == 0xff {
+        return sign | 0x7c00 | if mant != 0 { 0x0200 } else { 0 };
+    }
+    let half_exp = exp - 127 + 15;
+    if half_exp >= 0x1f {
+        return sign | 0x7c00;
+    }
+    if half_exp <= 0 {
+        return sign;
+    }
+    sign | ((half_exp as u16) << 10) | ((mant >> 13) as u16)
+}
+
+pub extern "C" fn darwin_dyld_is_objc_constant(_addr: *const c_void) -> bool {
+    false
+}
+
+pub extern "C" fn darwin_os_system_version_get_current_version(_ver: *mut c_void) -> u8 {
+    0
+}
+
+pub extern "C" fn darwin_os_signpost_id_generate(_log: *const c_void) -> u64 {
+    1
+}
+
+pub extern "C" fn darwin_csops(_pid: c_int, _ops: u32, _buf: *mut c_void, _sz: usize) -> c_int {
+    0
+}
+
+/// # Safety
+/// `buf` must be writable for `nbytes` bytes.
+pub unsafe extern "C" fn darwin_arc4random_buf(buf: *mut c_void, nbytes: usize) {
+    // SAFETY: Backed by `CCRandomGenerateBytes` (`getrandom`).
+    unsafe { crate::crypto::cc_random_generate_bytes(buf, nbytes) };
+}
+
+pub extern "C" fn darwin_pthread_get_stackaddr_np(t: libc::pthread_t) -> *mut c_void {
+    // SAFETY: Queries Linux pthread stack attributes and returns the top of stack (Darwin convention).
+    unsafe {
+        let mut attr: libc::pthread_attr_t = std::mem::zeroed();
+        if libc::pthread_getattr_np(t, &raw mut attr) == 0 {
+            let mut stackaddr: *mut c_void = ptr::null_mut();
+            let mut stacksize: usize = 0;
+            let rc = libc::pthread_attr_getstack(
+                &raw const attr,
+                &raw mut stackaddr,
+                &raw mut stacksize,
+            );
+            libc::pthread_attr_destroy(&raw mut attr);
+            if rc == 0 && !stackaddr.is_null() {
+                return stackaddr.cast::<u8>().add(stacksize).cast();
+            }
+        }
+    }
+    ptr::null_mut()
+}
+
+pub extern "C" fn darwin_pthread_get_stacksize_np(t: libc::pthread_t) -> usize {
+    // SAFETY: Queries Linux pthread stack size.
+    unsafe {
+        let mut attr: libc::pthread_attr_t = std::mem::zeroed();
+        if libc::pthread_getattr_np(t, &raw mut attr) == 0 {
+            let mut stackaddr: *mut c_void = ptr::null_mut();
+            let mut stacksize: usize = 0;
+            let rc = libc::pthread_attr_getstack(
+                &raw const attr,
+                &raw mut stackaddr,
+                &raw mut stacksize,
+            );
+            libc::pthread_attr_destroy(&raw mut attr);
+            if rc == 0 && stacksize > 0 {
+                return stacksize;
+            }
+        }
+    }
+    8 * 1024 * 1024
+}
+
+pub extern "C" fn darwin_hardware_concurrency() -> c_uint {
+    std::thread::available_parallelism()
+        .map(|n| n.get() as c_uint)
+        .unwrap_or(1)
+}
+
+pub extern "C" fn darwin_next_prime(n: usize) -> usize {
+    let mut candidate = n.max(2);
+    loop {
+        if (2..)
+            .take_while(|d| d * d <= candidate)
+            .all(|d| candidate % d != 0)
+        {
+            return candidate;
+        }
+        candidate += 1;
+    }
+}
+
+pub extern "C" fn darwin_gxx_personality_v0(
+    _v: c_int,
+    _a: c_int,
+    _c: u64,
+    _o: *mut c_void,
+    _ctx: *mut c_void,
+) -> c_int {
+    8
+}
+
+pub extern "C" fn darwin_malloc_good_size(size: usize) -> usize {
+    (size + 15) & !15
+}
+
+pub extern "C" fn darwin_malloc_default_zone() -> *const c_void {
+    (&raw const OS_LOG_DEFAULT_STRUCT).cast()
+}
+
+pub extern "C" fn darwin_issetugid() -> c_int {
+    0
+}
+
+pub extern "C" fn darwin_os_log_create(
+    _subsys: *const c_char,
+    _cat: *const c_char,
+) -> *const c_void {
+    (&raw const OS_LOG_DEFAULT_STRUCT).cast()
+}
+
+pub extern "C" fn darwin_os_signpost_enabled(_log: *const c_void) -> bool {
+    false
 }

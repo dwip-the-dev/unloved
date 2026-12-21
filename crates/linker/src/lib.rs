@@ -416,6 +416,26 @@ impl DynamicLinker {
 
         for (dep_idx, dep) in image.dependencies.iter().enumerate() {
             if is_hle_system_library(&dep.path) || is_hle_framework(&dep.path) {
+                if dep.path.contains("libc++") && std::env::var_os("UNLOVED_DYLD_ROOT").is_some() {
+                    if let Some(resolved_path) =
+                        resolve_dylib_path(&dep.path, executable_dir, loader_dir, &current_rpaths)
+                    {
+                        info!("Loading sysroot libc++ dylib: {}", resolved_path.display());
+                        let (dep_img, dep_bytes) = read_x86_64_macho_file(&resolved_path)?;
+                        let child_idx = self.load_unit_recursive(
+                            &resolved_path,
+                            dep_img,
+                            dep_bytes,
+                            executable_dir,
+                            &current_rpaths,
+                            arena,
+                            units,
+                            by_path,
+                            post_order,
+                        )?;
+                        units[idx].dep_indices[dep_idx] = Some(child_idx);
+                    }
+                }
                 continue;
             }
             if let Some(resolved_path) =
@@ -527,18 +547,36 @@ pub(crate) fn expand_dyld_variables(
     PathBuf::from(raw)
 }
 
+fn is_macho_file(path: &Path) -> bool {
+    if !path.is_file() {
+        return false;
+    }
+    let Ok(mut f) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut magic = [0u8; 4];
+    use std::io::Read;
+    if f.read_exact(&mut magic).is_err() {
+        return false;
+    }
+    matches!(
+        u32::from_le_bytes(magic),
+        0xfeed_facf | 0xfeed_face | 0xcafe_babe | 0xbeba_feca | 0xcffa_edfe | 0xcefa_edfe
+    )
+}
+
 fn resolve_candidate_file(candidate: &Path) -> Option<PathBuf> {
-    if candidate.is_file() {
+    if is_macho_file(candidate) {
         return Some(candidate.to_path_buf());
     }
     // Support frameworks without symlinks (e.g., extracted DMGs): Foo.framework/Foo -> Foo.framework/Versions/A/Foo
     if let (Some(file_name), Some(parent)) = (candidate.file_name(), candidate.parent()) {
         let versions_a = parent.join("Versions").join("A").join(file_name);
-        if versions_a.is_file() {
+        if is_macho_file(&versions_a) {
             return Some(versions_a);
         }
         let versions_cur = parent.join("Versions").join("Current").join(file_name);
-        if versions_cur.is_file() {
+        if is_macho_file(&versions_cur) {
             return Some(versions_cur);
         }
     }
@@ -563,11 +601,28 @@ pub(crate) fn resolve_dylib_path(
         {
             return Some(found);
         }
+        if let Some(root) = std::env::var_os("UNLOVED_DYLD_ROOT") {
+            let root = PathBuf::from(root);
+            for sub in ["usr/lib/swift", "usr/lib", "System/Library/Frameworks"] {
+                if let Some(found) = resolve_candidate_file(&root.join(sub).join(rest)) {
+                    return Some(found);
+                }
+            }
+        }
         return None;
     }
 
     let expanded = expand_dyld_variables(dep_path, executable_dir, loader_dir);
-    resolve_candidate_file(&expanded)
+    if let Some(found) = resolve_candidate_file(&expanded) {
+        return Some(found);
+    }
+    if let Some(root) = std::env::var_os("UNLOVED_DYLD_ROOT") {
+        let rel = dep_path.strip_prefix('/').unwrap_or(dep_path);
+        if let Some(found) = resolve_candidate_file(&PathBuf::from(root).join(rel)) {
+            return Some(found);
+        }
+    }
+    None
 }
 
 pub(crate) fn read_x86_64_macho_file(path: &Path) -> Result<(MachOImage, Vec<u8>), LinkerError> {

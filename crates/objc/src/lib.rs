@@ -8,6 +8,7 @@
 pub mod abi;
 pub mod msg_send;
 pub mod runtime;
+pub mod swift_hooks;
 
 use thiserror::Error;
 
@@ -77,5 +78,36 @@ mod tests {
             .to_string_lossy()
             .into_owned();
         assert_eq!(name, "TestObj");
+    }
+
+    #[test]
+    fn swift_objc_weak_and_associated_hooks_work() {
+        let cls = register_native_class(
+            "SwiftWeakTest",
+            Some("NSObject"),
+            std::mem::size_of::<ObjcObject>(),
+            &[],
+            &[],
+        );
+        let obj = unsafe { swift_hooks::class_create_instance(cls, 0) };
+        assert!(!obj.is_null());
+
+        let mut weak_slot: Id = std::ptr::null_mut();
+        unsafe { swift_hooks::objc_init_weak(&raw mut weak_slot, obj) };
+        let retained = unsafe { swift_hooks::objc_load_weak_retained(&raw mut weak_slot) };
+        assert_eq!(retained, obj);
+        objc_release(retained);
+        unsafe { swift_hooks::objc_destroy_weak(&raw mut weak_slot) };
+        assert!(weak_slot.is_null());
+
+        let key: usize = 0x1234;
+        unsafe {
+            swift_hooks::objc_set_associated_object(obj, key as *const _, obj, 0);
+        }
+        assert_eq!(
+            swift_hooks::objc_get_associated_object(obj, key as *const _),
+            obj
+        );
+        unsafe { swift_hooks::object_dispose(obj) };
     }
 }

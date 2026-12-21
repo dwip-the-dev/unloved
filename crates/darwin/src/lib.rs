@@ -201,6 +201,7 @@ pub fn resolve_libsystem_symbol(symbol_name: &str) -> Option<usize> {
             dyld::darwin_dyld_register_func_for_remove_image as *const () as usize
         }
         "dladdr" => dyld::darwin_dladdr as *const () as usize,
+        "getsectiondata" => dyld::darwin_getsectiondata as *const () as usize,
 
         // CommonCrypto & random
         "CCRandomGenerateBytes" => crypto::cc_random_generate_bytes as *const () as usize,

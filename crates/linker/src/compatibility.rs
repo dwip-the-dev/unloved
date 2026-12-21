@@ -247,6 +247,25 @@ fn scan_recursive(
 
     for (dep_idx, dep) in image.dependencies.iter().enumerate() {
         if is_hle_system_library(&dep.path) || is_hle_framework(&dep.path) {
+            if dep.path.contains("libc++") && std::env::var_os("UNLOVED_DYLD_ROOT").is_some() {
+                if let Some(resolved) =
+                    resolve_dylib_path(&dep.path, executable_dir, loader_dir, &current_rpaths)
+                {
+                    let (dep_img, dep_bytes) = read_x86_64_macho_file(&resolved)?;
+                    let child_idx = scan_recursive(
+                        &resolved,
+                        dep_img,
+                        dep_bytes,
+                        executable_dir,
+                        &current_rpaths,
+                        units,
+                        by_path,
+                        missing_dependencies,
+                        seen_missing_deps,
+                    )?;
+                    units[idx].dep_indices[dep_idx] = Some(child_idx);
+                }
+            }
             continue;
         }
         if let Some(resolved) =

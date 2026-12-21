@@ -1,6 +1,6 @@
 //! Darwin `dyld` introspection, `_NSGet*` process metadata, and guest `dladdr`.
 
-use std::ffi::{c_char, c_int, c_void, CString};
+use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::ptr;
 use std::sync::atomic::{AtomicI32, AtomicPtr, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -236,4 +236,73 @@ pub unsafe extern "C" fn darwin_dladdr(addr: *const c_void, info: *mut libc::Dl_
     }
     // SAFETY: Fallback to host `dladdr` for host HLE trampolines/symbols.
     unsafe { libc::dladdr(addr, info) }
+}
+
+/// Darwin `getsectiondata(const struct mach_header_64 *, const char *segname, const char *sectname, unsigned long *size)`.
+///
+/// # Safety
+/// `mhp`, `segname`, and `sectname` must point to valid Mach-O header and NUL-terminated names.
+pub unsafe extern "C" fn darwin_getsectiondata(
+    mhp: *const c_void,
+    segname: *const c_char,
+    sectname: *const c_char,
+    size_out: *mut usize,
+) -> *const u8 {
+    if !size_out.is_null() {
+        // SAFETY: Caller provides writable `size_out`.
+        unsafe { *size_out = 0 };
+    }
+    if mhp.is_null() || segname.is_null() || sectname.is_null() {
+        return ptr::null();
+    }
+    // SAFETY: Validates 64-bit Mach-O magic and walks in-memory load commands cleanly.
+    unsafe {
+        let base = mhp.cast::<u8>();
+        let magic = ptr::read_unaligned(base.cast::<u32>());
+        if magic != 0xfeed_facf {
+            return ptr::null();
+        }
+        let ncmds = ptr::read_unaligned(base.add(16).cast::<u32>()) as usize;
+        let target_seg = CStr::from_ptr(segname).to_bytes();
+        let target_sec = CStr::from_ptr(sectname).to_bytes();
+
+        let mut slide: isize = 0;
+        let mut cursor = base.add(32);
+        for _ in 0..ncmds {
+            let cmd = ptr::read_unaligned(cursor.cast::<u32>());
+            let cmdsize = ptr::read_unaligned(cursor.add(4).cast::<u32>()) as usize;
+            if cmdsize < 8 {
+                break;
+            }
+            if cmd == 0x19 && cmdsize >= 72 {
+                // LC_SEGMENT_64
+                let seg_bytes = std::slice::from_raw_parts(cursor.add(8), 16);
+                let seg_len = seg_bytes.iter().position(|&b| b == 0).unwrap_or(16);
+                let seg_slice = &seg_bytes[..seg_len];
+                let vmaddr = ptr::read_unaligned(cursor.add(24).cast::<u64>());
+                if seg_slice == b"__TEXT" {
+                    slide = (mhp as isize).wrapping_sub(vmaddr as isize);
+                }
+                if seg_slice == target_seg {
+                    let nsects = ptr::read_unaligned(cursor.add(64).cast::<u32>()) as usize;
+                    let mut sec = cursor.add(72);
+                    for _ in 0..nsects {
+                        let s_bytes = std::slice::from_raw_parts(sec, 16);
+                        let s_len = s_bytes.iter().position(|&b| b == 0).unwrap_or(16);
+                        if &s_bytes[..s_len] == target_sec {
+                            let addr = ptr::read_unaligned(sec.add(32).cast::<u64>());
+                            let sz = ptr::read_unaligned(sec.add(40).cast::<u64>()) as usize;
+                            if !size_out.is_null() {
+                                *size_out = sz;
+                            }
+                            return ((addr as isize).wrapping_add(slide)) as *const u8;
+                        }
+                        sec = sec.add(80);
+                    }
+                }
+            }
+            cursor = cursor.add(cmdsize);
+        }
+    }
+    ptr::null()
 }

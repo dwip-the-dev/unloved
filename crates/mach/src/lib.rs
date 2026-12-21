@@ -404,6 +404,58 @@ pub extern "C" fn mach_semaphore_timedwait(
     KERN_SUCCESS
 }
 
+pub extern "C" fn mach_thread_suspend(_target_act: MachPortT) -> KernReturnT {
+    KERN_SUCCESS
+}
+
+pub extern "C" fn mach_thread_resume(_target_act: MachPortT) -> KernReturnT {
+    KERN_SUCCESS
+}
+
+/// # Safety
+/// `act_list` and `act_list_cnt` must be valid writable pointers.
+pub unsafe extern "C" fn mach_task_threads(
+    _target_task: MachPortT,
+    act_list: *mut *mut MachPortT,
+    act_list_cnt: *mut u32,
+) -> KernReturnT {
+    if act_list.is_null() || act_list_cnt.is_null() {
+        return KERN_INVALID_ARGUMENT;
+    }
+    // SAFETY: Caller passes writable output pointers.
+    unsafe {
+        let port_buf = libc::malloc(std::mem::size_of::<MachPortT>()).cast::<MachPortT>();
+        if port_buf.is_null() {
+            return KERN_RESOURCE_SHORTAGE;
+        }
+        *port_buf = mach_thread_self();
+        *act_list = port_buf;
+        *act_list_cnt = 1;
+    }
+    KERN_SUCCESS
+}
+
+/// # Safety
+/// `thread_info_out` and `count` must be valid writable pointers.
+pub unsafe extern "C" fn mach_thread_info(
+    _target_act: MachPortT,
+    flavor: c_int,
+    thread_info_out: *mut i32,
+    count: *mut u32,
+) -> KernReturnT {
+    if thread_info_out.is_null() || count.is_null() {
+        return KERN_INVALID_ARGUMENT;
+    }
+    // SAFETY: Zero-fills requested `count` words conservatively for basic flavor checks.
+    unsafe {
+        let n = (*count as usize).min(16);
+        ptr::write_bytes(thread_info_out, 0, n);
+        *count = n as u32;
+    }
+    let _ = flavor;
+    KERN_SUCCESS
+}
+
 /// Resolves a Mach kernel interface symbol name to its host compatibility pointer.
 #[must_use]
 pub fn resolve_mach_symbol(symbol_name: &str) -> Option<usize> {
@@ -413,6 +465,10 @@ pub fn resolve_mach_symbol(symbol_name: &str) -> Option<usize> {
         "mach_task_self" => mach_task_self as *const () as usize,
         "mach_host_self" => mach_host_self as *const () as usize,
         "mach_thread_self" => mach_thread_self as *const () as usize,
+        "task_threads" => mach_task_threads as *const () as usize,
+        "thread_info" => mach_thread_info as *const () as usize,
+        "thread_suspend" => mach_thread_suspend as *const () as usize,
+        "thread_resume" => mach_thread_resume as *const () as usize,
         "mach_port_allocate" => mach_port_allocate as *const () as usize,
         "mach_port_deallocate" => mach_port_deallocate as *const () as usize,
         "mach_port_mod_refs" => mach_port_mod_refs as *const () as usize,

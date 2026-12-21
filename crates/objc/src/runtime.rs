@@ -23,21 +23,21 @@ pub static mut OBJC_EMPTY_CACHE: [usize; 2] = [0, 0];
 #[unsafe(no_mangle)]
 pub static mut OBJC_EMPTY_VTABLE: usize = 0;
 
-struct ClassMeta {
-    name: String,
-    instance_size: usize,
-    methods: HashMap<usize, Imp>,
-    superclass: usize,
-    metaclass: usize,
+pub(crate) struct ClassMeta {
+    pub(crate) name: String,
+    pub(crate) instance_size: usize,
+    pub(crate) methods: HashMap<usize, Imp>,
+    pub(crate) superclass: usize,
+    pub(crate) metaclass: usize,
 }
 
-struct ObjcRegistry {
-    selectors: HashMap<String, usize>,
-    classes_by_name: HashMap<String, usize>,
-    classes: HashMap<usize, ClassMeta>,
-    refcounts: HashMap<usize, usize>,
-    ns_object_class: usize,
-    ns_object_meta: usize,
+pub(crate) struct ObjcRegistry {
+    pub(crate) selectors: HashMap<String, usize>,
+    pub(crate) classes_by_name: HashMap<String, usize>,
+    pub(crate) classes: HashMap<usize, ClassMeta>,
+    pub(crate) refcounts: HashMap<usize, usize>,
+    pub(crate) ns_object_class: usize,
+    pub(crate) ns_object_meta: usize,
 }
 
 impl ObjcRegistry {
@@ -199,7 +199,7 @@ impl ObjcRegistry {
         self.ns_object_meta = meta_addr;
     }
 
-    fn lookup_imp(&self, cls_addr: usize, sel_ptr: usize) -> Option<Imp> {
+    pub(crate) fn lookup_imp(&self, cls_addr: usize, sel_ptr: usize) -> Option<Imp> {
         let mut cur = cls_addr;
         let mut depth = 0;
         while cur != 0 && depth < 64 {
@@ -219,7 +219,7 @@ impl ObjcRegistry {
     }
 }
 
-fn registry() -> &'static RwLock<ObjcRegistry> {
+pub(crate) fn registry() -> &'static RwLock<ObjcRegistry> {
     static REG: OnceLock<RwLock<ObjcRegistry>> = OnceLock::new();
     REG.get_or_init(|| RwLock::new(ObjcRegistry::new()))
 }
@@ -781,7 +781,7 @@ unsafe fn realize_classlist(addr: usize, size: usize) {
     }
 }
 
-unsafe fn realize_single_guest_class(cls: *mut ObjcClass) {
+pub(crate) unsafe fn realize_single_guest_class(cls: *mut ObjcClass) {
     // SAFETY: Caller passes valid guest `objc_class` pointer from `__objc_classlist`.
     let cls_ref = unsafe { &mut *cls };
     let ro_ptr = (cls_ref.bits & FAST_DATA_MASK) as *const ClassRo;
@@ -1060,6 +1060,10 @@ pub fn resolve_objc_symbol(symbol_name: &str) -> Option<usize> {
     }
 
     let normalized = symbol_name.strip_prefix('_').unwrap_or(symbol_name);
+    if let Some(addr) = crate::swift_hooks::resolve_swift_objc_hook_symbol(normalized) {
+        return Some(addr);
+    }
+
     let addr: usize = match normalized {
         "objc_msgSend" => unloved_objc_msgSend as *const () as usize,
         "objc_msgSendSuper2" => unloved_objc_msgSendSuper2 as *const () as usize,

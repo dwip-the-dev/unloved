@@ -109,10 +109,63 @@ unloved_objc_msgSendSuper2:
     test r11, r11
     je .Lnil_receiver
     jmp r11
+
+    .globl unloved_objc_msgSend_stret
+    .type unloved_objc_msgSend_stret, @function
+unloved_objc_msgSend_stret:
+    test rsi, rsi
+    je .Lnil_receiver_stret
+
+    sub rsp, 200
+    mov [rsp + 0], rdi
+    mov [rsp + 8], rsi
+    mov [rsp + 16], rdx
+    mov [rsp + 24], rcx
+    mov [rsp + 32], r8
+    mov [rsp + 40], r9
+    mov [rsp + 48], rax
+    movups [rsp + 64], xmm0
+    movups [rsp + 80], xmm1
+    movups [rsp + 96], xmm2
+    movups [rsp + 112], xmm3
+    movups [rsp + 128], xmm4
+    movups [rsp + 144], xmm5
+    movups [rsp + 160], xmm6
+    movups [rsp + 176], xmm7
+
+    mov rdi, rsi
+    mov rsi, rdx
+    call unloved_objc_resolve_imp
+    mov r11, rax
+
+    movups xmm7, [rsp + 176]
+    movups xmm6, [rsp + 160]
+    movups xmm5, [rsp + 144]
+    movups xmm4, [rsp + 128]
+    movups xmm3, [rsp + 112]
+    movups xmm2, [rsp + 96]
+    movups xmm1, [rsp + 80]
+    movups xmm0, [rsp + 64]
+    mov rax, [rsp + 48]
+    mov r9, [rsp + 40]
+    mov r8, [rsp + 32]
+    mov rcx, [rsp + 24]
+    mov rdx, [rsp + 16]
+    mov rsi, [rsp + 8]
+    mov rdi, [rsp + 0]
+    add rsp, 200
+
+    test r11, r11
+    je .Lnil_receiver_stret
+    jmp r11
+
+.Lnil_receiver_stret:
+    ret
 "#
 );
 
 extern "C" {
     pub fn unloved_objc_msgSend();
     pub fn unloved_objc_msgSendSuper2();
+    pub fn unloved_objc_msgSend_stret();
 }
