@@ -1,0 +1,13 @@
+[package]
+name = "unloved-tests-macho"
+description = "Integration test suite for unloved-macho"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+unloved-macho.workspace = true

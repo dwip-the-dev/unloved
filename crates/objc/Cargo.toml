@@ -1,0 +1,13 @@
+[package]
+name = "unloved-objc"
+description = "Objective-C runtime ABI compatibility layer for Unloved"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true

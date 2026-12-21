@@ -1,0 +1,24 @@
+[package]
+name = "unloved-cli"
+description = "Command-line interface for the Unloved macOS compatibility runtime"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "unloved"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+anyhow.workspace = true
+clap.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+unloved-configuration.workspace = true
+unloved-diagnostics.workspace = true
+unloved-macho.workspace = true

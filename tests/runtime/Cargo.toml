@@ -1,0 +1,13 @@
+[package]
+name = "unloved-tests-runtime"
+description = "Integration test suite for unloved-runtime"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+publish = false
+
+[lints]
+workspace = true
+
+[dev-dependencies]
+unloved-runtime.workspace = true

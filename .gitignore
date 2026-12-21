@@ -1,0 +1,19 @@
+# Build artifacts
+/target/
+**/*.rs.bk
+*.pdb
+
+# IDE / Editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+# OS files
+.DS_Store
+Thumbs.db
+
+# Test binaries / macOS app bundles placed locally for manual inspection
+*.app/
+/tmp-bins/

@@ -1,0 +1,13 @@
+[package]
+name = "unloved-syscall"
+description = "Darwin syscall classification, decoding, and ABI dispatch for Unloved"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true

@@ -1,0 +1,13 @@
+[package]
+name = "unloved-runtime"
+description = "Top-level runtime coordinator for Unloved guest processes"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true

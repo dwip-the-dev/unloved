@@ -1,0 +1,13 @@
+[package]
+name = "unloved-window"
+description = "Linux windowing abstraction (Wayland/X11 via winit) for Unloved"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+thiserror.workspace = true
