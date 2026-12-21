@@ -42,10 +42,12 @@ goblin = "0.10"
 libc = "0.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
+softbuffer = "0.4"
 thiserror = "2.0"
 toml = "1.2"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
+winit = "0.30"
 
 # Internal workspace crates
 unloved-macho = { path = "crates/macho" }
@@ -59,6 +61,10 @@ unloved-mach = { path = "crates/mach" }
 unloved-objc = { path = "crates/objc" }
 unloved-foundation = { path = "crates/foundation" }
 unloved-corefoundation = { path = "crates/corefoundation" }
+unloved-coregraphics = { path = "crates/coregraphics" }
+unloved-appkit = { path = "crates/appkit" }
+unloved-graphics = { path = "crates/graphics" }
+unloved-window = { path = "crates/window" }
 unloved-networking = { path = "crates/networking" }
 unloved-configuration = { path = "crates/configuration" }
 unloved-diagnostics = { path = "crates/diagnostics" }

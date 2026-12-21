@@ -1,6 +1,6 @@
 [package]
 name = "unloved-graphics"
-description = "Cross-platform graphics abstraction backend for Unloved"
+description = "Cross-platform graphics framebuffer and rendering backend for Unloved"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true

@@ -1,6 +1,6 @@
 [package]
 name = "unloved-appkit"
-description = "AppKit framework compatibility layer for Unloved"
+description = "AppKit/Cocoa compatibility layer backed by winit/softbuffer for Unloved"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -11,3 +11,11 @@ workspace = true
 
 [dependencies]
 thiserror.workspace = true
+tracing.workspace = true
+unloved-corefoundation.workspace = true
+unloved-coregraphics.workspace = true
+unloved-darwin.workspace = true
+unloved-foundation.workspace = true
+unloved-graphics.workspace = true
+unloved-objc.workspace = true
+unloved-window.workspace = true

@@ -32,10 +32,24 @@ pub enum FoundationError {
 }
 
 static INIT_FOUNDATION: Once = Once::new();
+static mut NS_KEY_VAL_INDEXES: usize = 0;
+static mut NS_KEY_VAL_KIND: usize = 0;
+static mut NS_KEY_VAL_NEW: usize = 0;
+static mut NS_KEY_VAL_OLD: usize = 0;
+static mut NS_KEY_VAL_PRIOR: usize = 0;
+static mut NS_LOCALIZED_DESC: usize = 0;
 
 /// Ensures all Foundation Objective-C classes are registered in `unloved-objc`.
 pub fn ensure_foundation_initialized() {
     INIT_FOUNDATION.call_once(|| {
+        unsafe {
+            NS_KEY_VAL_INDEXES = cfstring_from_str("indexes") as usize;
+            NS_KEY_VAL_KIND = cfstring_from_str("kind") as usize;
+            NS_KEY_VAL_NEW = cfstring_from_str("new") as usize;
+            NS_KEY_VAL_OLD = cfstring_from_str("old") as usize;
+            NS_KEY_VAL_PRIOR = cfstring_from_str("notificationIsPrior") as usize;
+            NS_LOCALIZED_DESC = cfstring_from_str("NSLocalizedDescription") as usize;
+        }
         register_nsstring();
         register_nsarray();
         register_nsdictionary();
@@ -532,6 +546,12 @@ pub fn resolve_foundation_symbol(symbol_name: &str) -> Option<usize> {
     let normalized = symbol_name.strip_prefix('_').unwrap_or(symbol_name);
     let addr: usize = match normalized {
         "NSLog" => foundation_nslog as *const () as usize,
+        "NSKeyValueChangeIndexesKey" => (&raw const NS_KEY_VAL_INDEXES) as usize,
+        "NSKeyValueChangeKindKey" => (&raw const NS_KEY_VAL_KIND) as usize,
+        "NSKeyValueChangeNewKey" => (&raw const NS_KEY_VAL_NEW) as usize,
+        "NSKeyValueChangeOldKey" => (&raw const NS_KEY_VAL_OLD) as usize,
+        "NSKeyValueChangeNotificationIsPriorKey" => (&raw const NS_KEY_VAL_PRIOR) as usize,
+        "NSLocalizedDescriptionKey" => (&raw const NS_LOCALIZED_DESC) as usize,
         _ => return None,
     };
     Some(addr)

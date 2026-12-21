@@ -10,9 +10,12 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+unloved-appkit.workspace = true
 unloved-corefoundation.workspace = true
+unloved-coregraphics.workspace = true
 unloved-darwin.workspace = true
 unloved-foundation.workspace = true
 unloved-loader.workspace = true

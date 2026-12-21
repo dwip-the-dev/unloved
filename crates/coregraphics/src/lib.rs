@@ -1,12 +1,477 @@
 //! CoreGraphics framework compatibility subsystem for Unloved.
 //!
-//! Status: Phase 6+ (not yet implemented).
+//! Implements `CGPoint`, `CGSize`, `CGRect`, `CGAffineTransform`,
+//! `CGColorSpace`, `CGContext` (backed by `unloved_graphics::Framebuffer`),
+//! `CGImage`, and basic `CGDisplay` metadata.
+
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
+use std::cell::Cell;
+use std::ffi::{c_int, c_void};
+use std::ptr;
 
 use thiserror::Error;
+use unloved_graphics::{Framebuffer, RgbaColor};
 
 /// Errors produced by CoreGraphics compatibility APIs.
 #[derive(Debug, Error)]
 pub enum CoreGraphicsError {
-    #[error("CoreGraphics API is not yet implemented (Phase 6+): {0}")]
+    #[error("CoreGraphics API is not yet implemented: {0}")]
     NotImplemented(&'static str),
+}
+
+pub type CGFloat = f64;
+pub type CGDirectDisplayID = u32;
+pub type CGContextRef = *mut CGContext;
+pub type CGColorSpaceRef = *const c_void;
+pub type CGImageRef = *const c_void;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CGPoint {
+    pub x: CGFloat,
+    pub y: CGFloat,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CGSize {
+    pub width: CGFloat,
+    pub height: CGFloat,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct CGRect {
+    pub origin: CGPoint,
+    pub size: CGSize,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CGAffineTransform {
+    pub a: CGFloat,
+    pub b: CGFloat,
+    pub c: CGFloat,
+    pub d: CGFloat,
+    pub tx: CGFloat,
+    pub ty: CGFloat,
+}
+
+#[unsafe(no_mangle)]
+pub static CG_AFFINE_TRANSFORM_IDENTITY: CGAffineTransform = CGAffineTransform {
+    a: 1.0,
+    b: 0.0,
+    c: 0.0,
+    d: 1.0,
+    tx: 0.0,
+    ty: 0.0,
+};
+
+#[unsafe(no_mangle)]
+pub static CG_RECT_ZERO: CGRect = CGRect {
+    origin: CGPoint { x: 0.0, y: 0.0 },
+    size: CGSize {
+        width: 0.0,
+        height: 0.0,
+    },
+};
+
+#[derive(Clone, Copy)]
+struct GState {
+    fill: RgbaColor,
+    stroke: RgbaColor,
+    line_width: f64,
+    ctm: CGAffineTransform,
+}
+
+impl Default for GState {
+    fn default() -> Self {
+        Self {
+            fill: RgbaColor {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 255,
+            },
+            stroke: RgbaColor {
+                r: 0,
+                g: 0,
+                b: 0,
+                a: 255,
+            },
+            line_width: 1.0,
+            ctm: CG_AFFINE_TRANSFORM_IDENTITY,
+        }
+    }
+}
+
+/// CoreGraphics 2D drawing context backed by an owned or borrowed [`Framebuffer`].
+pub struct CGContext {
+    owned_fb: Option<Framebuffer>,
+    borrowed_fb: *mut Framebuffer,
+    state: GState,
+    stack: Vec<GState>,
+}
+
+impl CGContext {
+    /// Creates a temporary context wrapping a borrowed [`Framebuffer`] (e.g. for `NSView::drawRect:`).
+    #[must_use]
+    pub fn from_borrowed_framebuffer(fb: &mut Framebuffer) -> Self {
+        Self {
+            owned_fb: None,
+            borrowed_fb: fb as *mut Framebuffer,
+            state: GState::default(),
+            stack: Vec::new(),
+        }
+    }
+
+    fn fb_mut(&mut self) -> Option<&mut Framebuffer> {
+        if let Some(ref mut fb) = self.owned_fb {
+            Some(fb)
+        } else if !self.borrowed_fb.is_null() {
+            // SAFETY: Caller keeps borrowed framebuffer valid for the context's draw pass.
+            Some(unsafe { &mut *self.borrowed_fb })
+        } else {
+            None
+        }
+    }
+}
+
+thread_local! {
+    static CURRENT_CG_CONTEXT: Cell<*mut CGContext> = const { Cell::new(ptr::null_mut()) };
+}
+
+/// Sets the active thread-local `CGContext` used by AppKit drawing (`[NSColor setFill]`, `NSBezierPath`).
+pub fn set_current_cg_context(ctx: *mut CGContext) {
+    CURRENT_CG_CONTEXT.with(|c| c.set(ctx));
+}
+
+#[must_use]
+pub fn current_cg_context() -> *mut CGContext {
+    CURRENT_CG_CONTEXT.with(|c| c.get())
+}
+
+// ---- CGAffineTransform ----
+
+pub extern "C" fn cg_affine_transform_make_scale(sx: CGFloat, sy: CGFloat) -> CGAffineTransform {
+    CGAffineTransform {
+        a: sx,
+        b: 0.0,
+        c: 0.0,
+        d: sy,
+        tx: 0.0,
+        ty: 0.0,
+    }
+}
+
+pub extern "C" fn cg_affine_transform_make_translation(
+    tx: CGFloat,
+    ty: CGFloat,
+) -> CGAffineTransform {
+    CGAffineTransform {
+        a: 1.0,
+        b: 0.0,
+        c: 0.0,
+        d: 1.0,
+        tx,
+        ty,
+    }
+}
+
+pub extern "C" fn cg_affine_transform_concat(
+    t1: CGAffineTransform,
+    t2: CGAffineTransform,
+) -> CGAffineTransform {
+    CGAffineTransform {
+        a: t1.a * t2.a + t1.b * t2.c,
+        b: t1.a * t2.b + t1.b * t2.d,
+        c: t1.c * t2.a + t1.d * t2.c,
+        d: t1.c * t2.b + t1.d * t2.d,
+        tx: t1.tx * t2.a + t1.ty * t2.c + t2.tx,
+        ty: t1.tx * t2.b + t1.ty * t2.d + t2.ty,
+    }
+}
+
+pub extern "C" fn cg_affine_transform_is_identity(t: CGAffineTransform) -> bool {
+    t == CG_AFFINE_TRANSFORM_IDENTITY
+}
+
+pub extern "C" fn cg_affine_transform_invert(t: CGAffineTransform) -> CGAffineTransform {
+    let det = t.a * t.d - t.b * t.c;
+    if det.abs() < f64::EPSILON {
+        return t;
+    }
+    let inv = 1.0 / det;
+    CGAffineTransform {
+        a: t.d * inv,
+        b: -t.b * inv,
+        c: -t.c * inv,
+        d: t.a * inv,
+        tx: (t.c * t.ty - t.d * t.tx) * inv,
+        ty: (t.b * t.tx - t.a * t.ty) * inv,
+    }
+}
+
+// ---- CGColorSpace & CGContext ----
+
+static DEVICE_RGB_TOKEN: usize = 1;
+
+pub extern "C" fn cg_color_space_create_device_rgb() -> CGColorSpaceRef {
+    (&raw const DEVICE_RGB_TOKEN).cast()
+}
+
+pub extern "C" fn cg_color_space_release(_cs: CGColorSpaceRef) {}
+
+pub extern "C" fn cg_bitmap_context_create(
+    _data: *mut c_void,
+    width: usize,
+    height: usize,
+    _bits_per_component: usize,
+    _bytes_per_row: usize,
+    _space: CGColorSpaceRef,
+    _bitmap_info: u32,
+) -> CGContextRef {
+    Box::into_raw(Box::new(CGContext {
+        owned_fb: Some(Framebuffer::new(width, height)),
+        borrowed_fb: ptr::null_mut(),
+        state: GState::default(),
+        stack: Vec::new(),
+    }))
+}
+
+pub extern "C" fn cg_context_release(ctx: CGContextRef) {
+    if !ctx.is_null() {
+        // SAFETY: `ctx` was allocated via `Box::into_raw`.
+        unsafe { drop(Box::from_raw(ctx)) };
+    }
+}
+
+pub extern "C" fn cg_context_save_gstate(ctx: CGContextRef) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: Caller passes valid `CGContextRef`.
+    let c = unsafe { &mut *ctx };
+    c.stack.push(c.state);
+}
+
+pub extern "C" fn cg_context_restore_gstate(ctx: CGContextRef) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: Caller passes valid `CGContextRef`.
+    let c = unsafe { &mut *ctx };
+    if let Some(prev) = c.stack.pop() {
+        c.state = prev;
+    }
+}
+
+pub extern "C" fn cg_context_set_rgb_fill_color(
+    ctx: CGContextRef,
+    r: CGFloat,
+    g: CGFloat,
+    b: CGFloat,
+    a: CGFloat,
+) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: Caller passes valid `CGContextRef`.
+    unsafe { (*ctx).state.fill = RgbaColor::from_f64(r, g, b, a) };
+}
+
+pub extern "C" fn cg_context_set_rgb_stroke_color(
+    ctx: CGContextRef,
+    r: CGFloat,
+    g: CGFloat,
+    b: CGFloat,
+    a: CGFloat,
+) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: Caller passes valid `CGContextRef`.
+    unsafe { (*ctx).state.stroke = RgbaColor::from_f64(r, g, b, a) };
+}
+
+pub extern "C" fn cg_context_set_line_width(ctx: CGContextRef, width: CGFloat) {
+    if !ctx.is_null() {
+        // SAFETY: Caller passes valid `CGContextRef`.
+        unsafe { (*ctx).state.line_width = width };
+    }
+}
+
+pub extern "C" fn cg_context_translate_ctm(ctx: CGContextRef, tx: CGFloat, ty: CGFloat) {
+    if !ctx.is_null() {
+        // SAFETY: Caller passes valid `CGContextRef`.
+        let c = unsafe { &mut *ctx };
+        c.state.ctm =
+            cg_affine_transform_concat(cg_affine_transform_make_translation(tx, ty), c.state.ctm);
+    }
+}
+
+pub extern "C" fn cg_context_scale_ctm(ctx: CGContextRef, sx: CGFloat, sy: CGFloat) {
+    if !ctx.is_null() {
+        // SAFETY: Caller passes valid `CGContextRef`.
+        let c = unsafe { &mut *ctx };
+        c.state.ctm =
+            cg_affine_transform_concat(cg_affine_transform_make_scale(sx, sy), c.state.ctm);
+    }
+}
+
+pub extern "C" fn cg_context_fill_rect(ctx: CGContextRef, rect: CGRect) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: Caller passes valid `CGContextRef`.
+    let c = unsafe { &mut *ctx };
+    let color = c.state.fill;
+    let ctm = c.state.ctm;
+    let x = (rect.origin.x * ctm.a + ctm.tx).round() as isize;
+    let y = (rect.origin.y * ctm.d + ctm.ty).round() as isize;
+    let w = (rect.size.width * ctm.a).round() as isize;
+    let h = (rect.size.height * ctm.d).round() as isize;
+    if let Some(fb) = c.fb_mut() {
+        // Flip Cocoa bottom-left Y coordinates to top-left framebuffer Y coordinates.
+        let flipped_y = (fb.height() as isize) - y - h;
+        fb.fill_rect(x, flipped_y, w, h, color);
+    }
+}
+
+pub extern "C" fn cg_context_stroke_rect(ctx: CGContextRef, rect: CGRect) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: Caller passes valid `CGContextRef`.
+    let c = unsafe { &mut *ctx };
+    let color = c.state.stroke;
+    let lw = c.state.line_width.round() as isize;
+    let ctm = c.state.ctm;
+    let x = (rect.origin.x * ctm.a + ctm.tx).round() as isize;
+    let y = (rect.origin.y * ctm.d + ctm.ty).round() as isize;
+    let w = (rect.size.width * ctm.a).round() as isize;
+    let h = (rect.size.height * ctm.d).round() as isize;
+    if let Some(fb) = c.fb_mut() {
+        let flipped_y = (fb.height() as isize) - y - h;
+        fb.stroke_rect(x, flipped_y, w, h, lw, color);
+    }
+}
+
+pub extern "C" fn cg_context_clear_rect(ctx: CGContextRef, rect: CGRect) {
+    if ctx.is_null() {
+        return;
+    }
+    // SAFETY: Caller passes valid `CGContextRef`.
+    let c = unsafe { &mut *ctx };
+    let ctm = c.state.ctm;
+    let x = (rect.origin.x * ctm.a + ctm.tx).round() as isize;
+    let y = (rect.origin.y * ctm.d + ctm.ty).round() as isize;
+    let w = (rect.size.width * ctm.a).round() as isize;
+    let h = (rect.size.height * ctm.d).round() as isize;
+    if let Some(fb) = c.fb_mut() {
+        let flipped_y = (fb.height() as isize) - y - h;
+        fb.fill_rect(
+            x,
+            flipped_y,
+            w,
+            h,
+            RgbaColor {
+                r: 255,
+                g: 255,
+                b: 255,
+                a: 255,
+            },
+        );
+    }
+}
+
+// ---- CGDisplay ----
+
+pub extern "C" fn cg_main_display_id() -> CGDirectDisplayID {
+    1
+}
+
+pub extern "C" fn cg_display_pixels_wide(_display: CGDirectDisplayID) -> usize {
+    1920
+}
+
+pub extern "C" fn cg_display_pixels_high(_display: CGDirectDisplayID) -> usize {
+    1080
+}
+
+pub extern "C" fn cg_display_bounds(_display: CGDirectDisplayID) -> CGRect {
+    CGRect {
+        origin: CGPoint { x: 0.0, y: 0.0 },
+        size: CGSize {
+            width: 1920.0,
+            height: 1080.0,
+        },
+    }
+}
+
+pub extern "C" fn cg_display_is_active(_display: CGDirectDisplayID) -> c_int {
+    1
+}
+
+/// Resolves CoreGraphics framework symbols (`CoreGraphics.framework`).
+#[must_use]
+pub fn resolve_coregraphics_symbol(symbol_name: &str) -> Option<usize> {
+    let normalized = symbol_name.strip_prefix('_').unwrap_or(symbol_name);
+    let addr: usize = match normalized {
+        "CGAffineTransformIdentity" => (&raw const CG_AFFINE_TRANSFORM_IDENTITY) as usize,
+        "CGRectZero" => (&raw const CG_RECT_ZERO) as usize,
+        "CGAffineTransformMakeScale" => cg_affine_transform_make_scale as *const () as usize,
+        "CGAffineTransformMakeTranslation" => {
+            cg_affine_transform_make_translation as *const () as usize
+        }
+        "CGAffineTransformConcat" => cg_affine_transform_concat as *const () as usize,
+        "CGAffineTransformIsIdentity" => cg_affine_transform_is_identity as *const () as usize,
+        "CGAffineTransformInvert" => cg_affine_transform_invert as *const () as usize,
+        "CGColorSpaceCreateDeviceRGB" => cg_color_space_create_device_rgb as *const () as usize,
+        "CGColorSpaceRelease" => cg_color_space_release as *const () as usize,
+        "CGBitmapContextCreate" => cg_bitmap_context_create as *const () as usize,
+        "CGContextRelease" => cg_context_release as *const () as usize,
+        "CGContextSaveGState" => cg_context_save_gstate as *const () as usize,
+        "CGContextRestoreGState" => cg_context_restore_gstate as *const () as usize,
+        "CGContextSetRGBFillColor" => cg_context_set_rgb_fill_color as *const () as usize,
+        "CGContextSetRGBStrokeColor" => cg_context_set_rgb_stroke_color as *const () as usize,
+        "CGContextSetLineWidth" => cg_context_set_line_width as *const () as usize,
+        "CGContextTranslateCTM" => cg_context_translate_ctm as *const () as usize,
+        "CGContextScaleCTM" => cg_context_scale_ctm as *const () as usize,
+        "CGContextFillRect" => cg_context_fill_rect as *const () as usize,
+        "CGContextStrokeRect" => cg_context_stroke_rect as *const () as usize,
+        "CGContextClearRect" => cg_context_clear_rect as *const () as usize,
+        "CGMainDisplayID" => cg_main_display_id as *const () as usize,
+        "CGDisplayPixelsWide" => cg_display_pixels_wide as *const () as usize,
+        "CGDisplayPixelsHigh" => cg_display_pixels_high as *const () as usize,
+        "CGDisplayBounds" => cg_display_bounds as *const () as usize,
+        "CGDisplayIsActive" => cg_display_is_active as *const () as usize,
+        _ => return None,
+    };
+    Some(addr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cgcontext_fills_flipped_cocoa_rect() {
+        let mut fb = Framebuffer::new(100, 100);
+        let mut ctx = CGContext::from_borrowed_framebuffer(&mut fb);
+        cg_context_set_rgb_fill_color(&raw mut ctx, 1.0, 0.0, 0.0, 1.0);
+        cg_context_fill_rect(
+            &raw mut ctx,
+            CGRect {
+                origin: CGPoint { x: 10.0, y: 10.0 },
+                size: CGSize {
+                    width: 20.0,
+                    height: 20.0,
+                },
+            },
+        );
+        // Cocoa y=10..30 flips to Linux y=70..90.
+        assert_eq!(fb.pixels()[75 * 100 + 15], 0x00ff_0000);
+    }
 }

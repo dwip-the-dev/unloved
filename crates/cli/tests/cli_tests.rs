@@ -80,9 +80,9 @@ fn help_lists_implemented_commands_only() {
     let stdout = String::from_utf8_lossy(&help.stdout);
     assert!(stdout.contains("inspect"));
     assert!(stdout.contains("deps"));
+    assert!(stdout.contains("compatibility"));
     assert!(stdout.contains("run"));
     assert!(stdout.contains("system-info"));
-    assert!(!stdout.contains("compatibility"));
 }
 
 #[test]
@@ -138,6 +138,14 @@ fn inspect_and_deps_work_on_binary_and_app_bundle() {
         .unwrap();
     assert!(deps.status.success());
     assert!(String::from_utf8_lossy(&deps.stdout).contains("/usr/lib/libSystem.B.dylib"));
+
+    let compat = Command::new(unloved_bin())
+        .args(["compatibility"])
+        .arg(&app_dir)
+        .output()
+        .unwrap();
+    assert!(compat.status.success());
+    assert!(String::from_utf8_lossy(&compat.stdout).contains("UNLOVED COMPATIBILITY REPORT"));
 
     let _ = fs::remove_dir_all(&root);
 }

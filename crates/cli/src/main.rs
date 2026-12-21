@@ -11,6 +11,7 @@ use serde::Serialize;
 use tracing::{info, warn};
 use unloved_configuration::UnlovedConfig;
 use unloved_diagnostics::init_logging;
+use unloved_linker::compatibility::analyze_compatibility;
 use unloved_macho::{parse_file, MachFile};
 use unloved_runtime::run_executable;
 
@@ -67,6 +68,20 @@ enum Commands {
         target: PathBuf,
     },
 
+    /// Analyze symbol & framework compatibility gaps for a Mach-O binary or .app bundle
+    Compatibility {
+        /// Path to a Mach-O executable, dylib, or .app bundle
+        target: PathBuf,
+
+        /// Output compatibility report as JSON
+        #[arg(long)]
+        json: bool,
+
+        /// Print all missing symbols instead of category summaries
+        #[arg(long)]
+        all_symbols: bool,
+    },
+
     /// Execute a supported macOS Mach-O executable or .app bundle
     Run {
         /// Path to a Mach-O executable or .app bundle
@@ -112,6 +127,11 @@ fn main() -> Result<()> {
             json,
         ),
         Commands::Deps { target } => cmd_deps(&target),
+        Commands::Compatibility {
+            target,
+            json,
+            all_symbols,
+        } => cmd_compatibility(&target, json, all_symbols),
         Commands::Run { target, args } => {
             let code = cmd_run(&target, &args)?;
             if code != 0 {
@@ -190,6 +210,75 @@ fn cmd_deps(target: &Path) -> Result<()> {
     Ok(())
 }
 
+fn cmd_compatibility(target: &Path, json: bool, all_symbols: bool) -> Result<()> {
+    let (_bundle, binary_path) = resolve_target(target)?;
+    let report = analyze_compatibility(&binary_path).with_context(|| {
+        format!(
+            "failed to analyze compatibility for {}",
+            binary_path.display()
+        )
+    })?;
+
+    if json {
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        return Ok(());
+    }
+
+    println!("UNLOVED COMPATIBILITY REPORT");
+    println!("Target: {}", report.target);
+    println!("Verdict: {}", report.status);
+    println!("Scanned x86_64 Images: {}", report.scanned_images.len());
+    println!(
+        "External Symbols: {} total ({} resolved by Unloved HLE, {} resolved inside bundle, {} missing unique)",
+        report.total_external_symbols,
+        report.resolved_by_unloved,
+        report.resolved_by_guest_images,
+        report.missing_symbol_count
+    );
+
+    if !report.missing_dependencies.is_empty() {
+        println!("\nUnresolved Library/Framework Dependencies:");
+        for dep in &report.missing_dependencies {
+            println!(
+                "  [{}] {} (required by {})",
+                dep.kind, dep.library, dep.required_by
+            );
+        }
+    }
+
+    if !report.gaps_by_category.is_empty() {
+        println!("\nMissing Symbols by Subsystem Category:");
+        for cat in &report.gaps_by_category {
+            println!(
+                "  {:<36} {:>4}  (e.g. {})",
+                cat.name,
+                cat.count,
+                cat.sample_symbols.join(", ")
+            );
+        }
+    }
+
+    if !report.missing_by_library.is_empty() {
+        println!("\nMissing Symbols by Source Library/Framework:");
+        for lib in report.missing_by_library.iter().take(15) {
+            println!("  {:>4}  {}", lib.count, lib.name);
+        }
+    }
+
+    if all_symbols && !report.missing_symbols.is_empty() {
+        println!("\nAll Missing Symbols ({}):", report.missing_symbols.len());
+        for sym in &report.missing_symbols {
+            let weak_tag = if sym.weak { " [weak]" } else { "" };
+            println!(
+                "  [{}] {}{} ({})",
+                sym.category, sym.symbol, weak_tag, sym.library
+            );
+        }
+    }
+
+    Ok(())
+}
+
 fn cmd_run(target: &Path, args: &[String]) -> Result<i32> {
     let (_bundle, binary_path) = resolve_target(target)?;
     let code = run_executable(&binary_path, args)?;
@@ -206,15 +295,21 @@ fn cmd_system_info() {
     println!("Execution Strategy (x86_64): Native Hybrid ABI (HLE + Syscall User Dispatch)");
     println!("Implemented Subsystems:");
     println!("  - macho (Phase 1: Mach-O 64-bit & Universal/Fat static inspection)");
-    println!("  - loader (Phase 2: Mach-O segment mapping & memory protection)");
-    println!("  - linker (Phase 2: dyld chained fixups, opcode binding & libSystem resolution)");
-    println!("  - syscall & darwin (Phase 2: Syscall User Dispatch & core libSystem thunks)");
+    println!("  - loader (Phase 2: GuestArena, segment mapping & mprotect finalization)");
+    println!(
+        "  - linker (Phase 2/4: dyld chained fixups, opcode binding, export tries & TLV setup)"
+    );
+    println!(
+        "  - syscall & darwin (Phase 2/3: Syscall User Dispatch, POSIX/BSD & libdispatch HLE)"
+    );
+    println!("  - mach & networking (Phase 3: Mach ports/VM/semaphores & Darwin sockets/kqueue)");
+    println!("  - objc, corefoundation, foundation (Phase 5: ObjC runtime/ARC & Foundation HLE)");
+    println!("  - graphics, window, coregraphics, appkit (Phase 6: winit/softbuffer Cocoa GUI)");
     println!("  - execution & runtime (Phase 2: Native Hybrid ABI x86_64 runner)");
     println!("  - configuration (TOML runtime configuration)");
     println!("  - diagnostics (structured tracing & compatibility reports)");
-    println!("  - cli (inspect, deps, run, system-info)");
-    println!("Planned Subsystems (not yet implemented):");
-    println!("  - mach (Phase 3)");
-    println!("  - objc, foundation, corefoundation (Phase 5)");
-    println!("  - window, graphics, coregraphics, appkit (Phase 6-7)");
+    println!("  - cli (inspect, deps, compatibility, run, system-info)");
+    println!("Unsupported / Partial Subsystems:");
+    println!("  - swift ABI runtime & SwiftUI/Combine frameworks");
+    println!("  - Metal, CoreText, CoreVideo, Security, FlutterMacOS embedder");
 }

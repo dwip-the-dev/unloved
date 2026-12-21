@@ -1,6 +1,6 @@
 [package]
 name = "unloved-window"
-description = "Linux windowing abstraction (Wayland/X11 via winit) for Unloved"
+description = "Linux windowing abstraction (Wayland/X11 via winit and softbuffer) for Unloved"
 version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
@@ -10,4 +10,8 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+softbuffer.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
+unloved-graphics.workspace = true
+winit.workspace = true

@@ -1,10 +1,17 @@
-//! Linux windowing backend abstraction for Unloved.
-//!
-//! Intended to integrate `winit` across Wayland and X11 in Phase 6.
-//!
-//! Status: Phase 6 (not yet implemented).
+//! Linux windowing backend for Unloved (`winit` + `softbuffer` on Wayland/X11).
 
+use std::num::NonZeroU32;
+use std::sync::Arc;
+
+use softbuffer::{Context, Surface};
 use thiserror::Error;
+use tracing::{debug, info};
+use unloved_graphics::Framebuffer;
+use winit::application::ApplicationHandler;
+use winit::dpi::LogicalSize;
+use winit::event::WindowEvent;
+use winit::event_loop::{ActiveEventLoop, ControlFlow, EventLoop};
+use winit::window::{Window, WindowAttributes, WindowId};
 
 /// Supported Linux display server targets.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -16,6 +23,230 @@ pub enum DisplayBackend {
 /// Errors produced by the windowing subsystem.
 #[derive(Debug, Error)]
 pub enum WindowError {
-    #[error("windowing subsystem is not yet implemented (Phase 6): {0}")]
-    NotImplemented(&'static str),
+    #[error("failed to create Linux event loop: {0}")]
+    EventLoop(String),
+
+    #[error("failed to create native Linux window: {0}")]
+    WindowCreation(String),
+
+    #[error("graphics surface presentation error: {0}")]
+    Surface(String),
+}
+
+/// Configuration for creating a desktop window.
+#[derive(Debug, Clone)]
+pub struct WindowSpec {
+    pub title: String,
+    pub width: u32,
+    pub height: u32,
+    pub resizable: bool,
+}
+
+impl Default for WindowSpec {
+    fn default() -> Self {
+        Self {
+            title: "Unloved Application".to_string(),
+            width: 800,
+            height: 600,
+            resizable: true,
+        }
+    }
+}
+
+/// Callback invoked whenever a window needs to render into its [`Framebuffer`].
+pub type RenderCallback = Box<dyn FnMut(&mut Framebuffer)>;
+
+struct ManagedWindow {
+    spec: WindowSpec,
+    window: Arc<Window>,
+    surface: Surface<Arc<Window>, Arc<Window>>,
+    framebuffer: Framebuffer,
+    on_render: RenderCallback,
+}
+
+struct DesktopApp {
+    pending: Option<(WindowSpec, RenderCallback)>,
+    managed: Option<ManagedWindow>,
+    auto_close_after_frames: Option<u32>,
+    presented_frames: u32,
+    last_error: Option<WindowError>,
+}
+
+impl ApplicationHandler for DesktopApp {
+    fn resumed(&mut self, event_loop: &ActiveEventLoop) {
+        if self.managed.is_some() {
+            return;
+        }
+        let Some((spec, on_render)) = self.pending.take() else {
+            return;
+        };
+
+        let attrs = WindowAttributes::default()
+            .with_title(spec.title.clone())
+            .with_inner_size(LogicalSize::new(
+                f64::from(spec.width),
+                f64::from(spec.height),
+            ))
+            .with_resizable(spec.resizable);
+
+        let window = match event_loop.create_window(attrs) {
+            Ok(w) => Arc::new(w),
+            Err(err) => {
+                self.last_error = Some(WindowError::WindowCreation(err.to_string()));
+                event_loop.exit();
+                return;
+            }
+        };
+
+        let context = match Context::new(Arc::clone(&window)) {
+            Ok(c) => c,
+            Err(err) => {
+                self.last_error = Some(WindowError::Surface(err.to_string()));
+                event_loop.exit();
+                return;
+            }
+        };
+        let surface = match Surface::new(&context, Arc::clone(&window)) {
+            Ok(s) => s,
+            Err(err) => {
+                self.last_error = Some(WindowError::Surface(err.to_string()));
+                event_loop.exit();
+                return;
+            }
+        };
+
+        let phys = window.inner_size();
+        let w = phys.width.max(1);
+        let h = phys.height.max(1);
+        info!(
+            "Opened Linux window '{}' ({}x{}, scale={})",
+            spec.title,
+            w,
+            h,
+            window.scale_factor()
+        );
+        window.request_redraw();
+
+        self.managed = Some(ManagedWindow {
+            spec,
+            window,
+            surface,
+            framebuffer: Framebuffer::new(w as usize, h as usize),
+            on_render,
+        });
+    }
+
+    fn window_event(
+        &mut self,
+        event_loop: &ActiveEventLoop,
+        _window_id: WindowId,
+        event: WindowEvent,
+    ) {
+        let Some(managed) = self.managed.as_mut() else {
+            return;
+        };
+
+        match event {
+            WindowEvent::CloseRequested => {
+                debug!("Window '{}' close requested", managed.spec.title);
+                event_loop.exit();
+            }
+            WindowEvent::Resized(new_size) => {
+                let w = new_size.width.max(1);
+                let h = new_size.height.max(1);
+                managed.framebuffer.resize(w as usize, h as usize);
+                managed.window.request_redraw();
+            }
+            WindowEvent::RedrawRequested => {
+                let size = managed.window.inner_size();
+                let w = size.width.max(1);
+                let h = size.height.max(1);
+                managed.framebuffer.resize(w as usize, h as usize);
+                (managed.on_render)(&mut managed.framebuffer);
+
+                if let (Some(nzw), Some(nzh)) = (NonZeroU32::new(w), NonZeroU32::new(h)) {
+                    if let Err(err) = managed.surface.resize(nzw, nzh) {
+                        self.last_error = Some(WindowError::Surface(err.to_string()));
+                        event_loop.exit();
+                        return;
+                    }
+                    match managed.surface.buffer_mut() {
+                        Ok(mut buf) => {
+                            managed.framebuffer.copy_into_slice(&mut buf);
+                            if let Err(err) = buf.present() {
+                                self.last_error = Some(WindowError::Surface(err.to_string()));
+                                event_loop.exit();
+                                return;
+                            }
+                            self.presented_frames += 1;
+                            if let Some(limit) = self.auto_close_after_frames {
+                                if self.presented_frames >= limit {
+                                    event_loop.exit();
+                                } else {
+                                    managed.window.request_redraw();
+                                }
+                            }
+                        }
+                        Err(err) => {
+                            self.last_error = Some(WindowError::Surface(err.to_string()));
+                            event_loop.exit();
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+/// Detects the active Linux display backend from environment variables.
+#[must_use]
+pub fn detect_display_backend() -> Option<DisplayBackend> {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        Some(DisplayBackend::Wayland)
+    } else if std::env::var_os("DISPLAY").is_some() {
+        Some(DisplayBackend::X11)
+    } else {
+        None
+    }
+}
+
+/// Opens a native Linux window via `winit` and runs the event loop until closed
+/// (or until `auto_close_after_frames` frames have been presented, useful for tests).
+pub fn run_window(
+    spec: WindowSpec,
+    auto_close_after_frames: Option<u32>,
+    on_render: RenderCallback,
+) -> Result<u32, WindowError> {
+    let event_loop = EventLoop::new().map_err(|e| WindowError::EventLoop(e.to_string()))?;
+    event_loop.set_control_flow(ControlFlow::Wait);
+
+    let mut app = DesktopApp {
+        pending: Some((spec, on_render)),
+        managed: None,
+        auto_close_after_frames,
+        presented_frames: 0,
+        last_error: None,
+    };
+    event_loop
+        .run_app(&mut app)
+        .map_err(|e| WindowError::EventLoop(e.to_string()))?;
+
+    if let Some(err) = app.last_error {
+        return Err(err);
+    }
+    Ok(app.presented_frames)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn window_spec_defaults_are_sane() {
+        let spec = WindowSpec::default();
+        assert_eq!(spec.width, 800);
+        assert_eq!(spec.height, 600);
+        assert!(spec.resizable);
+    }
 }

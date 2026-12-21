@@ -10,5 +10,9 @@ publish = false
 workspace = true
 
 [dev-dependencies]
+unloved-appkit.workspace = true
+unloved-coregraphics.workspace = true
 unloved-diagnostics.workspace = true
+unloved-graphics.workspace = true
 unloved-macho.workspace = true
+unloved-objc.workspace = true

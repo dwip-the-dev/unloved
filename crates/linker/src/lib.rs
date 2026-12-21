@@ -5,6 +5,7 @@
 //! and `LC_DYLD_INFO*` rebases/bindings, initializes Mach-O thread-local
 //! variables (`__thread_vars`), and collects image initializers.
 
+pub mod compatibility;
 pub mod exports;
 
 use std::collections::HashMap;
@@ -13,7 +14,9 @@ use std::sync::Arc;
 
 use thiserror::Error;
 use tracing::{debug, error, info, warn};
+use unloved_appkit::{ensure_appkit_initialized, resolve_appkit_symbol};
 use unloved_corefoundation::resolve_corefoundation_symbol;
+use unloved_coregraphics::resolve_coregraphics_symbol;
 use unloved_darwin::{darwin_tlv_get_addr, register_tlv_template, resolve_libsystem_symbol};
 use unloved_foundation::{ensure_foundation_initialized, resolve_foundation_symbol};
 use unloved_loader::{GuestArena, LoaderError, MappedImage};
@@ -135,16 +138,24 @@ impl SymbolResolver {
 
         if is_hle_system_library(library) {
             ensure_foundation_initialized();
+            ensure_appkit_initialized();
             return resolve_libsystem_symbol(symbol)
                 .or_else(|| resolve_mach_symbol(symbol))
                 .or_else(|| resolve_network_symbol(symbol))
                 .or_else(|| resolve_objc_symbol(symbol))
                 .or_else(|| resolve_corefoundation_symbol(symbol))
-                .or_else(|| resolve_foundation_symbol(symbol));
+                .or_else(|| resolve_foundation_symbol(symbol))
+                .or_else(|| resolve_coregraphics_symbol(symbol))
+                .or_else(|| resolve_appkit_symbol(symbol));
         }
 
         if is_hle_framework(library) {
-            return resolve_foundation_symbol(symbol);
+            ensure_foundation_initialized();
+            ensure_appkit_initialized();
+            return resolve_corefoundation_symbol(symbol)
+                .or_else(|| resolve_foundation_symbol(symbol))
+                .or_else(|| resolve_coregraphics_symbol(symbol))
+                .or_else(|| resolve_appkit_symbol(symbol));
         }
 
         if normalized == "dyld_stub_binder" || normalized == "_tlv_bootstrap" {
@@ -155,7 +166,7 @@ impl SymbolResolver {
     }
 }
 
-fn is_hle_system_library(library: &str) -> bool {
+pub(crate) fn is_hle_system_library(library: &str) -> bool {
     library == "self"
         || library.contains("libSystem")
         || library.contains("libsystem_")
@@ -163,8 +174,13 @@ fn is_hle_system_library(library: &str) -> bool {
         || library.contains("libobjc")
 }
 
-fn is_hle_framework(library: &str) -> bool {
-    library.contains("CoreFoundation.framework") || library.contains("Foundation.framework")
+pub(crate) fn is_hle_framework(library: &str) -> bool {
+    library.contains("CoreFoundation.framework")
+        || library.contains("Foundation.framework")
+        || library.contains("CoreGraphics.framework")
+        || library.contains("AppKit.framework")
+        || library.contains("Cocoa.framework")
+        || library.contains("QuartzCore.framework")
 }
 
 struct LoadedUnit {
@@ -462,7 +478,11 @@ impl<'a> GuestExportLookup<'a> {
     }
 }
 
-fn expand_dyld_variables(raw: &str, executable_dir: &Path, loader_dir: &Path) -> PathBuf {
+pub(crate) fn expand_dyld_variables(
+    raw: &str,
+    executable_dir: &Path,
+    loader_dir: &Path,
+) -> PathBuf {
     if let Some(rest) = raw.strip_prefix("@executable_path/") {
         return executable_dir.join(rest);
     }
@@ -478,7 +498,25 @@ fn expand_dyld_variables(raw: &str, executable_dir: &Path, loader_dir: &Path) ->
     PathBuf::from(raw)
 }
 
-fn resolve_dylib_path(
+fn resolve_candidate_file(candidate: &Path) -> Option<PathBuf> {
+    if candidate.is_file() {
+        return Some(candidate.to_path_buf());
+    }
+    // Support frameworks without symlinks (e.g., extracted DMGs): Foo.framework/Foo -> Foo.framework/Versions/A/Foo
+    if let (Some(file_name), Some(parent)) = (candidate.file_name(), candidate.parent()) {
+        let versions_a = parent.join("Versions").join("A").join(file_name);
+        if versions_a.is_file() {
+            return Some(versions_a);
+        }
+        let versions_cur = parent.join("Versions").join("Current").join(file_name);
+        if versions_cur.is_file() {
+            return Some(versions_cur);
+        }
+    }
+    None
+}
+
+pub(crate) fn resolve_dylib_path(
     dep_path: &str,
     executable_dir: &Path,
     loader_dir: &Path,
@@ -486,27 +524,24 @@ fn resolve_dylib_path(
 ) -> Option<PathBuf> {
     if let Some(rest) = dep_path.strip_prefix("@rpath/") {
         for rpath in rpaths {
-            let candidate = rpath.join(rest);
-            if candidate.is_file() {
-                return Some(candidate);
+            if let Some(found) = resolve_candidate_file(&rpath.join(rest)) {
+                return Some(found);
             }
         }
         // Also check common `.app/Contents/Frameworks` relative to `executable_dir`
-        let frameworks_candidate = executable_dir.join("../Frameworks").join(rest);
-        if frameworks_candidate.is_file() {
-            return Some(frameworks_candidate);
+        if let Some(found) =
+            resolve_candidate_file(&executable_dir.join("../Frameworks").join(rest))
+        {
+            return Some(found);
         }
         return None;
     }
 
     let expanded = expand_dyld_variables(dep_path, executable_dir, loader_dir);
-    if expanded.is_file() {
-        return Some(expanded);
-    }
-    None
+    resolve_candidate_file(&expanded)
 }
 
-fn read_x86_64_macho_file(path: &Path) -> Result<(MachOImage, Vec<u8>), LinkerError> {
+pub(crate) fn read_x86_64_macho_file(path: &Path) -> Result<(MachOImage, Vec<u8>), LinkerError> {
     let bytes = std::fs::read(path).map_err(|source| LinkerError::Io {
         path: path.to_path_buf(),
         source,
@@ -539,7 +574,7 @@ fn read_x86_64_macho_file(path: &Path) -> Result<(MachOImage, Vec<u8>), LinkerEr
     }
 }
 
-fn extract_exports(
+pub(crate) fn extract_exports(
     image: &MachOImage,
     bytes: &[u8],
     slide: i64,
@@ -634,6 +669,7 @@ fn setup_tlv_for_unit(
 
 fn realize_objc_for_unit(image: &MachOImage, mapped: &MappedImage) {
     ensure_foundation_initialized();
+    ensure_appkit_initialized();
     let mut objc_sections = Vec::new();
     for seg in &image.segments {
         for sec in &seg.sections {
@@ -1073,35 +1109,44 @@ fn run_rebase_opcodes(
         let imm = u64::from(op_byte & 0x0f);
 
         match opcode {
-            0x00 => break,
-            0x10 => rebase_type = imm as u8,
+            0x00 => break,                   // REBASE_OPCODE_DONE
+            0x10 => rebase_type = imm as u8, // REBASE_OPCODE_SET_TYPE_IMM
             0x20 => {
+                // REBASE_OPCODE_SET_SEGMENT_AND_OFFSET_ULEB
                 seg_index = imm as usize;
                 seg_offset = read_uleb128(stream, &mut pos)?;
             }
-            0x30 => seg_offset = seg_offset.wrapping_add(read_uleb128(stream, &mut pos)?),
+            0x30 => {
+                // REBASE_OPCODE_ADD_ADDR_ULEB
+                seg_offset = seg_offset.wrapping_add(read_uleb128(stream, &mut pos)?);
+            }
             0x40 => {
-                let addr = read_uleb128(stream, &mut pos)?;
-                seg_offset = seg_offset.wrapping_add(addr);
+                // REBASE_OPCODE_ADD_ADDR_IMM_SCALED
+                seg_offset = seg_offset.wrapping_add(imm * 8);
             }
             0x50 => {
+                // REBASE_OPCODE_DO_REBASE_IMM_TIMES
+                for _ in 0..imm {
+                    apply_rebase_at(image, seg_index, seg_offset, rebase_type, mapped, summary)?;
+                    seg_offset = seg_offset.wrapping_add(8);
+                }
+            }
+            0x60 => {
+                // REBASE_OPCODE_DO_REBASE_ULEB_TIMES
                 let count = read_uleb128(stream, &mut pos)?;
                 for _ in 0..count {
                     apply_rebase_at(image, seg_index, seg_offset, rebase_type, mapped, summary)?;
                     seg_offset = seg_offset.wrapping_add(8);
                 }
             }
-            0x60 => {
-                for _ in 0..imm {
-                    apply_rebase_at(image, seg_index, seg_offset, rebase_type, mapped, summary)?;
-                    seg_offset = seg_offset.wrapping_add(8);
-                }
-            }
             0x70 => {
+                // REBASE_OPCODE_DO_REBASE_ADD_ADDR_ULEB
                 apply_rebase_at(image, seg_index, seg_offset, rebase_type, mapped, summary)?;
-                seg_offset = seg_offset.wrapping_add(8 + imm * 8);
+                let skip = read_uleb128(stream, &mut pos)?;
+                seg_offset = seg_offset.wrapping_add(8 + skip);
             }
             0x80 => {
+                // REBASE_OPCODE_DO_REBASE_ULEB_TIMES_SKIPPING_ULEB
                 let count = read_uleb128(stream, &mut pos)?;
                 let skip = read_uleb128(stream, &mut pos)?;
                 for _ in 0..count {
@@ -1175,7 +1220,14 @@ fn run_bind_opcodes(
             }
             0x10 => lib_ordinal = imm as i32,
             0x20 => lib_ordinal = read_uleb128(stream, &mut pos)? as i32,
-            0x30 => lib_ordinal = -(imm as i32),
+            0x30 => {
+                // BIND_OPCODE_SET_DYLIB_SPECIAL_IMM: 4-bit two's complement signed (-1 = 0xf, etc.)
+                lib_ordinal = if imm == 0 {
+                    0
+                } else {
+                    (imm as i8 | !0x0f) as i32
+                };
+            }
             0x40 => {
                 weak = (imm & 0x1) != 0;
                 let rest = stream.get(pos..).ok_or_else(|| {
@@ -1370,6 +1422,12 @@ mod tests {
             .resolve(
                 "/System/Library/Frameworks/AppKit.framework/AppKit",
                 "_NSApplicationMain"
+            )
+            .is_some());
+        assert!(resolver
+            .resolve(
+                "/System/Library/Frameworks/Metal.framework/Metal",
+                "_MTLCreateSystemDefaultDevice"
             )
             .is_none());
     }
