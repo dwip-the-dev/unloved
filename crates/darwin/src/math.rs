@@ -630,7 +630,20 @@ pub fn resolve_math_and_runtime_symbol(normalized: &str) -> Option<usize> {
         "os_signpost_enabled" => darwin_os_signpost_enabled as *const () as usize,
         "__tolower_l" | "___tolower_l" => crate::ctype::darwin_tolower as *const () as usize,
         "__toupper_l" | "___toupper_l" => crate::ctype::darwin_toupper as *const () as usize,
-        "fopen$DARWIN_EXTSN" => host_rtld_sym("fopen").unwrap_or(0),
+        "asprintf_l" => darwin_asprintf_l as *const () as usize,
+        "snprintf_l" => darwin_snprintf_l as *const () as usize,
+        "sscanf_l" => darwin_sscanf_l as *const () as usize,
+        "btowc_l" => host_rtld_sym("btowc")?,
+        "wctob_l" => host_rtld_sym("wctob")?,
+        "mbrlen_l" => host_rtld_sym("mbrlen")?,
+        "mbrtowc_l" => host_rtld_sym("mbrtowc")?,
+        "mbsnrtowcs_l" => host_rtld_sym("mbsnrtowcs")?,
+        "mbsrtowcs_l" => host_rtld_sym("mbsrtowcs")?,
+        "mbtowc_l" => host_rtld_sym("mbtowc")?,
+        "wcrtomb_l" => host_rtld_sym("wcrtomb")?,
+        "wcsnrtombs_l" => host_rtld_sym("wcsnrtombs")?,
+        "localeconv_l" => host_rtld_sym("localeconv")?,
+        "fopen$DARWIN_EXTSN" => host_rtld_sym("fopen")?,
         "asl_log" => darwin_os_signpost_emit as *const () as usize,
         "ldexp" | "frexp" | "modf" | "nextafter" | "scalbn" | "nan" | "nanf" | "remainder"
         | "remainderf" | "remainderl" | "sinl" | "cosl" | "ceill" | "floorl" | "roundl"
@@ -640,14 +653,12 @@ pub fn resolve_math_and_runtime_symbol(normalized: &str) -> Option<usize> {
         | "ungetc" | "flockfile" | "funlockfile" | "putc" | "rewind" | "memchr" | "nanosleep"
         | "sysconf" | "strerror_r" | "strtod" | "strtof" | "strtold" | "strtoll" | "strtoull"
         | "strtod_l" | "strtof_l" | "strtold_l" | "strtoll_l" | "strtoull_l" | "strcoll_l"
-        | "strxfrm_l" | "strftime_l" | "localeconv_l" | "newlocale" | "freelocale"
-        | "setlocale" | "btowc_l" | "mbrlen_l" | "mbrtowc_l" | "mbsnrtowcs_l" | "mbsrtowcs_l"
-        | "mbtowc_l" | "wcrtomb_l" | "wcscoll_l" | "wcsxfrm_l" | "wcsnrtombs_l" | "wctob_l"
-        | "wcslen" | "wcstod" | "wcstof" | "wcstol" | "wcstold" | "wcstoll" | "wcstoul"
-        | "wcstoull" | "wmemchr" | "wmemcmp" | "wmemcpy" | "wmemmove" | "wmemset" | "swprintf"
-        | "catopen" | "catgets" | "catclose" | "dlopen" | "dlsym" | "dlerror" | "backtrace"
-        | "sigaction" | "signal" | "sigaltstack" | "waitpid" | "posix_spawn" | "environ"
-        | "__progname" => {
+        | "strxfrm_l" | "strftime_l" | "newlocale" | "freelocale" | "setlocale" | "wcscoll_l"
+        | "wcsxfrm_l" | "wcslen" | "wcstod" | "wcstof" | "wcstol" | "wcstold" | "wcstoll"
+        | "wcstoul" | "wcstoull" | "wmemchr" | "wmemcmp" | "wmemcpy" | "wmemmove" | "wmemset"
+        | "swprintf" | "catopen" | "catgets" | "catclose" | "dlopen" | "dlsym" | "dlerror"
+        | "backtrace" | "sigaction" | "signal" | "sigaltstack" | "waitpid" | "posix_spawn"
+        | "environ" | "__progname" => {
             return host_rtld_sym(normalized);
         }
 
@@ -804,3 +815,66 @@ pub extern "C" fn darwin_os_log_create(
 pub extern "C" fn darwin_os_signpost_enabled(_log: *const c_void) -> bool {
     false
 }
+
+/// Drops the trailing Darwin `locale_t` parameter (`rdx`) for `snprintf_l(s, n, loc, fmt, ...)`.
+///
+/// # Safety
+/// Must obey `x86_64` SysV variadic C calling convention.
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+pub unsafe extern "C" fn darwin_snprintf_l() {
+    std::arch::naked_asm!(
+        "mov rdx, rcx",
+        "mov rcx, r8",
+        "mov r8, r9",
+        "jmp {target}",
+        target = sym libc::snprintf,
+    );
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe extern "C" fn darwin_snprintf_l() {}
+
+/// Drops the Darwin `locale_t` parameter (`rsi`) for `sscanf_l(s, loc, fmt, ...)`.
+///
+/// # Safety
+/// Must obey `x86_64` SysV variadic C calling convention.
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+pub unsafe extern "C" fn darwin_sscanf_l() {
+    std::arch::naked_asm!(
+        "mov rsi, rdx",
+        "mov rdx, rcx",
+        "mov rcx, r8",
+        "mov r8, r9",
+        "jmp {target}",
+        target = sym libc::sscanf,
+    );
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe extern "C" fn darwin_sscanf_l() {}
+
+unsafe extern "C" {
+    fn asprintf(strp: *mut *mut c_char, fmt: *const c_char, ...) -> c_int;
+}
+
+/// Drops the Darwin `locale_t` parameter (`rsi`) for `asprintf_l(strp, loc, fmt, ...)`.
+///
+/// # Safety
+/// Must obey `x86_64` SysV variadic C calling convention.
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+pub unsafe extern "C" fn darwin_asprintf_l() {
+    std::arch::naked_asm!(
+        "mov rsi, rdx",
+        "mov rdx, rcx",
+        "mov rcx, r8",
+        "mov r8, r9",
+        "jmp {target}",
+        target = sym asprintf,
+    );
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe extern "C" fn darwin_asprintf_l() {}

@@ -303,23 +303,33 @@ fn guest_export_exists(units: &[ScannedUnit], unit_idx: usize, symbol: &str, dep
     let Some(unit) = units.get(unit_idx) else {
         return false;
     };
-    let Some(target) = unit.exports.get(symbol) else {
-        return false;
-    };
-    match target {
-        ExportTarget::Address { .. } => true,
-        ExportTarget::Reexport {
-            lib_ordinal,
-            import_name,
-        } => {
-            if *lib_ordinal > 0 {
-                if let Some(Some(next_idx)) = unit.dep_indices.get((*lib_ordinal - 1) as usize) {
-                    return guest_export_exists(units, *next_idx, import_name, depth + 1);
+    if let Some(target) = unit.exports.get(symbol) {
+        return match target {
+            ExportTarget::Address { .. } => true,
+            ExportTarget::Reexport {
+                lib_ordinal,
+                import_name,
+            } => {
+                if *lib_ordinal > 0 {
+                    if let Some(Some(next_idx)) = unit.dep_indices.get((*lib_ordinal - 1) as usize)
+                    {
+                        return guest_export_exists(units, *next_idx, import_name, depth + 1);
+                    }
+                }
+                false
+            }
+        };
+    }
+    for (dep_idx, dep) in unit.image.dependencies.iter().enumerate() {
+        if dep.kind == DependencyKind::Reexport {
+            if let Some(Some(next_idx)) = unit.dep_indices.get(dep_idx) {
+                if guest_export_exists(units, *next_idx, symbol, depth + 1) {
+                    return true;
                 }
             }
-            false
         }
     }
+    false
 }
 
 fn categorize_missing_symbol(symbol: &str, library: &str) -> &'static str {

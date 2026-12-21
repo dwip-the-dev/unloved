@@ -305,12 +305,15 @@ fn cmd_system_info() {
     println!("  - mach & networking (Phase 3: Mach ports/VM/semaphores & Darwin sockets/kqueue)");
     println!("  - objc, corefoundation, foundation (Phase 5: ObjC runtime/ARC & Foundation HLE)");
     println!("  - security (SecRandomCopyBytes, Keychain SecItem*, SecCertificate/Policy, kSec*)");
+    println!(
+        "  - coretext & metal (CTFont/CTLine metrics, ImageIO, MTLDevice/IOSurface/CVDisplayLink)"
+    );
     println!("  - graphics, window, coregraphics, appkit (Phase 6: winit/softbuffer Cocoa GUI & QuartzCore)");
     println!("  - execution & runtime (Phase 2: Native Hybrid ABI x86_64 runner)");
     println!("  - configuration (TOML runtime configuration)");
     println!("  - diagnostics (structured tracing & compatibility reports)");
     println!("  - cli (inspect, deps, compatibility, run, system-info)");
     println!("Unsupported / Partial Subsystems:");
-    println!("  - swift ABI runtime & SwiftUI/Combine frameworks");
-    println!("  - Metal, CoreText, CoreVideo, AVFoundation, FlutterMacOS embedder");
+    println!("  - swift ABI overlays (libswiftFoundation, Combine, SwiftUI)");
+    println!("  - Metal AIR shader execution & FlutterMacOS Cocoa embedder");
 }

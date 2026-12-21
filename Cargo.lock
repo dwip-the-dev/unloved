@@ -1837,6 +1837,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "unloved-coretext"
+version = "0.1.0"
+dependencies = [
+ "thiserror 2.0.21",
+ "tracing",
+ "unloved-corefoundation",
+ "unloved-coregraphics",
+]
+
+[[package]]
 name = "unloved-darwin"
 version = "0.1.0"
 dependencies = [
@@ -1907,11 +1917,13 @@ dependencies = [
  "unloved-appkit",
  "unloved-corefoundation",
  "unloved-coregraphics",
+ "unloved-coretext",
  "unloved-darwin",
  "unloved-foundation",
  "unloved-loader",
  "unloved-mach",
  "unloved-macho",
+ "unloved-metal",
  "unloved-networking",
  "unloved-objc",
  "unloved-security",
@@ -1942,6 +1954,18 @@ dependencies = [
  "goblin",
  "serde",
  "thiserror 2.0.21",
+]
+
+[[package]]
+name = "unloved-metal"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "thiserror 2.0.21",
+ "tracing",
+ "unloved-corefoundation",
+ "unloved-graphics",
+ "unloved-objc",
 ]
 
 [[package]]

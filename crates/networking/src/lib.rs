@@ -742,6 +742,54 @@ pub unsafe extern "C" fn darwin_kevent(
 
 /// Resolves a Darwin networking / kqueue symbol name to its host compatibility pointer.
 #[must_use]
+pub extern "C" fn darwin_sc_network_reachability_create(
+    _alloc: *const c_void,
+    _addr_or_name: *const c_void,
+) -> *mut c_void {
+    Box::into_raw(Box::new(1usize)).cast()
+}
+
+/// # Safety
+/// `flags` must be writable.
+pub unsafe extern "C" fn darwin_sc_network_reachability_get_flags(
+    _target: *const c_void,
+    flags: *mut u32,
+) -> u8 {
+    if flags.is_null() {
+        return 0;
+    }
+    // Check whether at least one non-loopback interface is UP on Linux host.
+    let mut reachable = false;
+    let mut ifap: *mut libc::ifaddrs = ptr::null_mut();
+    // SAFETY: Standard POSIX/Linux `getifaddrs`.
+    if unsafe { libc::getifaddrs(&raw mut ifap) } == 0 && !ifap.is_null() {
+        let mut cur = ifap;
+        while !cur.is_null() {
+            // SAFETY: Node in linked list returned by `getifaddrs`.
+            let ifa = unsafe { &*cur };
+            let up = (ifa.ifa_flags & (libc::IFF_UP as u32)) != 0;
+            let loopback = (ifa.ifa_flags & (libc::IFF_LOOPBACK as u32)) != 0;
+            if up && !loopback {
+                reachable = true;
+                break;
+            }
+            cur = ifa.ifa_next;
+        }
+        // SAFETY: Releases `getifaddrs` list.
+        unsafe { libc::freeifaddrs(ifap) };
+    }
+    // kSCNetworkReachabilityFlagsReachable = 1 << 1
+    // SAFETY: Caller passes writable `flags`.
+    unsafe { *flags = if reachable { 0x02 } else { 0 } };
+    1
+}
+
+pub extern "C" fn darwin_sc_network_reachability_noop() -> u8 {
+    1
+}
+
+/// Resolves a Darwin networking/socket/kqueue/SystemConfiguration symbol name.
+#[must_use]
 pub fn resolve_network_symbol(symbol_name: &str) -> Option<usize> {
     let normalized = symbol_name.strip_prefix('_').unwrap_or(symbol_name);
     let addr: usize = match normalized {
@@ -768,6 +816,18 @@ pub fn resolve_network_symbol(symbol_name: &str) -> Option<usize> {
         "select" => libc::select as *const () as usize,
         "kqueue" => darwin_kqueue as *const () as usize,
         "kevent" => darwin_kevent as *const () as usize,
+        "SCNetworkReachabilityCreateWithAddress" | "SCNetworkReachabilityCreateWithName" => {
+            darwin_sc_network_reachability_create as *const () as usize
+        }
+        "SCNetworkReachabilityGetFlags" => {
+            darwin_sc_network_reachability_get_flags as *const () as usize
+        }
+        "SCNetworkReachabilitySetCallback"
+        | "SCNetworkReachabilityScheduleWithRunLoop"
+        | "SCNetworkReachabilityUnscheduleFromRunLoop"
+        | "SCNetworkReachabilitySetDispatchQueue" => {
+            darwin_sc_network_reachability_noop as *const () as usize
+        }
         _ => return None,
     };
     Some(addr)

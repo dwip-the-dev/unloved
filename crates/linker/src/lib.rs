@@ -18,6 +18,7 @@ use tracing::{debug, error, info, warn};
 use unloved_appkit::{ensure_appkit_initialized, resolve_appkit_symbol};
 use unloved_corefoundation::resolve_corefoundation_symbol;
 use unloved_coregraphics::resolve_coregraphics_symbol;
+use unloved_coretext::{ensure_coretext_initialized, resolve_coretext_symbol};
 use unloved_darwin::{
     clear_guest_dyld_images, darwin_tlv_get_addr, register_guest_dyld_image, register_tlv_template,
     resolve_libsystem_symbol,
@@ -26,6 +27,7 @@ use unloved_foundation::{ensure_foundation_initialized, resolve_foundation_symbo
 use unloved_loader::{GuestArena, LoaderError, MappedImage};
 use unloved_mach::resolve_mach_symbol;
 use unloved_macho::{parse_bytes, Architecture, DependencyKind, MachFile, MachOError, MachOImage};
+use unloved_metal::{ensure_metal_initialized, resolve_metal_symbol};
 use unloved_networking::resolve_network_symbol;
 use unloved_objc::{realize_guest_objc_sections, resolve_objc_symbol};
 use unloved_security::{ensure_security_initialized, resolve_security_symbol};
@@ -144,6 +146,8 @@ impl SymbolResolver {
         if is_hle_system_library(library) {
             ensure_foundation_initialized();
             ensure_appkit_initialized();
+            ensure_metal_initialized();
+            ensure_coretext_initialized();
             return resolve_libsystem_symbol(symbol)
                 .or_else(|| resolve_mach_symbol(symbol))
                 .or_else(|| resolve_network_symbol(symbol))
@@ -151,18 +155,25 @@ impl SymbolResolver {
                 .or_else(|| resolve_corefoundation_symbol(symbol))
                 .or_else(|| resolve_foundation_symbol(symbol))
                 .or_else(|| resolve_coregraphics_symbol(symbol))
-                .or_else(|| resolve_appkit_symbol(symbol));
+                .or_else(|| resolve_coretext_symbol(symbol))
+                .or_else(|| resolve_appkit_symbol(symbol))
+                .or_else(|| resolve_metal_symbol(symbol));
         }
 
         if is_hle_framework(library) {
             ensure_foundation_initialized();
             ensure_appkit_initialized();
             ensure_security_initialized();
+            ensure_metal_initialized();
+            ensure_coretext_initialized();
             return resolve_corefoundation_symbol(symbol)
                 .or_else(|| resolve_foundation_symbol(symbol))
                 .or_else(|| resolve_coregraphics_symbol(symbol))
+                .or_else(|| resolve_coretext_symbol(symbol))
                 .or_else(|| resolve_appkit_symbol(symbol))
-                .or_else(|| resolve_security_symbol(symbol));
+                .or_else(|| resolve_metal_symbol(symbol))
+                .or_else(|| resolve_security_symbol(symbol))
+                .or_else(|| resolve_network_symbol(symbol));
         }
 
         if normalized == "dyld_stub_binder" || normalized == "_tlv_bootstrap" {
@@ -185,10 +196,19 @@ pub(crate) fn is_hle_framework(library: &str) -> bool {
     library.contains("CoreFoundation.framework")
         || library.contains("Foundation.framework")
         || library.contains("CoreGraphics.framework")
+        || library.contains("CoreText.framework")
+        || library.contains("ImageIO.framework")
+        || library.contains("ApplicationServices.framework")
+        || library.contains("Carbon.framework")
         || library.contains("AppKit.framework")
         || library.contains("Cocoa.framework")
         || library.contains("QuartzCore.framework")
+        || library.contains("Metal.framework")
+        || library.contains("MetalPerformanceShaders.framework")
+        || library.contains("IOSurface.framework")
+        || library.contains("CoreVideo.framework")
         || library.contains("Security.framework")
+        || library.contains("SystemConfiguration.framework")
 }
 
 struct LoadedUnit {
@@ -285,6 +305,13 @@ impl DynamicLinker {
                             .map(|(k, v)| (k.clone(), v.clone()))
                             .collect(),
                         u.dep_indices.clone(),
+                        u.image
+                            .dependencies
+                            .iter()
+                            .enumerate()
+                            .filter(|(_, d)| d.kind == DependencyKind::Reexport)
+                            .filter_map(|(di, _)| u.dep_indices.get(di).copied().flatten())
+                            .collect(),
                     )
                 })
                 .collect();
@@ -470,7 +497,12 @@ impl DynamicLinker {
     }
 }
 
-type UnitExportEntry = (usize, Vec<(String, ExportTarget)>, Vec<Option<usize>>);
+type UnitExportEntry = (
+    usize,
+    Vec<(String, ExportTarget)>,
+    Vec<Option<usize>>,
+    Vec<usize>,
+);
 
 struct GuestExportLookup<'a> {
     tables: &'a [UnitExportEntry],
@@ -493,7 +525,7 @@ impl<'a> GuestExportLookup<'a> {
         if depth > 16 {
             return None;
         }
-        let (base_addr, exports, unit_deps) = self.tables.get(unit_idx)?;
+        let (base_addr, exports, unit_deps, reexport_units) = self.tables.get(unit_idx)?;
         for (name, target) in exports {
             if name == symbol {
                 return match target {
@@ -521,6 +553,11 @@ impl<'a> GuestExportLookup<'a> {
                         None
                     }
                 };
+            }
+        }
+        for &reexp_unit in reexport_units {
+            if let Some(addr) = self.resolve_in_unit(reexp_unit, symbol, depth + 1) {
+                return Some(addr);
             }
         }
         None
@@ -1525,6 +1562,18 @@ mod tests {
             .resolve(
                 "/System/Library/Frameworks/Metal.framework/Metal",
                 "_MTLCreateSystemDefaultDevice"
+            )
+            .is_some());
+        assert!(resolver
+            .resolve(
+                "/System/Library/Frameworks/CoreText.framework/CoreText",
+                "_CTFontCreateWithName"
+            )
+            .is_some());
+        assert!(resolver
+            .resolve(
+                "/System/Library/Frameworks/StoreKit.framework/StoreKit",
+                "_SKStoreReviewController"
             )
             .is_none());
     }
