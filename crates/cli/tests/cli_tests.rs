@@ -71,7 +71,7 @@ fn version_and_system_info_succeed() {
 }
 
 #[test]
-fn help_does_not_advertise_unimplemented_run_command() {
+fn help_lists_implemented_commands_only() {
     let help = Command::new(unloved_bin())
         .arg("--help")
         .output()
@@ -80,8 +80,9 @@ fn help_does_not_advertise_unimplemented_run_command() {
     let stdout = String::from_utf8_lossy(&help.stdout);
     assert!(stdout.contains("inspect"));
     assert!(stdout.contains("deps"));
+    assert!(stdout.contains("run"));
     assert!(stdout.contains("system-info"));
-    assert!(!stdout.contains("\n  run "));
+    assert!(!stdout.contains("compatibility"));
 }
 
 #[test]

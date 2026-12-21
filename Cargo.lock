@@ -177,6 +177,12 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "20870f649af7073d53e38067b2a84312175d56ea15217e1b15bc83506ec50afb"
 
 [[package]]
+name = "libc"
+version = "0.2.192"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "8cccbe505377e09edd634cc071be482879f2a2c6e8503a71693da34dba924308"
+
+[[package]]
 name = "log"
 version = "0.4.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -522,6 +528,7 @@ dependencies = [
  "unloved-configuration",
  "unloved-diagnostics",
  "unloved-macho",
+ "unloved-runtime",
 ]
 
 [[package]]
@@ -551,7 +558,9 @@ dependencies = [
 name = "unloved-darwin"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "thiserror",
+ "tracing",
 ]
 
 [[package]]
@@ -579,7 +588,10 @@ name = "unloved-execution"
 version = "0.1.0"
 dependencies = [
  "thiserror",
+ "tracing",
+ "unloved-loader",
  "unloved-macho",
+ "unloved-syscall",
 ]
 
 [[package]]
@@ -601,13 +613,19 @@ name = "unloved-linker"
 version = "0.1.0"
 dependencies = [
  "thiserror",
+ "tracing",
+ "unloved-darwin",
+ "unloved-loader",
+ "unloved-macho",
 ]
 
 [[package]]
 name = "unloved-loader"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "thiserror",
+ "tracing",
  "unloved-macho",
 ]
 
@@ -646,13 +664,20 @@ name = "unloved-runtime"
 version = "0.1.0"
 dependencies = [
  "thiserror",
+ "tracing",
+ "unloved-execution",
+ "unloved-linker",
+ "unloved-loader",
+ "unloved-macho",
 ]
 
 [[package]]
 name = "unloved-syscall"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "thiserror",
+ "unloved-darwin",
 ]
 
 [[package]]

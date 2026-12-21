@@ -12,7 +12,8 @@ pub mod types;
 pub use error::MachOError;
 pub use parser::{parse_bytes, parse_file};
 pub use types::{
-    Architecture, BuildVersionInfo, CodeSignatureInfo, DependencyKind, DylibDependency,
-    DysymtabInfo, Endianness, FatBinary, FatSlice, FileType, LoadCommandInfo, MachFile,
-    MachOHeader, MachOImage, SectionInfo, SegmentInfo, SymbolInfo, UnsupportedFeature,
+    Architecture, BuildVersionInfo, CodeSignatureInfo, DependencyKind, DyldInfoSpan,
+    DylibDependency, DysymtabInfo, Endianness, FatBinary, FatSlice, FileType, LinkeditDataSpan,
+    LoadCommandInfo, MachFile, MachOHeader, MachOImage, SectionInfo, SegmentInfo, SymbolInfo,
+    UnsupportedFeature,
 };

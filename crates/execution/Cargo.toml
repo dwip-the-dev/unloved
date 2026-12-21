@@ -11,4 +11,7 @@ workspace = true
 
 [dependencies]
 thiserror.workspace = true
+tracing.workspace = true
+unloved-loader.workspace = true
 unloved-macho.workspace = true
+unloved-syscall.workspace = true

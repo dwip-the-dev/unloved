@@ -6,7 +6,7 @@
 |---|---|---|---|
 | **Phase 0** | Research & Architecture | **Completed** | Documented architecture, Darwin ABI analysis, execution strategy, workspace, CI |
 | **Phase 1** | Mach-O Inspection | **Completed (Initial)** | `unloved inspect` & `unloved deps` safely parse 64-bit, Fat, and `.app` bundles with tests |
-| **Phase 2** | Minimal Executable Compatibility | Next | Real minimal `hello_macos` Mach-O executes and exits with expected stdout and status |
+| **Phase 2** | Minimal Executable Compatibility | **Completed** | Real `x86_64` Mach-O `hello_macos` executes via `unloved run` (`printf`/`puts` + raw Darwin `syscall`) |
 | **Phase 3** | Darwin Runtime | Planned | File, memory, thread, sync, time, networking, and errno layers with independent tests |
 | **Phase 4** | Dynamic Linking | Planned | Dylib loading, symbol resolution, relocations, chained fixups, init routines |
 | **Phase 5** | Objective-C & Foundation | Planned | Small Objective-C / Foundation macOS CLI binary executes under Unloved |
@@ -16,8 +16,8 @@
 
 ## LocalSend Milestones
 
-- [ ] **LS-01**: Inspect and document the `LocalSend.app` application bundle
-- [ ] **LS-02**: Identify Mach-O architecture and dylib/framework dependencies
+- [x] **LS-01**: Inspect and document the `LocalSend.app` application bundle (`LocalSend-1.19.1.dmg`, `org.localsend.localsendApp`, 28 bundled frameworks)
+- [x] **LS-02**: Identify Mach-O architecture (`x86_64` + `arm64` Universal/Fat) and dylib/framework dependencies (`FlutterMacOS.framework`, `App.framework`, `rust_lib_localsend_app.framework`, Swift/ObjC/Cocoa/Metal/IOSurface)
 - [ ] **LS-03**: Identify required macOS framework and Objective-C symbols
 - [ ] **LS-04**: Produce a dependency and API compatibility report
 - [ ] **LS-05**: Establish executable loading for a minimal test application

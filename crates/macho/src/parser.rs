@@ -179,9 +179,9 @@ fn parse_single_macho(bytes: &[u8]) -> Result<MachOImage, MachOError> {
         build_versions,
         dysymtab,
         code_signature,
-        has_dyld_chained_fixups,
-        has_dyld_exports_trie,
-        has_dyld_info,
+        dyld_chained_fixups,
+        dyld_exports_trie,
+        dyld_info,
         is_encrypted,
         cmd_unsupported,
     ) = extract_load_commands(bytes, &macho)?;
@@ -220,9 +220,12 @@ fn parse_single_macho(bytes: &[u8]) -> Result<MachOImage, MachOError> {
         symbol_parse_warning,
         dysymtab,
         code_signature,
-        has_dyld_chained_fixups,
-        has_dyld_exports_trie,
-        has_dyld_info,
+        has_dyld_chained_fixups: dyld_chained_fixups.is_some(),
+        dyld_chained_fixups,
+        has_dyld_exports_trie: dyld_exports_trie.is_some(),
+        dyld_exports_trie,
+        has_dyld_info: dyld_info.is_some(),
+        dyld_info,
         is_encrypted,
         unsupported_features,
     })
@@ -336,9 +339,9 @@ fn extract_load_commands(
         Vec<BuildVersionInfo>,
         Option<DysymtabInfo>,
         Option<crate::types::CodeSignatureInfo>,
-        bool,
-        bool,
-        bool,
+        Option<crate::types::LinkeditDataSpan>,
+        Option<crate::types::LinkeditDataSpan>,
+        Option<crate::types::DyldInfoSpan>,
         bool,
         Vec<UnsupportedFeature>,
     ),
@@ -353,9 +356,9 @@ fn extract_load_commands(
     let mut build_versions = Vec::new();
     let mut dysymtab = None;
     let mut code_signature = None;
-    let mut has_dyld_chained_fixups = false;
-    let mut has_dyld_exports_trie = false;
-    let mut has_dyld_info = false;
+    let mut dyld_chained_fixups = None;
+    let mut dyld_exports_trie = None;
+    let mut dyld_info = None;
     let mut is_encrypted = false;
     let mut unsupported = Vec::new();
 
@@ -515,21 +518,38 @@ fn extract_load_commands(
                 code_signature = Some(sig);
             }
             CommandVariant::DyldChainedFixups(data) => {
-                has_dyld_chained_fixups = true;
+                dyld_chained_fixups = Some(crate::types::LinkeditDataSpan {
+                    dataoff: data.dataoff,
+                    datasize: data.datasize,
+                });
                 detail = Some(format!(
                     "offset=0x{:x}, size={}",
                     data.dataoff, data.datasize
                 ));
             }
             CommandVariant::DyldExportsTrie(data) => {
-                has_dyld_exports_trie = true;
+                dyld_exports_trie = Some(crate::types::LinkeditDataSpan {
+                    dataoff: data.dataoff,
+                    datasize: data.datasize,
+                });
                 detail = Some(format!(
                     "offset=0x{:x}, size={}",
                     data.dataoff, data.datasize
                 ));
             }
-            CommandVariant::DyldInfo(_) | CommandVariant::DyldInfoOnly(_) => {
-                has_dyld_info = true;
+            CommandVariant::DyldInfo(info) | CommandVariant::DyldInfoOnly(info) => {
+                dyld_info = Some(crate::types::DyldInfoSpan {
+                    rebase_off: info.rebase_off,
+                    rebase_size: info.rebase_size,
+                    bind_off: info.bind_off,
+                    bind_size: info.bind_size,
+                    weak_bind_off: info.weak_bind_off,
+                    weak_bind_size: info.weak_bind_size,
+                    lazy_bind_off: info.lazy_bind_off,
+                    lazy_bind_size: info.lazy_bind_size,
+                    export_off: info.export_off,
+                    export_size: info.export_size,
+                });
             }
             CommandVariant::EncryptionInfo64(enc) => {
                 if enc.cryptid != 0 {
@@ -572,9 +592,9 @@ fn extract_load_commands(
         build_versions,
         dysymtab,
         code_signature,
-        has_dyld_chained_fixups,
-        has_dyld_exports_trie,
-        has_dyld_info,
+        dyld_chained_fixups,
+        dyld_exports_trie,
+        dyld_info,
         is_encrypted,
         unsupported,
     ))

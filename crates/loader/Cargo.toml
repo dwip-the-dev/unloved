@@ -10,5 +10,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+libc.workspace = true
 thiserror.workspace = true
+tracing.workspace = true
 unloved-macho.workspace = true

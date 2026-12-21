@@ -319,6 +319,28 @@ pub struct UnsupportedFeature {
     pub reason: String,
 }
 
+/// A byte span within `__LINKEDIT` referenced by a linkedit data load command.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LinkeditDataSpan {
+    pub dataoff: u32,
+    pub datasize: u32,
+}
+
+/// File offset/size spans from `LC_DYLD_INFO` or `LC_DYLD_INFO_ONLY`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DyldInfoSpan {
+    pub rebase_off: u32,
+    pub rebase_size: u32,
+    pub bind_off: u32,
+    pub bind_size: u32,
+    pub weak_bind_off: u32,
+    pub weak_bind_size: u32,
+    pub lazy_bind_off: u32,
+    pub lazy_bind_size: u32,
+    pub export_off: u32,
+    pub export_size: u32,
+}
+
 /// Complete, validated representation of a single Mach-O binary image.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct MachOImage {
@@ -338,8 +360,11 @@ pub struct MachOImage {
     pub dysymtab: Option<DysymtabInfo>,
     pub code_signature: Option<CodeSignatureInfo>,
     pub has_dyld_chained_fixups: bool,
+    pub dyld_chained_fixups: Option<LinkeditDataSpan>,
     pub has_dyld_exports_trie: bool,
+    pub dyld_exports_trie: Option<LinkeditDataSpan>,
     pub has_dyld_info: bool,
+    pub dyld_info: Option<DyldInfoSpan>,
     pub is_encrypted: bool,
     pub unsupported_features: Vec<UnsupportedFeature>,
 }

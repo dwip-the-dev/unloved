@@ -12,6 +12,7 @@ use tracing::{info, warn};
 use unloved_configuration::UnlovedConfig;
 use unloved_diagnostics::init_logging;
 use unloved_macho::{parse_file, MachFile};
+use unloved_runtime::run_executable;
 
 use crate::bundle::{inspect_app_bundle, AppBundleInfo};
 use crate::printer::{print_bundle_header, print_dependencies, print_mach_file, InspectOptions};
@@ -66,6 +67,16 @@ enum Commands {
         target: PathBuf,
     },
 
+    /// Execute a supported macOS Mach-O executable or .app bundle
+    Run {
+        /// Path to a Mach-O executable or .app bundle
+        target: PathBuf,
+
+        /// Arguments passed to the guest application
+        #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+        args: Vec<String>,
+    },
+
     /// Display host system and Unloved runtime subsystem status
     SystemInfo,
 }
@@ -101,6 +112,13 @@ fn main() -> Result<()> {
             json,
         ),
         Commands::Deps { target } => cmd_deps(&target),
+        Commands::Run { target, args } => {
+            let code = cmd_run(&target, &args)?;
+            if code != 0 {
+                std::process::exit(code);
+            }
+            Ok(())
+        }
         Commands::SystemInfo => {
             cmd_system_info();
             Ok(())
@@ -172,6 +190,12 @@ fn cmd_deps(target: &Path) -> Result<()> {
     Ok(())
 }
 
+fn cmd_run(target: &Path, args: &[String]) -> Result<i32> {
+    let (_bundle, binary_path) = resolve_target(target)?;
+    let code = run_executable(&binary_path, args)?;
+    Ok(code)
+}
+
 fn cmd_system_info() {
     println!("Unloved Runtime v{}", env!("CARGO_PKG_VERSION"));
     println!("Host OS: {}", std::env::consts::OS);
@@ -179,15 +203,18 @@ fn cmd_system_info() {
     if let Ok(release) = std::fs::read_to_string("/proc/sys/kernel/osrelease") {
         println!("Kernel Release: {}", release.trim());
     }
-    println!("Execution Strategy (x86_64): Native Hybrid ABI (HLE + Syscall User Dispatch, planned Phase 2)");
+    println!("Execution Strategy (x86_64): Native Hybrid ABI (HLE + Syscall User Dispatch)");
     println!("Implemented Subsystems:");
     println!("  - macho (Phase 1: Mach-O 64-bit & Universal/Fat static inspection)");
+    println!("  - loader (Phase 2: Mach-O segment mapping & memory protection)");
+    println!("  - linker (Phase 2: dyld chained fixups, opcode binding & libSystem resolution)");
+    println!("  - syscall & darwin (Phase 2: Syscall User Dispatch & core libSystem thunks)");
+    println!("  - execution & runtime (Phase 2: Native Hybrid ABI x86_64 runner)");
     println!("  - configuration (TOML runtime configuration)");
     println!("  - diagnostics (structured tracing & compatibility reports)");
-    println!("  - cli (inspect, deps, system-info)");
+    println!("  - cli (inspect, deps, run, system-info)");
     println!("Planned Subsystems (not yet implemented):");
-    println!("  - loader, execution, syscall, darwin, mach (Phase 2-3)");
-    println!("  - linker (Phase 4)");
+    println!("  - mach (Phase 3)");
     println!("  - objc, foundation, corefoundation (Phase 5)");
     println!("  - window, graphics, coregraphics, appkit (Phase 6-7)");
 }
