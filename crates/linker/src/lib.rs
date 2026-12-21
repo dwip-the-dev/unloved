@@ -7,6 +7,7 @@
 
 pub mod compatibility;
 pub mod exports;
+pub mod lazy_trap;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -17,13 +18,17 @@ use tracing::{debug, error, info, warn};
 use unloved_appkit::{ensure_appkit_initialized, resolve_appkit_symbol};
 use unloved_corefoundation::resolve_corefoundation_symbol;
 use unloved_coregraphics::resolve_coregraphics_symbol;
-use unloved_darwin::{darwin_tlv_get_addr, register_tlv_template, resolve_libsystem_symbol};
+use unloved_darwin::{
+    clear_guest_dyld_images, darwin_tlv_get_addr, register_guest_dyld_image, register_tlv_template,
+    resolve_libsystem_symbol,
+};
 use unloved_foundation::{ensure_foundation_initialized, resolve_foundation_symbol};
 use unloved_loader::{GuestArena, LoaderError, MappedImage};
 use unloved_mach::resolve_mach_symbol;
 use unloved_macho::{parse_bytes, Architecture, DependencyKind, MachFile, MachOError, MachOImage};
 use unloved_networking::resolve_network_symbol;
 use unloved_objc::{realize_guest_objc_sections, resolve_objc_symbol};
+use unloved_security::{ensure_security_initialized, resolve_security_symbol};
 
 use crate::exports::{parse_export_trie, read_sleb128, read_uleb128, ExportTarget};
 
@@ -152,10 +157,12 @@ impl SymbolResolver {
         if is_hle_framework(library) {
             ensure_foundation_initialized();
             ensure_appkit_initialized();
+            ensure_security_initialized();
             return resolve_corefoundation_symbol(symbol)
                 .or_else(|| resolve_foundation_symbol(symbol))
                 .or_else(|| resolve_coregraphics_symbol(symbol))
-                .or_else(|| resolve_appkit_symbol(symbol));
+                .or_else(|| resolve_appkit_symbol(symbol))
+                .or_else(|| resolve_security_symbol(symbol));
         }
 
         if normalized == "dyld_stub_binder" || normalized == "_tlv_bootstrap" {
@@ -181,9 +188,11 @@ pub(crate) fn is_hle_framework(library: &str) -> bool {
         || library.contains("AppKit.framework")
         || library.contains("Cocoa.framework")
         || library.contains("QuartzCore.framework")
+        || library.contains("Security.framework")
 }
 
 struct LoadedUnit {
+    path: String,
     image: MachOImage,
     bytes: Vec<u8>,
     mapped: MappedImage,
@@ -229,7 +238,8 @@ impl DynamicLinker {
             .unwrap_or_else(|| Path::new("."))
             .to_path_buf();
 
-        let arena = GuestArena::reserve(256 * 1024 * 1024)?;
+        clear_guest_dyld_images();
+        let arena = GuestArena::reserve(512 * 1024 * 1024)?;
         let mut units: Vec<LoadedUnit> = Vec::new();
         let mut by_path: HashMap<PathBuf, usize> = HashMap::new();
         let mut post_order: Vec<usize> = Vec::new();
@@ -330,6 +340,24 @@ impl DynamicLinker {
             collect_initializers(&unit.image, &unit.mapped, &mut initializers)?;
             unit.mapped.finalize_protections()?;
             executable_ranges.extend_from_slice(unit.mapped.executable_ranges());
+            let start_addr = unit.mapped.base_addr();
+            let end_addr = start_addr + unit.mapped.mapped_len();
+            let header_addr = unit
+                .image
+                .segments
+                .iter()
+                .find(|s| s.name == "__TEXT")
+                .and_then(|s| unit.mapped.resolve_guest_va(s.vmaddr))
+                .map(|p| p as usize)
+                .unwrap_or(start_addr);
+            register_guest_dyld_image(
+                header_addr,
+                unit.mapped.slide() as isize,
+                start_addr,
+                end_addr,
+                &unit.path,
+                idx == main_idx,
+            );
         }
 
         let images = units.into_iter().map(|u| u.mapped).collect();
@@ -378,6 +406,7 @@ impl DynamicLinker {
         let idx = units.len();
         by_path.insert(canonical, idx);
         units.push(LoadedUnit {
+            path: unit_path.to_string_lossy().into_owned(),
             image: image.clone(),
             bytes,
             mapped,
@@ -1254,6 +1283,7 @@ fn run_bind_opcodes(
                     lib_ordinal,
                     &symbol_name,
                     weak,
+                    is_lazy,
                     addend,
                     mapped,
                     resolver,
@@ -1270,6 +1300,7 @@ fn run_bind_opcodes(
                     lib_ordinal,
                     &symbol_name,
                     weak,
+                    is_lazy,
                     addend,
                     mapped,
                     resolver,
@@ -1286,6 +1317,7 @@ fn run_bind_opcodes(
                     lib_ordinal,
                     &symbol_name,
                     weak,
+                    is_lazy,
                     addend,
                     mapped,
                     resolver,
@@ -1305,6 +1337,7 @@ fn run_bind_opcodes(
                         lib_ordinal,
                         &symbol_name,
                         weak,
+                        is_lazy,
                         addend,
                         mapped,
                         resolver,
@@ -1333,6 +1366,7 @@ fn apply_bind_at(
     lib_ordinal: i32,
     symbol_name: &str,
     weak: bool,
+    is_lazy: bool,
     addend: i64,
     mapped: &mut MappedImage,
     resolver: &SymbolResolver,
@@ -1344,14 +1378,22 @@ fn apply_bind_at(
     })?;
     let va = seg.vmaddr.wrapping_add(seg_offset);
     let lib_name = dependency_name(image, lib_ordinal);
-    let resolved = resolve_import_address(
+    let resolved = match resolve_import_address(
         lib_name,
         lib_ordinal,
         symbol_name,
         weak,
         resolver,
         guest_exports,
-    )?;
+    ) {
+        Ok(addr) => addr,
+        Err(LinkerError::MissingSymbol { library, symbol }) if is_lazy => {
+            let trap_addr = crate::lazy_trap::allocate_lazy_missing_stub(&library, &symbol);
+            debug!("Lazy trap stub bound for {symbol} ({library}) -> 0x{trap_addr:x}");
+            trap_addr
+        }
+        Err(err) => return Err(err),
+    };
     let val = (resolved as i128 + addend as i128) as u64;
     mapped.write_u64_at_guest_va(va, val)?;
     summary.bound_symbols += 1;

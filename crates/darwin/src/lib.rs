@@ -3,9 +3,13 @@
 //! Provides Darwin-facing `libSystem` / `libSystem.B.dylib` C-ABI symbols and
 //! flag/errno/struct translations backed by native Linux host facilities.
 
+pub mod crypto;
+pub mod ctype;
 pub mod dispatch;
+pub mod dyld;
 pub mod errno;
 pub mod fs;
+pub mod math;
 pub mod sync;
 pub mod sys;
 pub mod tlv;
@@ -15,6 +19,7 @@ use std::ptr;
 
 use thiserror::Error;
 
+pub use dyld::{clear_guest_dyld_images, register_guest_dyld_image, set_guest_process_args};
 pub use errno::{
     darwin_error_ptr, linux_errno_to_darwin, set_darwin_errno, sync_darwin_errno_from_host,
 };
@@ -160,20 +165,60 @@ pub fn resolve_libsystem_symbol(symbol_name: &str) -> Option<usize> {
         return Some(addr);
     }
 
+    if let Some(addr) = math::resolve_math_and_runtime_symbol(normalized) {
+        return Some(addr);
+    }
+
     let addr: usize = match normalized {
-        // Process, runtime, TLS
+        // Process, runtime, TLS, dyld introspection
         "exit" => darwin_exit as *const () as usize,
-        "_exit" => darwin_underscore_exit as *const () as usize,
+        "_exit" | "_Exit" => darwin_underscore_exit as *const () as usize,
         "abort" => libc::abort as *const () as usize,
+        "_setjmp" | "setjmp" => host_setjmp_addr()?,
+        "_longjmp" | "longjmp" => host_longjmp_addr()?,
         "atexit" => darwin_atexit as *const () as usize,
         "__cxa_atexit" => darwin_cxa_atexit as *const () as usize,
         "__stack_chk_fail" => darwin_stack_chk_fail as *const () as usize,
         "__stack_chk_guard" => (&raw const DARWIN_STACK_CHK_GUARD) as usize,
-        "_Unwind_Resume" => darwin_stack_chk_fail as *const () as usize,
         "dyld_stub_binder" => darwin_dyld_stub_binder as *const () as usize,
         "__error" => darwin_error_ptr as *const () as usize,
         "_tlv_bootstrap" | "tlv_get_addr" => darwin_tlv_get_addr as *const () as usize,
         "_NSGetExecutablePath" => sys::darwin_ns_get_executable_path as *const () as usize,
+        "_NSGetMachExecuteHeader" => dyld::darwin_ns_get_mach_execute_header as *const () as usize,
+        "_NSGetArgc" => dyld::darwin_ns_get_argc as *const () as usize,
+        "_NSGetArgv" => dyld::darwin_ns_get_argv as *const () as usize,
+        "_NSGetEnviron" => dyld::darwin_ns_get_environ as *const () as usize,
+        "_dyld_image_count" => dyld::darwin_dyld_image_count as *const () as usize,
+        "_dyld_get_image_header" => dyld::darwin_dyld_get_image_header as *const () as usize,
+        "_dyld_get_image_vmaddr_slide" => {
+            dyld::darwin_dyld_get_image_vmaddr_slide as *const () as usize
+        }
+        "_dyld_get_image_name" => dyld::darwin_dyld_get_image_name as *const () as usize,
+        "_dyld_register_func_for_add_image" => {
+            dyld::darwin_dyld_register_func_for_add_image as *const () as usize
+        }
+        "_dyld_register_func_for_remove_image" => {
+            dyld::darwin_dyld_register_func_for_remove_image as *const () as usize
+        }
+        "dladdr" => dyld::darwin_dladdr as *const () as usize,
+
+        // CommonCrypto & random
+        "CCRandomGenerateBytes" => crypto::cc_random_generate_bytes as *const () as usize,
+        "CC_SHA256" => crypto::cc_sha256 as *const () as usize,
+        "CC_SHA256_Init" => crypto::cc_sha256_init as *const () as usize,
+        "CC_SHA256_Update" => crypto::cc_sha256_update as *const () as usize,
+        "CC_SHA256_Final" => crypto::cc_sha256_final as *const () as usize,
+        "CCHmac" => crypto::cc_hmac as *const () as usize,
+        "arc4random" => libc::rand as *const () as usize,
+
+        // Darwin CType / RuneLocale
+        "_DefaultRuneLocale" => (&raw const ctype::DARWIN_DEFAULT_RUNE_LOCALE) as usize,
+        "_CurrentRuneLocale" => (&raw const ctype::DARWIN_CURRENT_RUNE_LOCALE) as usize,
+        "__maskrune" => ctype::darwin_maskrune as *const () as usize,
+        "__maskrune_l" => ctype::darwin_maskrune_l as *const () as usize,
+        "__tolower" => ctype::darwin_tolower as *const () as usize,
+        "__toupper" => ctype::darwin_toupper as *const () as usize,
+        "___mb_cur_max_l" => ctype::darwin_mb_cur_max_l as *const () as usize,
 
         // Stdio & formatted output
         "printf" => libc::printf as *const () as usize,
@@ -192,7 +237,7 @@ pub fn resolve_libsystem_symbol(symbol_name: &str) -> Option<usize> {
         "write" => fs::darwin_write as *const () as usize,
         "read" => fs::darwin_read as *const () as usize,
         "open" => fs::darwin_open as *const () as usize,
-        "close" => fs::darwin_close as *const () as usize,
+        "close" | "close$NOCANCEL" => fs::darwin_close as *const () as usize,
         "lseek" => fs::darwin_lseek as *const () as usize,
         "isatty" => fs::darwin_isatty as *const () as usize,
         "dup" => fs::darwin_dup as *const () as usize,
@@ -207,8 +252,13 @@ pub fn resolve_libsystem_symbol(symbol_name: &str) -> Option<usize> {
         "unlink" => fs::darwin_unlink as *const () as usize,
         "rename" => fs::darwin_rename as *const () as usize,
         "access" => fs::darwin_access as *const () as usize,
+        "chmod" => libc::chmod as *const () as usize,
+        "chown" => libc::chown as *const () as usize,
+        "chroot" => libc::chroot as *const () as usize,
         "getcwd" => fs::darwin_getcwd as *const () as usize,
         "chdir" => fs::darwin_chdir as *const () as usize,
+        "closedir" => libc::closedir as *const () as usize,
+        "dirfd" => libc::dirfd as *const () as usize,
         "mmap" => fs::darwin_mmap as *const () as usize,
         "munmap" => fs::darwin_munmap as *const () as usize,
         "mprotect" => fs::darwin_mprotect as *const () as usize,
@@ -219,6 +269,9 @@ pub fn resolve_libsystem_symbol(symbol_name: &str) -> Option<usize> {
         "realloc" => libc::realloc as *const () as usize,
         "free" => libc::free as *const () as usize,
         "posix_memalign" => libc::posix_memalign as *const () as usize,
+        "aligned_alloc" => libc::aligned_alloc as *const () as usize,
+        "bsearch" => libc::bsearch as *const () as usize,
+        "qsort" => libc::qsort as *const () as usize,
 
         // String & memory primitives
         "memcpy" => libc::memcpy as *const () as usize,
@@ -285,7 +338,11 @@ pub fn resolve_libsystem_symbol(symbol_name: &str) -> Option<usize> {
         "usleep" => darwin_usleep as *const () as usize,
         "sleep" => darwin_sleep as *const () as usize,
         "clock_gettime" => darwin_clock_gettime as *const () as usize,
+        "clock_getres" => libc::clock_getres as *const () as usize,
         "gettimeofday" => libc::gettimeofday as *const () as usize,
+        "confstr" => libc::confstr as *const () as usize,
+        "alarm" => libc::alarm as *const () as usize,
+        "acct" => libc::acct as *const () as usize,
         "sysctl" => sys::darwin_sysctl as *const () as usize,
         "sysctlbyname" => sys::darwin_sysctlbyname as *const () as usize,
 
@@ -311,6 +368,14 @@ fn host_stdio_ptr(sym: &'static [u8]) -> Option<usize> {
     }
 }
 
+fn host_setjmp_addr() -> Option<usize> {
+    host_stdio_ptr(b"setjmp\0")
+}
+
+fn host_longjmp_addr() -> Option<usize> {
+    host_stdio_ptr(b"longjmp\0")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -322,7 +387,34 @@ mod tests {
         assert!(resolve_libsystem_symbol("_os_unfair_lock_lock").is_some());
         assert!(resolve_libsystem_symbol("_sysctlbyname").is_some());
         assert!(resolve_libsystem_symbol("___stdoutp").is_some());
+        assert!(resolve_libsystem_symbol("_CC_SHA256").is_some());
+        assert!(resolve_libsystem_symbol("_CCRandomGenerateBytes").is_some());
+        assert!(resolve_libsystem_symbol("__dyld_image_count").is_some());
+        assert!(resolve_libsystem_symbol("__DefaultRuneLocale").is_some());
+        assert!(resolve_libsystem_symbol("____chkstk_darwin").is_some());
         assert!(resolve_libsystem_symbol("_definitely_missing_symbol").is_none());
+    }
+
+    #[test]
+    fn common_crypto_sha256_and_ctype_match_spec() {
+        let digest = crypto::sha256_bytes(b"abc");
+        assert_eq!(
+            digest,
+            [
+                0xba, 0x78, 0x16, 0xbf, 0x8f, 0x01, 0xcf, 0xea, 0x41, 0x41, 0x40, 0xde, 0x5d, 0xae,
+                0x22, 0x23, 0xb0, 0x03, 0x61, 0xa3, 0x96, 0x17, 0x7a, 0x9c, 0xb4, 0x10, 0xff, 0x61,
+                0xf2, 0x00, 0x15, 0xad
+            ]
+        );
+        assert_ne!(
+            ctype::darwin_maskrune(b'A' as i32, ctype::CT_UPPER as u64),
+            0
+        );
+        assert_eq!(
+            ctype::darwin_maskrune(b'A' as i32, ctype::CT_DIGIT as u64),
+            0
+        );
+        assert_eq!(ctype::darwin_tolower(b'Z' as i32), b'z' as i32);
     }
 
     #[test]

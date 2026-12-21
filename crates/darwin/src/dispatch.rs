@@ -17,6 +17,14 @@ pub static mut NS_CONCRETE_GLOBAL_BLOCK: [usize; 8] = [0; 8];
 pub static mut NS_CONCRETE_STACK_BLOCK: [usize; 8] = [0; 8];
 #[unsafe(no_mangle)]
 pub static mut NS_CONCRETE_MALLOC_BLOCK: [usize; 8] = [0; 8];
+#[unsafe(no_mangle)]
+pub static mut DISPATCH_QUEUE_ATTR_CONCURRENT_OBJ: [usize; 4] = [0; 4];
+#[unsafe(no_mangle)]
+pub static mut DISPATCH_SOURCE_TYPE_DATA_ADD_OBJ: [usize; 4] = [1; 4];
+#[unsafe(no_mangle)]
+pub static mut DISPATCH_SOURCE_TYPE_TIMER_OBJ: [usize; 4] = [2; 4];
+#[unsafe(no_mangle)]
+pub static mut DISPATCH_SOURCE_TYPE_READ_OBJ: [usize; 4] = [3; 4];
 
 #[repr(C)]
 pub struct BlockDescriptor1 {
@@ -429,6 +437,73 @@ pub unsafe extern "C" fn darwin_dispatch_group_wait(
 
 pub extern "C" fn darwin_dispatch_retain(_obj: *mut c_void) {}
 pub extern "C" fn darwin_dispatch_release(_obj: *mut c_void) {}
+pub extern "C" fn darwin_dispatch_resume(_obj: *mut c_void) {}
+pub extern "C" fn darwin_dispatch_assert_queue(_q: *mut c_void) {}
+pub extern "C" fn darwin_dispatch_queue_set_width(_q: *mut c_void, _width: c_long) {}
+
+pub extern "C" fn darwin_dispatch_time(when: u64, delta: i64) -> u64 {
+    when.wrapping_add_signed(delta)
+}
+
+pub extern "C" fn darwin_dispatch_queue_attr_make_with_qos_class(
+    attr: *mut c_void,
+    _qos: c_int,
+    _rel_prio: c_int,
+) -> *mut c_void {
+    attr
+}
+
+/// # Safety
+/// `work` must be a valid C callback expecting `context`.
+pub unsafe extern "C" fn darwin_dispatch_async_f(
+    _queue: *mut c_void,
+    context: *mut c_void,
+    work: Option<unsafe extern "C" fn(*mut c_void)>,
+) {
+    if let Some(f) = work {
+        let f_addr = f as usize;
+        let ctx_addr = context as usize;
+        std::thread::spawn(move || {
+            // SAFETY: Caller passes valid function pointer and context.
+            let cb: unsafe extern "C" fn(*mut c_void) = unsafe { std::mem::transmute(f_addr) };
+            unsafe { cb(ctx_addr as *mut c_void) };
+        });
+    }
+}
+
+/// # Safety
+/// `block` must point to a valid Apple block literal.
+pub unsafe extern "C" fn darwin_dispatch_after(
+    _when: u64,
+    queue: *mut c_void,
+    block: *const c_void,
+) {
+    // SAFETY: Schedule copied block cleanly on target queue thread.
+    unsafe { darwin_dispatch_async(queue.cast(), block) };
+}
+
+/// # Safety
+/// `work` must be a valid C callback expecting `context`.
+pub unsafe extern "C" fn darwin_dispatch_after_f(
+    _when: u64,
+    queue: *mut c_void,
+    context: *mut c_void,
+    work: Option<unsafe extern "C" fn(*mut c_void)>,
+) {
+    // SAFETY: Dispatches C callback on queue thread.
+    unsafe { darwin_dispatch_async_f(queue, context, work) };
+}
+
+/// # Safety
+/// `block` must point to a valid Apple block literal.
+pub unsafe extern "C" fn darwin_dispatch_group_notify(
+    _group: *mut DispatchGroup,
+    queue: *mut c_void,
+    block: *const c_void,
+) {
+    // SAFETY: Executes notification block asynchronously.
+    unsafe { darwin_dispatch_async(queue.cast(), block) };
+}
 
 /// Resolves Apple Blocks & `libdispatch` symbols.
 #[must_use]
@@ -443,11 +518,25 @@ pub fn resolve_dispatch_symbol(symbol_name: &str) -> Option<usize> {
         "_Block_object_assign" => darwin_block_object_assign as *const () as usize,
         "_Block_object_dispose" => darwin_block_object_dispose as *const () as usize,
         "_dispatch_main_q" => (&raw const DISPATCH_MAIN_Q) as usize,
+        "_dispatch_queue_attr_concurrent" => {
+            (&raw const DISPATCH_QUEUE_ATTR_CONCURRENT_OBJ) as usize
+        }
+        "_dispatch_source_type_data_add" => (&raw const DISPATCH_SOURCE_TYPE_DATA_ADD_OBJ) as usize,
+        "_dispatch_source_type_timer" => (&raw const DISPATCH_SOURCE_TYPE_TIMER_OBJ) as usize,
+        "_dispatch_source_type_read" => (&raw const DISPATCH_SOURCE_TYPE_READ_OBJ) as usize,
         "dispatch_queue_create" => darwin_dispatch_queue_create as *const () as usize,
+        "dispatch_queue_attr_make_with_qos_class" => {
+            darwin_dispatch_queue_attr_make_with_qos_class as *const () as usize
+        }
+        "dispatch_queue_set_width" => darwin_dispatch_queue_set_width as *const () as usize,
         "dispatch_get_global_queue" => darwin_dispatch_get_global_queue as *const () as usize,
         "dispatch_async" => darwin_dispatch_async as *const () as usize,
+        "dispatch_async_f" => darwin_dispatch_async_f as *const () as usize,
         "dispatch_sync" => darwin_dispatch_sync as *const () as usize,
+        "dispatch_after" => darwin_dispatch_after as *const () as usize,
+        "dispatch_after_f" => darwin_dispatch_after_f as *const () as usize,
         "dispatch_once" | "dispatch_once_f" => darwin_dispatch_once as *const () as usize,
+        "dispatch_time" => darwin_dispatch_time as *const () as usize,
         "dispatch_semaphore_create" => darwin_dispatch_semaphore_create as *const () as usize,
         "dispatch_semaphore_signal" => darwin_dispatch_semaphore_signal as *const () as usize,
         "dispatch_semaphore_wait" => darwin_dispatch_semaphore_wait as *const () as usize,
@@ -455,8 +544,11 @@ pub fn resolve_dispatch_symbol(symbol_name: &str) -> Option<usize> {
         "dispatch_group_enter" => darwin_dispatch_group_enter as *const () as usize,
         "dispatch_group_leave" => darwin_dispatch_group_leave as *const () as usize,
         "dispatch_group_wait" => darwin_dispatch_group_wait as *const () as usize,
+        "dispatch_group_notify" => darwin_dispatch_group_notify as *const () as usize,
         "dispatch_retain" => darwin_dispatch_retain as *const () as usize,
         "dispatch_release" => darwin_dispatch_release as *const () as usize,
+        "dispatch_resume" => darwin_dispatch_resume as *const () as usize,
+        "dispatch_assert_queue$V2" => darwin_dispatch_assert_queue as *const () as usize,
         _ => return None,
     };
     Some(addr)

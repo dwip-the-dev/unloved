@@ -10,6 +10,7 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+libc.workspace = true
 serde.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
@@ -23,3 +24,4 @@ unloved-mach.workspace = true
 unloved-macho.workspace = true
 unloved-networking.workspace = true
 unloved-objc.workspace = true
+unloved-security.workspace = true

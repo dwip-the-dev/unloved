@@ -216,12 +216,81 @@ pub extern "C" fn cg_affine_transform_invert(t: CGAffineTransform) -> CGAffineTr
 // ---- CGColorSpace & CGContext ----
 
 static DEVICE_RGB_TOKEN: usize = 1;
+static K_CG_COLOR_SPACE_SRGB: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+fn cg_color_space_srgb_sym() -> usize {
+    *K_CG_COLOR_SPACE_SRGB
+        .get_or_init(|| unloved_corefoundation::cfstring_from_str("kCGColorSpaceSRGB") as usize)
+}
+
+#[repr(C)]
+pub struct CGColorObj {
+    pub r: CGFloat,
+    pub g: CGFloat,
+    pub b: CGFloat,
+    pub a: CGFloat,
+}
 
 pub extern "C" fn cg_color_space_create_device_rgb() -> CGColorSpaceRef {
     (&raw const DEVICE_RGB_TOKEN).cast()
 }
 
+pub extern "C" fn cg_color_space_create_with_name(_name: *const c_void) -> CGColorSpaceRef {
+    (&raw const DEVICE_RGB_TOKEN).cast()
+}
+
 pub extern "C" fn cg_color_space_release(_cs: CGColorSpaceRef) {}
+
+pub extern "C" fn cg_color_create_generic_rgb(
+    r: CGFloat,
+    g: CGFloat,
+    b: CGFloat,
+    a: CGFloat,
+) -> *mut CGColorObj {
+    Box::into_raw(Box::new(CGColorObj { r, g, b, a }))
+}
+
+/// # Safety
+/// `components` must be null or point to 4 RGBA floats.
+pub unsafe extern "C" fn cg_color_create(
+    _space: CGColorSpaceRef,
+    components: *const CGFloat,
+) -> *mut CGColorObj {
+    let (r, g, b, a) = if components.is_null() {
+        (0.0, 0.0, 0.0, 1.0)
+    } else {
+        // SAFETY: RGBA components array has 4 entries for RGB colorspace.
+        unsafe {
+            (
+                *components,
+                *components.add(1),
+                *components.add(2),
+                *components.add(3),
+            )
+        }
+    };
+    cg_color_create_generic_rgb(r, g, b, a)
+}
+
+pub extern "C" fn cg_color_release(color: *mut CGColorObj) {
+    if !color.is_null() {
+        // SAFETY: `color` allocated by `cg_color_create_generic_rgb`.
+        unsafe { drop(Box::from_raw(color)) };
+    }
+}
+
+pub extern "C" fn cg_context_set_fill_color_with_color(
+    ctx: CGContextRef,
+    color: *const CGColorObj,
+) {
+    if !color.is_null() {
+        // SAFETY: Caller passes valid `CGColorObj`.
+        let c = unsafe { &*color };
+        cg_context_set_rgb_fill_color(ctx, c.r, c.g, c.b, c.a);
+    }
+}
+
+pub extern "C" fn cg_context_noop_u32(_ctx: CGContextRef, _arg: u32) {}
 
 pub extern "C" fn cg_bitmap_context_create(
     _data: *mut c_void,
@@ -428,8 +497,23 @@ pub fn resolve_coregraphics_symbol(symbol_name: &str) -> Option<usize> {
         "CGAffineTransformConcat" => cg_affine_transform_concat as *const () as usize,
         "CGAffineTransformIsIdentity" => cg_affine_transform_is_identity as *const () as usize,
         "CGAffineTransformInvert" => cg_affine_transform_invert as *const () as usize,
+        "kCGColorSpaceSRGB" => cg_color_space_srgb_sym(),
         "CGColorSpaceCreateDeviceRGB" => cg_color_space_create_device_rgb as *const () as usize,
+        "CGColorSpaceCreateWithName" | "CGColorSpaceCreateICCBased" => {
+            cg_color_space_create_with_name as *const () as usize
+        }
         "CGColorSpaceRelease" => cg_color_space_release as *const () as usize,
+        "CGColorCreate" => cg_color_create as *const () as usize,
+        "CGColorCreateGenericRGB" => cg_color_create_generic_rgb as *const () as usize,
+        "CGColorRelease" => cg_color_release as *const () as usize,
+        "CGContextSetFillColorWithColor" => {
+            cg_context_set_fill_color_with_color as *const () as usize
+        }
+        "CGContextSetShouldAntialias"
+        | "CGContextSetBlendMode"
+        | "CGContextSetShouldSmoothFonts"
+        | "CGContextSetAllowsFontSubpixelPositioning"
+        | "CGContextSetAllowsFontSubpixelQuantization" => cg_context_noop_u32 as *const () as usize,
         "CGBitmapContextCreate" => cg_bitmap_context_create as *const () as usize,
         "CGContextRelease" => cg_context_release as *const () as usize,
         "CGContextSaveGState" => cg_context_save_gstate as *const () as usize,

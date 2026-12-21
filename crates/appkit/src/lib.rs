@@ -7,6 +7,8 @@
 
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+pub mod quartzcore;
+
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int};
 use std::ptr;
@@ -104,6 +106,7 @@ pub fn ensure_appkit_initialized() {
         register_nscolor();
         register_nsbezierpath();
         register_nsscreen();
+        quartzcore::register_quartzcore_and_extended_appkit();
     });
 }
 
@@ -557,6 +560,10 @@ pub fn resolve_appkit_symbol(symbol_name: &str) -> Option<usize> {
     }
 
     let normalized = symbol_name.strip_prefix('_').unwrap_or(symbol_name);
+    if let Some(addr) = quartzcore::resolve_quartzcore_or_extended_appkit(normalized) {
+        return Some(addr);
+    }
+
     let addr: usize = match normalized {
         "NSApplicationMain" => appkit_nsapplication_main as *const () as usize,
         "NSApp" => (&raw const NS_APP) as usize,

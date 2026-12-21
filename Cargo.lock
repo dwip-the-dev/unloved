@@ -1779,6 +1779,7 @@ checksum = "8d309bcbf7a8c8c9b320728bfe9b8c49c0f177e26fd5bff47528db4cb7df8ddc"
 name = "unloved-appkit"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "thiserror 2.0.21",
  "tracing",
  "unloved-corefoundation",
@@ -1831,6 +1832,7 @@ name = "unloved-coregraphics"
 version = "0.1.0"
 dependencies = [
  "thiserror 2.0.21",
+ "unloved-corefoundation",
  "unloved-graphics",
 ]
 
@@ -1898,6 +1900,7 @@ dependencies = [
 name = "unloved-linker"
 version = "0.1.0"
 dependencies = [
+ "libc",
  "serde",
  "thiserror 2.0.21",
  "tracing",
@@ -1911,6 +1914,7 @@ dependencies = [
  "unloved-macho",
  "unloved-networking",
  "unloved-objc",
+ "unloved-security",
 ]
 
 [[package]]
@@ -1968,6 +1972,16 @@ dependencies = [
  "unloved-linker",
  "unloved-loader",
  "unloved-macho",
+]
+
+[[package]]
+name = "unloved-security"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "thiserror 2.0.21",
+ "tracing",
+ "unloved-corefoundation",
 ]
 
 [[package]]

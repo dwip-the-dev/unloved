@@ -304,12 +304,13 @@ fn cmd_system_info() {
     );
     println!("  - mach & networking (Phase 3: Mach ports/VM/semaphores & Darwin sockets/kqueue)");
     println!("  - objc, corefoundation, foundation (Phase 5: ObjC runtime/ARC & Foundation HLE)");
-    println!("  - graphics, window, coregraphics, appkit (Phase 6: winit/softbuffer Cocoa GUI)");
+    println!("  - security (SecRandomCopyBytes, Keychain SecItem*, SecCertificate/Policy, kSec*)");
+    println!("  - graphics, window, coregraphics, appkit (Phase 6: winit/softbuffer Cocoa GUI & QuartzCore)");
     println!("  - execution & runtime (Phase 2: Native Hybrid ABI x86_64 runner)");
     println!("  - configuration (TOML runtime configuration)");
     println!("  - diagnostics (structured tracing & compatibility reports)");
     println!("  - cli (inspect, deps, compatibility, run, system-info)");
     println!("Unsupported / Partial Subsystems:");
     println!("  - swift ABI runtime & SwiftUI/Combine frameworks");
-    println!("  - Metal, CoreText, CoreVideo, Security, FlutterMacOS embedder");
+    println!("  - Metal, CoreText, CoreVideo, AVFoundation, FlutterMacOS embedder");
 }

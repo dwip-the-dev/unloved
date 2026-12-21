@@ -14,6 +14,7 @@ members = [
     "crates/corefoundation",
     "crates/coregraphics",
     "crates/appkit",
+    "crates/security",
     "crates/graphics",
     "crates/window",
     "crates/networking",
@@ -63,6 +64,7 @@ unloved-foundation = { path = "crates/foundation" }
 unloved-corefoundation = { path = "crates/corefoundation" }
 unloved-coregraphics = { path = "crates/coregraphics" }
 unloved-appkit = { path = "crates/appkit" }
+unloved-security = { path = "crates/security" }
 unloved-graphics = { path = "crates/graphics" }
 unloved-window = { path = "crates/window" }
 unloved-networking = { path = "crates/networking" }

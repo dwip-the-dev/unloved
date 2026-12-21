@@ -53,8 +53,15 @@ pub const CF_TYPE_DATA: CFTypeID = 20;
 pub const CF_TYPE_NUMBER: CFTypeID = 22;
 pub const CF_TYPE_BOOLEAN: CFTypeID = 21;
 pub const CF_TYPE_URL: CFTypeID = 29;
+pub const CF_TYPE_DATE: CFTypeID = 30;
+pub const CF_TYPE_SET: CFTypeID = 31;
+pub const CF_TYPE_ERROR: CFTypeID = 32;
+pub const CF_TYPE_ATTRIBUTED_STRING: CFTypeID = 33;
 pub const CF_TYPE_BUNDLE: CFTypeID = 35;
+pub const CF_TYPE_NULL: CFTypeID = 16;
 pub const CF_TYPE_RUNLOOP: CFTypeID = 42;
+pub const CF_TYPE_RUNLOOP_SOURCE: CFTypeID = 43;
+pub const CF_TYPE_RUNLOOP_TIMER: CFTypeID = 44;
 
 /// Layout of Apple's `__DATA,__cfstring` constant string literal (`@"..."`).
 #[repr(C)]
@@ -76,8 +83,24 @@ pub static mut CF_CONSTANT_STRING_CLASS_REF: ObjcClass = ObjcClass {
     bits: 0,
 };
 
-#[unsafe(no_mangle)]
 pub static K_CF_ALLOCATOR_DEFAULT: usize = 0;
+#[unsafe(no_mangle)]
+pub static K_CF_ALLOCATOR_NULL: usize = 1;
+#[unsafe(no_mangle)]
+pub static K_CF_ABSOLUTE_TIME_INTERVAL_SINCE_1970: f64 = 978_307_200.0;
+#[unsafe(no_mangle)]
+pub static K_CF_TYPE_ARRAY_CALLBACKS: [usize; 5] = [0; 5];
+#[unsafe(no_mangle)]
+pub static K_CF_TYPE_DICTIONARY_KEY_CALLBACKS: [usize; 6] = [0; 6];
+#[unsafe(no_mangle)]
+pub static K_CF_TYPE_DICTIONARY_VALUE_CALLBACKS: [usize; 5] = [0; 5];
+#[unsafe(no_mangle)]
+pub static K_CF_TYPE_SET_CALLBACKS: [usize; 5] = [0; 5];
+static K_CF_NULL_OBJ: OnceLock<usize> = OnceLock::new();
+
+fn cf_null_singleton() -> usize {
+    *K_CF_NULL_OBJ.get_or_init(|| alloc_cf(0, CF_TYPE_NULL, CfPayload::Boolean(false)) as usize)
+}
 
 /// Internal representation of a heap-allocated CoreFoundation / Foundation object.
 #[repr(C)]
@@ -99,7 +122,12 @@ pub enum CfPayload {
     Boolean(bool),
     Url(String),
     Bundle(PathBuf),
+    Date(f64),
+    Set(Vec<usize>),
+    Error { domain: String, code: isize },
+    AttributedString(String),
     RunLoop,
+    RunLoopItem { valid: bool },
 }
 
 fn cf_classes() -> &'static CfClassTable {
@@ -113,6 +141,9 @@ fn cf_classes() -> &'static CfClassTable {
         number_cls: register_native_class("__NSCFNumber", Some("NSObject"), 64, &[], &[]) as usize,
         bool_cls: register_native_class("__NSCFBoolean", Some("NSObject"), 64, &[], &[]) as usize,
         url_cls: register_native_class("NSURL", Some("NSObject"), 64, &[], &[]) as usize,
+        date_cls: register_native_class("NSDate", Some("NSObject"), 64, &[], &[]) as usize,
+        set_cls: register_native_class("__NSCFSet", Some("NSObject"), 64, &[], &[]) as usize,
+        error_cls: register_native_class("NSError", Some("NSObject"), 64, &[], &[]) as usize,
         bundle_cls: register_native_class("NSBundle", Some("NSObject"), 64, &[], &[]) as usize,
     })
 }
@@ -125,6 +156,9 @@ struct CfClassTable {
     number_cls: usize,
     bool_cls: usize,
     url_cls: usize,
+    date_cls: usize,
+    set_cls: usize,
+    error_cls: usize,
     bundle_cls: usize,
 }
 
@@ -200,6 +234,18 @@ pub unsafe fn cf_payload_ref<'a>(cf: CFTypeRef) -> Option<&'a CfPayload> {
     }
     // SAFETY: Caller guarantees `cf` is a live `CfBox`.
     Some(unsafe { &(*cf.cast::<CfBox>()).payload })
+}
+
+/// Exposes an exclusive mutable reference to `CfBox` payload if `cf` is heap-allocated.
+///
+/// # Safety
+/// `cf` must be a valid heap-allocated mutable `CfBox` with no aliasing references.
+pub unsafe fn cf_payload_mut<'a>(cf: *mut c_void) -> Option<&'a mut CfPayload> {
+    if cf.is_null() || is_constant_cfstring(cf.cast_const()) {
+        return None;
+    }
+    // SAFETY: Caller guarantees `cf` is a valid exclusive `CfBox` pointer.
+    Some(unsafe { &mut (*cf.cast::<CfBox>()).payload })
 }
 
 // ---- CFType ----
@@ -672,6 +718,518 @@ pub extern "C" fn cf_run_loop_stop(_rl: CFRunLoopRef) {
     RUNLOOP_RUNNING.store(false, Ordering::Release);
 }
 
+#[repr(C)]
+pub struct CFRange {
+    pub location: CFIndex,
+    pub length: CFIndex,
+}
+
+pub extern "C" fn cf_string_get_type_id() -> CFTypeID {
+    CF_TYPE_STRING
+}
+pub extern "C" fn cf_array_get_type_id() -> CFTypeID {
+    CF_TYPE_ARRAY
+}
+pub extern "C" fn cf_dictionary_get_type_id() -> CFTypeID {
+    CF_TYPE_DICTIONARY
+}
+pub extern "C" fn cf_data_get_type_id() -> CFTypeID {
+    CF_TYPE_DATA
+}
+pub extern "C" fn cf_number_get_type_id() -> CFTypeID {
+    CF_TYPE_NUMBER
+}
+pub extern "C" fn cf_boolean_get_type_id() -> CFTypeID {
+    CF_TYPE_BOOLEAN
+}
+pub extern "C" fn cf_date_get_type_id() -> CFTypeID {
+    CF_TYPE_DATE
+}
+
+pub extern "C" fn cf_allocator_create(_alloc: CFAllocatorRef, _ctx: *mut c_void) -> CFAllocatorRef {
+    (&raw const K_CF_ALLOCATOR_DEFAULT).cast()
+}
+
+pub extern "C" fn cf_autorelease(obj: CFTypeRef) -> CFTypeRef {
+    obj
+}
+
+pub extern "C" fn cf_copy_description(obj: CFTypeRef) -> CFStringRef {
+    if let Some(s) = cfstring_to_rust(obj) {
+        return cfstring_from_str(&s);
+    }
+    cfstring_from_str(&format!("<CFType@{:p}>", obj))
+}
+
+pub extern "C" fn cf_show(obj: CFTypeRef) {
+    let desc = cf_copy_description(obj);
+    let text = cfstring_to_rust(desc).unwrap_or_default();
+    eprintln!("[CFShow] {text}");
+    cf_release(desc);
+}
+
+const APPLE_EPOCH_OFFSET_SECS: f64 = 978_307_200.0;
+
+pub extern "C" fn cf_absolute_time_get_current() -> f64 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs_f64() - APPLE_EPOCH_OFFSET_SECS)
+        .unwrap_or(0.0)
+}
+
+pub extern "C" fn cf_date_create(_alloc: CFAllocatorRef, at: f64) -> CFTypeRef {
+    alloc_cf(cf_classes().date_cls, CF_TYPE_DATE, CfPayload::Date(at))
+}
+
+pub extern "C" fn cf_date_get_absolute_time(date: CFTypeRef) -> f64 {
+    match unsafe { cf_payload_ref(date) } {
+        Some(CfPayload::Date(at)) => *at,
+        _ => 0.0,
+    }
+}
+
+pub extern "C" fn cf_number_is_float_type(num: CFNumberRef) -> u8 {
+    u8::from(matches!(
+        unsafe { cf_payload_ref(num) },
+        Some(CfPayload::NumberF64(_))
+    ))
+}
+
+/// # Safety
+/// `bytes` must be readable for `num_bytes` bytes.
+pub unsafe extern "C" fn cf_string_create_with_bytes(
+    _alloc: CFAllocatorRef,
+    bytes: *const u8,
+    num_bytes: CFIndex,
+    _encoding: CFStringEncoding,
+    _is_external_rep: u8,
+) -> CFStringRef {
+    if bytes.is_null() || num_bytes <= 0 {
+        return cfstring_from_str("");
+    }
+    // SAFETY: Caller provides `num_bytes` bytes at `bytes`.
+    let slice = unsafe { std::slice::from_raw_parts(bytes, num_bytes as usize) };
+    cfstring_from_str(&String::from_utf8_lossy(slice))
+}
+
+/// # Safety
+/// `bytes` must be readable for `num_bytes` bytes.
+pub unsafe extern "C" fn cf_string_create_with_bytes_no_copy(
+    alloc: CFAllocatorRef,
+    bytes: *const u8,
+    num_bytes: CFIndex,
+    encoding: CFStringEncoding,
+    is_external_rep: u8,
+    _contents_deallocator: CFAllocatorRef,
+) -> CFStringRef {
+    // SAFETY: Delegates directly to `cf_string_create_with_bytes`.
+    unsafe { cf_string_create_with_bytes(alloc, bytes, num_bytes, encoding, is_external_rep) }
+}
+
+/// # Safety
+/// `c_str` must be null or point to a NUL-terminated string.
+pub unsafe extern "C" fn cf_string_create_with_c_string_no_copy(
+    _alloc: CFAllocatorRef,
+    c_str: *const c_char,
+    _encoding: CFStringEncoding,
+    _contents_deallocator: CFAllocatorRef,
+) -> CFStringRef {
+    if c_str.is_null() {
+        return cfstring_from_str("");
+    }
+    // SAFETY: Caller passes NUL-terminated C string.
+    let s = unsafe { CStr::from_ptr(c_str) }.to_string_lossy();
+    cfstring_from_str(&s)
+}
+
+pub extern "C" fn cf_string_compare(a: CFStringRef, b: CFStringRef, _options: usize) -> CFIndex {
+    let sa = cfstring_to_rust(a).unwrap_or_default();
+    let sb = cfstring_to_rust(b).unwrap_or_default();
+    match sa.cmp(&sb) {
+        std::cmp::Ordering::Less => -1,
+        std::cmp::Ordering::Equal => 0,
+        std::cmp::Ordering::Greater => 1,
+    }
+}
+
+pub extern "C" fn cf_string_get_character_at_index(the_string: CFStringRef, idx: CFIndex) -> u16 {
+    if idx < 0 {
+        return 0;
+    }
+    cfstring_to_rust(the_string)
+        .and_then(|s| s.encode_utf16().nth(idx as usize))
+        .unwrap_or(0)
+}
+
+pub extern "C" fn cf_string_get_maximum_size_for_encoding(
+    length: CFIndex,
+    _encoding: CFStringEncoding,
+) -> CFIndex {
+    length.saturating_mul(4).saturating_add(1)
+}
+
+/// # Safety
+/// `buffer` and `used_buf_len` must be valid when non-null.
+pub unsafe extern "C" fn cf_string_get_bytes(
+    the_string: CFStringRef,
+    range: CFRange,
+    _encoding: CFStringEncoding,
+    _loss_byte: u8,
+    _is_external_rep: u8,
+    buffer: *mut u8,
+    max_buf_len: CFIndex,
+    used_buf_len: *mut CFIndex,
+) -> CFIndex {
+    let s = cfstring_to_rust(the_string).unwrap_or_default();
+    let chars: Vec<char> = s.chars().collect();
+    let start = (range.location.max(0) as usize).min(chars.len());
+    let end = (start + range.length.max(0) as usize).min(chars.len());
+    let sub: String = chars[start..end].iter().collect();
+    let bytes = sub.as_bytes();
+    if !buffer.is_null() && max_buf_len > 0 {
+        let take = bytes.len().min(max_buf_len as usize);
+        // SAFETY: `buffer` has at least `max_buf_len` bytes.
+        unsafe { ptr::copy_nonoverlapping(bytes.as_ptr(), buffer, take) };
+    }
+    if !used_buf_len.is_null() {
+        // SAFETY: Caller provides writable `used_buf_len`.
+        unsafe { *used_buf_len = bytes.len() as CFIndex };
+    }
+    (end - start) as CFIndex
+}
+
+/// # Safety
+/// `bytes` must be readable for `length` bytes.
+pub unsafe extern "C" fn cf_data_create_with_bytes_no_copy(
+    alloc: CFAllocatorRef,
+    bytes: *const u8,
+    length: CFIndex,
+    _deallocator: CFAllocatorRef,
+) -> CFDataRef {
+    // SAFETY: Copies bytes for safe ownership.
+    unsafe { cf_data_create(alloc, bytes, length) }
+}
+
+pub extern "C" fn cf_data_create_mutable(_alloc: CFAllocatorRef, capacity: CFIndex) -> *mut c_void {
+    let v = Vec::with_capacity(capacity.max(0) as usize);
+    alloc_cf(cf_classes().data_cls, CF_TYPE_DATA, CfPayload::Data(v)) as *mut c_void
+}
+
+/// # Safety
+/// `the_data` must be a mutable `CFMutableDataRef` and `bytes` readable for `length` bytes.
+pub unsafe extern "C" fn cf_data_append_bytes(
+    the_data: *mut c_void,
+    bytes: *const u8,
+    length: CFIndex,
+) {
+    if !bytes.is_null() && length > 0 {
+        if let Some(CfPayload::Data(vec)) = unsafe { cf_payload_mut(the_data) } {
+            let slice = unsafe { std::slice::from_raw_parts(bytes, length as usize) };
+            vec.extend_from_slice(slice);
+        }
+    }
+}
+
+/// # Safety
+/// `buffer` must be writable for `range.length` bytes.
+pub unsafe extern "C" fn cf_data_get_bytes(data: CFDataRef, range: CFRange, buffer: *mut u8) {
+    if buffer.is_null() || range.length <= 0 {
+        return;
+    }
+    if let Some(CfPayload::Data(vec)) = unsafe { cf_payload_ref(data) } {
+        let start = (range.location.max(0) as usize).min(vec.len());
+        let end = (start + range.length as usize).min(vec.len());
+        let n = end - start;
+        if n > 0 {
+            // SAFETY: Caller provides writable buffer for `range.length`.
+            unsafe { ptr::copy_nonoverlapping(vec[start..end].as_ptr(), buffer, n) };
+        }
+    }
+}
+
+pub extern "C" fn cf_array_apply_function(
+    array: CFArrayRef,
+    range: CFRange,
+    applier: Option<unsafe extern "C" fn(*const c_void, *mut c_void)>,
+    context: *mut c_void,
+) {
+    let Some(f) = applier else { return };
+    if let Some(CfPayload::Array(items)) = unsafe { cf_payload_ref(array) } {
+        let start = (range.location.max(0) as usize).min(items.len());
+        let end = (start + range.length.max(0) as usize).min(items.len());
+        for &val in &items[start..end] {
+            unsafe { f(val as *const c_void, context) };
+        }
+    }
+}
+
+pub extern "C" fn cf_dictionary_add_value(
+    dict: CFMutableDictionaryRef,
+    key: CFTypeRef,
+    value: CFTypeRef,
+) {
+    let key_str = cfstring_to_rust(key).unwrap_or_else(|| format!("0x{:x}", key as usize));
+    if let Some(CfPayload::Dictionary(map)) = unsafe { cf_payload_mut(dict) } {
+        map.entry(key_str).or_insert(value as usize);
+    }
+}
+
+pub extern "C" fn cf_dictionary_remove_value(dict: CFMutableDictionaryRef, key: CFTypeRef) {
+    let key_str = cfstring_to_rust(key).unwrap_or_else(|| format!("0x{:x}", key as usize));
+    if let Some(CfPayload::Dictionary(map)) = unsafe { cf_payload_mut(dict) } {
+        map.remove(&key_str);
+    }
+}
+
+/// # Safety
+/// `value` must be null or writable.
+pub unsafe extern "C" fn cf_dictionary_get_value_if_present(
+    dict: CFDictionaryRef,
+    key: CFTypeRef,
+    value: *mut *const c_void,
+) -> u8 {
+    let key_str = cfstring_to_rust(key).unwrap_or_else(|| format!("0x{:x}", key as usize));
+    if let Some(CfPayload::Dictionary(map)) = unsafe { cf_payload_ref(dict) } {
+        if let Some(&v) = map.get(&key_str) {
+            if !value.is_null() {
+                unsafe { *value = v as *const c_void };
+            }
+            return 1;
+        }
+    }
+    0
+}
+
+pub extern "C" fn cf_dictionary_apply_function(
+    dict: CFDictionaryRef,
+    applier: Option<unsafe extern "C" fn(*const c_void, *const c_void, *mut c_void)>,
+    context: *mut c_void,
+) {
+    let Some(f) = applier else { return };
+    if let Some(CfPayload::Dictionary(map)) = unsafe { cf_payload_ref(dict) } {
+        for (k, &v) in map {
+            let kf = cfstring_from_str(k);
+            unsafe { f(kf, v as *const c_void, context) };
+            cf_release(kf);
+        }
+    }
+}
+
+pub extern "C" fn cf_set_create_mutable(
+    _alloc: CFAllocatorRef,
+    _cap: CFIndex,
+    _cb: *const c_void,
+) -> *mut c_void {
+    alloc_cf(
+        cf_classes().set_cls,
+        CF_TYPE_SET,
+        CfPayload::Set(Vec::new()),
+    ) as *mut c_void
+}
+
+/// # Safety
+/// `values` must be null or readable for `num_values` pointers.
+pub unsafe extern "C" fn cf_set_create(
+    _alloc: CFAllocatorRef,
+    values: *const CFTypeRef,
+    num_values: CFIndex,
+    _cb: *const c_void,
+) -> CFTypeRef {
+    let mut vec = Vec::new();
+    if !values.is_null() && num_values > 0 {
+        let slice = unsafe { std::slice::from_raw_parts(values, num_values as usize) };
+        for &v in slice {
+            let vu = v as usize;
+            if !vec.contains(&vu) {
+                vec.push(vu);
+            }
+        }
+    }
+    alloc_cf(cf_classes().set_cls, CF_TYPE_SET, CfPayload::Set(vec))
+}
+
+pub extern "C" fn cf_set_add_value(set: *mut c_void, value: CFTypeRef) {
+    if let Some(CfPayload::Set(vec)) = unsafe { cf_payload_mut(set) } {
+        let vu = value as usize;
+        if !vec.contains(&vu) {
+            vec.push(vu);
+        }
+    }
+}
+
+pub extern "C" fn cf_set_get_count(set: CFTypeRef) -> CFIndex {
+    match unsafe { cf_payload_ref(set) } {
+        Some(CfPayload::Set(v)) => v.len() as CFIndex,
+        _ => 0,
+    }
+}
+
+pub extern "C" fn cf_error_create(
+    _alloc: CFAllocatorRef,
+    domain: CFStringRef,
+    code: CFIndex,
+    _user_info: CFDictionaryRef,
+) -> CFTypeRef {
+    alloc_cf(
+        cf_classes().error_cls,
+        CF_TYPE_ERROR,
+        CfPayload::Error {
+            domain: cfstring_to_rust(domain).unwrap_or_default(),
+            code,
+        },
+    )
+}
+
+pub extern "C" fn cf_error_get_code(err: CFTypeRef) -> CFIndex {
+    match unsafe { cf_payload_ref(err) } {
+        Some(CfPayload::Error { code, .. }) => *code,
+        _ => 0,
+    }
+}
+
+pub extern "C" fn cf_error_get_domain(err: CFTypeRef) -> CFStringRef {
+    match unsafe { cf_payload_ref(err) } {
+        Some(CfPayload::Error { domain, .. }) => cfstring_from_str(domain),
+        _ => ptr::null(),
+    }
+}
+
+pub extern "C" fn cf_error_copy_description(err: CFTypeRef) -> CFStringRef {
+    match unsafe { cf_payload_ref(err) } {
+        Some(CfPayload::Error { domain, code }) => {
+            cfstring_from_str(&format!("Error Domain={domain} Code={code}"))
+        }
+        _ => cfstring_from_str("Error"),
+    }
+}
+
+pub extern "C" fn cf_bundle_create(_alloc: CFAllocatorRef, url: CFURLRef) -> CFBundleRef {
+    let path = match unsafe { cf_payload_ref(url) } {
+        Some(CfPayload::Url(p)) => PathBuf::from(p),
+        _ => PathBuf::from("."),
+    };
+    alloc_cf(
+        cf_classes().bundle_cls,
+        CF_TYPE_BUNDLE,
+        CfPayload::Bundle(path),
+    )
+}
+
+pub extern "C" fn cf_bundle_get_bundle_with_identifier(_id: CFStringRef) -> CFBundleRef {
+    cf_bundle_get_main_bundle()
+}
+
+pub extern "C" fn cf_bundle_copy_resources_directory_url(bundle: CFBundleRef) -> CFURLRef {
+    match unsafe { cf_payload_ref(bundle) } {
+        Some(CfPayload::Bundle(p)) => alloc_cf(
+            cf_classes().url_cls,
+            CF_TYPE_URL,
+            CfPayload::Url(p.join("Contents/Resources").to_string_lossy().into_owned()),
+        ),
+        _ => ptr::null(),
+    }
+}
+
+pub extern "C" fn cf_bundle_copy_private_frameworks_url(bundle: CFBundleRef) -> CFURLRef {
+    match unsafe { cf_payload_ref(bundle) } {
+        Some(CfPayload::Bundle(p)) => alloc_cf(
+            cf_classes().url_cls,
+            CF_TYPE_URL,
+            CfPayload::Url(p.join("Contents/Frameworks").to_string_lossy().into_owned()),
+        ),
+        _ => ptr::null(),
+    }
+}
+
+pub extern "C" fn cf_bundle_copy_executable_url(bundle: CFBundleRef) -> CFURLRef {
+    match unsafe { cf_payload_ref(bundle) } {
+        Some(CfPayload::Bundle(p)) => alloc_cf(
+            cf_classes().url_cls,
+            CF_TYPE_URL,
+            CfPayload::Url(p.join("Contents/MacOS").to_string_lossy().into_owned()),
+        ),
+        _ => ptr::null(),
+    }
+}
+
+pub extern "C" fn cf_bundle_get_info_dictionary(_bundle: CFBundleRef) -> CFDictionaryRef {
+    static INFO_DICT: OnceLock<usize> = OnceLock::new();
+    *INFO_DICT.get_or_init(|| {
+        cf_dictionary_create_mutable(ptr::null(), 4, ptr::null(), ptr::null()) as usize
+    }) as CFDictionaryRef
+}
+
+pub extern "C" fn cf_attributed_string_create_mutable(
+    _alloc: CFAllocatorRef,
+    _max_len: CFIndex,
+) -> *mut c_void {
+    alloc_cf(
+        0,
+        CF_TYPE_ATTRIBUTED_STRING,
+        CfPayload::AttributedString(String::new()),
+    ) as *mut c_void
+}
+
+pub extern "C" fn cf_run_loop_copy_current_mode(_rl: CFRunLoopRef) -> CFStringRef {
+    cfstring_from_str("kCFRunLoopDefaultMode")
+}
+
+pub extern "C" fn cf_run_loop_source_create(
+    _alloc: CFAllocatorRef,
+    _order: CFIndex,
+    _ctx: *mut c_void,
+) -> *mut c_void {
+    alloc_cf(
+        0,
+        CF_TYPE_RUNLOOP_SOURCE,
+        CfPayload::RunLoopItem { valid: true },
+    ) as *mut c_void
+}
+
+pub extern "C" fn cf_run_loop_item_invalidate(item: *mut c_void) {
+    if let Some(CfPayload::RunLoopItem { valid }) = unsafe { cf_payload_mut(item) } {
+        *valid = false;
+    }
+}
+
+pub extern "C" fn cf_run_loop_noop() {}
+
+pub extern "C" fn cf_run_loop_contains() -> u8 {
+    0
+}
+
+pub extern "C" fn cf_run_loop_run_in_mode(
+    _mode: CFStringRef,
+    _seconds: f64,
+    _return_after_source_handled: u8,
+) -> i32 {
+    drain_main_dispatch_queue();
+    3 // kCFRunLoopRunTimedOut
+}
+
+/// # Safety
+/// `block` must point to a valid Apple block literal.
+pub unsafe extern "C" fn cf_run_loop_perform_block(
+    _rl: CFRunLoopRef,
+    _mode: CFTypeRef,
+    block: *const c_void,
+) {
+    unsafe { unloved_darwin::dispatch::darwin_dispatch_async(ptr::null_mut(), block) };
+}
+
+static K_CF_RUNLOOP_DEFAULT_MODE_PTR: OnceLock<usize> = OnceLock::new();
+static K_CF_RUNLOOP_COMMON_MODES_PTR: OnceLock<usize> = OnceLock::new();
+
+fn cf_default_mode_sym() -> usize {
+    *K_CF_RUNLOOP_DEFAULT_MODE_PTR
+        .get_or_init(|| cfstring_from_str("kCFRunLoopDefaultMode") as usize)
+}
+
+fn cf_common_modes_sym() -> usize {
+    *K_CF_RUNLOOP_COMMON_MODES_PTR
+        .get_or_init(|| cfstring_from_str("kCFRunLoopCommonModes") as usize)
+}
+
 /// Resolves CoreFoundation framework symbols (`CoreFoundation.framework`).
 #[must_use]
 pub fn resolve_corefoundation_symbol(symbol_name: &str) -> Option<usize> {
@@ -684,42 +1242,143 @@ pub fn resolve_corefoundation_symbol(symbol_name: &str) -> Option<usize> {
         "kCFAllocatorDefault" | "kCFAllocatorSystemDefault" => {
             (&raw const K_CF_ALLOCATOR_DEFAULT) as usize
         }
+        "kCFAllocatorNull" => (&raw const K_CF_ALLOCATOR_NULL) as usize,
+        "kCFAbsoluteTimeIntervalSince1970" => {
+            (&raw const K_CF_ABSOLUTE_TIME_INTERVAL_SINCE_1970) as usize
+        }
+        "kCFTypeArrayCallBacks" => (&raw const K_CF_TYPE_ARRAY_CALLBACKS) as usize,
+        "kCFTypeDictionaryKeyCallBacks" => (&raw const K_CF_TYPE_DICTIONARY_KEY_CALLBACKS) as usize,
+        "kCFTypeDictionaryValueCallBacks" => {
+            (&raw const K_CF_TYPE_DICTIONARY_VALUE_CALLBACKS) as usize
+        }
+        "kCFTypeSetCallBacks" => (&raw const K_CF_TYPE_SET_CALLBACKS) as usize,
+        "kCFNull" => {
+            static K_CF_NULL_SLOT: OnceLock<usize> = OnceLock::new();
+            *K_CF_NULL_SLOT.get_or_init(|| {
+                let p = cf_null_singleton();
+                Box::into_raw(Box::new(p)) as usize
+            })
+        }
         "kCFBooleanTrue" => bool_singleton(true) as usize,
         "kCFBooleanFalse" => bool_singleton(false) as usize,
+        "kCFRunLoopDefaultMode" => cf_default_mode_sym(),
+        "kCFRunLoopCommonModes" => cf_common_modes_sym(),
+        "CFAllocatorCreate" => cf_allocator_create as *const () as usize,
         "CFRetain" => cf_retain as *const () as usize,
         "CFRelease" => cf_release as *const () as usize,
+        "CFAutorelease" => cf_autorelease as *const () as usize,
         "CFGetTypeID" => cf_get_type_id as *const () as usize,
         "CFEqual" => cf_equal as *const () as usize,
         "CFHash" => cf_hash as *const () as usize,
+        "CFCopyDescription" => cf_copy_description as *const () as usize,
+        "CFShow" => cf_show as *const () as usize,
+        "CFAbsoluteTimeGetCurrent" => cf_absolute_time_get_current as *const () as usize,
+        "CFDateCreate" => cf_date_create as *const () as usize,
+        "CFDateGetAbsoluteTime" => cf_date_get_absolute_time as *const () as usize,
+        "CFDateGetTypeID" => cf_date_get_type_id as *const () as usize,
+        "CFStringGetTypeID" => cf_string_get_type_id as *const () as usize,
         "CFStringCreateWithCString" => cf_string_create_with_c_string as *const () as usize,
+        "CFStringCreateWithCStringNoCopy" => {
+            cf_string_create_with_c_string_no_copy as *const () as usize
+        }
+        "CFStringCreateWithBytes" | "CFStringCreateFromExternalRepresentation" => {
+            cf_string_create_with_bytes as *const () as usize
+        }
+        "CFStringCreateWithBytesNoCopy" => {
+            cf_string_create_with_bytes_no_copy as *const () as usize
+        }
         "CFStringGetLength" => cf_string_get_length as *const () as usize,
         "CFStringGetCString" => cf_string_get_c_string as *const () as usize,
         "CFStringGetCStringPtr" => cf_string_get_c_string_ptr as *const () as usize,
+        "CFStringGetBytes" => cf_string_get_bytes as *const () as usize,
+        "CFStringGetCharacterAtIndex" => cf_string_get_character_at_index as *const () as usize,
+        "CFStringGetMaximumSizeForEncoding" => {
+            cf_string_get_maximum_size_for_encoding as *const () as usize
+        }
+        "CFStringCompare" => cf_string_compare as *const () as usize,
         "CFBooleanGetValue" => cf_boolean_get_value as *const () as usize,
+        "CFBooleanGetTypeID" => cf_boolean_get_type_id as *const () as usize,
         "CFNumberCreate" => cf_number_create as *const () as usize,
         "CFNumberGetValue" => cf_number_get_value as *const () as usize,
+        "CFNumberIsFloatType" => cf_number_is_float_type as *const () as usize,
+        "CFArrayGetTypeID" => cf_array_get_type_id as *const () as usize,
         "CFArrayCreate" => cf_array_create as *const () as usize,
         "CFArrayCreateMutable" => cf_array_create_mutable as *const () as usize,
         "CFArrayGetCount" => cf_array_get_count as *const () as usize,
         "CFArrayGetValueAtIndex" => cf_array_get_value_at_index as *const () as usize,
         "CFArrayAppendValue" => cf_array_append_value as *const () as usize,
+        "CFArrayApplyFunction" => cf_array_apply_function as *const () as usize,
+        "CFDictionaryGetTypeID" => cf_dictionary_get_type_id as *const () as usize,
         "CFDictionaryCreate" => cf_dictionary_create as *const () as usize,
         "CFDictionaryCreateMutable" => cf_dictionary_create_mutable as *const () as usize,
         "CFDictionaryGetCount" => cf_dictionary_get_count as *const () as usize,
         "CFDictionaryGetValue" => cf_dictionary_get_value as *const () as usize,
+        "CFDictionaryGetValueIfPresent" => cf_dictionary_get_value_if_present as *const () as usize,
         "CFDictionarySetValue" => cf_dictionary_set_value as *const () as usize,
+        "CFDictionaryAddValue" => cf_dictionary_add_value as *const () as usize,
+        "CFDictionaryRemoveValue" => cf_dictionary_remove_value as *const () as usize,
+        "CFDictionaryApplyFunction" => cf_dictionary_apply_function as *const () as usize,
+        "CFDataGetTypeID" => cf_data_get_type_id as *const () as usize,
         "CFDataCreate" => cf_data_create as *const () as usize,
+        "CFDataCreateWithBytesNoCopy" => cf_data_create_with_bytes_no_copy as *const () as usize,
+        "CFDataCreateMutable" => cf_data_create_mutable as *const () as usize,
+        "CFDataAppendBytes" => cf_data_append_bytes as *const () as usize,
+        "CFDataGetBytes" => cf_data_get_bytes as *const () as usize,
         "CFDataGetLength" => cf_data_get_length as *const () as usize,
         "CFDataGetBytePtr" => cf_data_get_byte_ptr as *const () as usize,
+        "CFSetCreate" => cf_set_create as *const () as usize,
+        "CFSetCreateMutable" => cf_set_create_mutable as *const () as usize,
+        "CFSetAddValue" => cf_set_add_value as *const () as usize,
+        "CFSetGetCount" => cf_set_get_count as *const () as usize,
+        "CFErrorCreate" => cf_error_create as *const () as usize,
+        "CFErrorGetCode" => cf_error_get_code as *const () as usize,
+        "CFErrorGetDomain" => cf_error_get_domain as *const () as usize,
+        "CFErrorCopyDescription" => cf_error_copy_description as *const () as usize,
         "CFURLCreateWithFileSystemPath" => {
             cf_url_create_with_file_system_path as *const () as usize
         }
         "CFURLCopyFileSystemPath" => cf_url_copy_file_system_path as *const () as usize,
+        "CFBundleCreate" => cf_bundle_create as *const () as usize,
         "CFBundleGetMainBundle" => cf_bundle_get_main_bundle as *const () as usize,
+        "CFBundleGetBundleWithIdentifier" => {
+            cf_bundle_get_bundle_with_identifier as *const () as usize
+        }
         "CFBundleCopyBundleURL" => cf_bundle_copy_bundle_url as *const () as usize,
+        "CFBundleCopyResourcesDirectoryURL" => {
+            cf_bundle_copy_resources_directory_url as *const () as usize
+        }
+        "CFBundleCopyPrivateFrameworksURL" => {
+            cf_bundle_copy_private_frameworks_url as *const () as usize
+        }
+        "CFBundleCopyExecutableURL" => cf_bundle_copy_executable_url as *const () as usize,
+        "CFBundleGetInfoDictionary" => cf_bundle_get_info_dictionary as *const () as usize,
+        "CFAttributedStringCreateMutable" => {
+            cf_attributed_string_create_mutable as *const () as usize
+        }
         "CFRunLoopGetMain" | "CFRunLoopGetCurrent" => cf_run_loop_get_main as *const () as usize,
+        "CFRunLoopCopyCurrentMode" => cf_run_loop_copy_current_mode as *const () as usize,
         "CFRunLoopRun" => cf_run_loop_run as *const () as usize,
+        "CFRunLoopRunInMode" => cf_run_loop_run_in_mode as *const () as usize,
         "CFRunLoopStop" => cf_run_loop_stop as *const () as usize,
+        "CFRunLoopWakeUp"
+        | "CFRunLoopAddSource"
+        | "CFRunLoopRemoveSource"
+        | "CFRunLoopAddTimer"
+        | "CFRunLoopRemoveTimer"
+        | "CFRunLoopAddObserver"
+        | "CFRunLoopRemoveObserver"
+        | "CFRunLoopSourceSignal"
+        | "CFRunLoopTimerSetNextFireDate" => cf_run_loop_noop as *const () as usize,
+        "CFRunLoopContainsSource" | "CFRunLoopContainsTimer" | "CFRunLoopContainsObserver" => {
+            cf_run_loop_contains as *const () as usize
+        }
+        "CFRunLoopSourceCreate" | "CFRunLoopTimerCreate" => {
+            cf_run_loop_source_create as *const () as usize
+        }
+        "CFRunLoopSourceInvalidate" | "CFRunLoopTimerInvalidate" => {
+            cf_run_loop_item_invalidate as *const () as usize
+        }
+        "CFRunLoopPerformBlock" => cf_run_loop_perform_block as *const () as usize,
         _ => return None,
     };
     Some(addr)

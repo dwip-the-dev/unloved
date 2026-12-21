@@ -1,0 +1,212 @@
+//! QuartzCore (`CALayer`, `CATransaction`, `CATransform3D`, `CACurrentMediaTime`)
+//! plus extended AppKit classes and notification constants.
+
+use std::collections::HashMap;
+use std::ptr;
+use std::sync::OnceLock;
+
+use unloved_corefoundation::cfstring_from_str;
+use unloved_coregraphics::CGAffineTransform;
+use unloved_objc::{register_native_class, Id, ObjcObject, Sel};
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CATransform3D {
+    pub m11: f64,
+    pub m12: f64,
+    pub m13: f64,
+    pub m14: f64,
+    pub m21: f64,
+    pub m22: f64,
+    pub m23: f64,
+    pub m24: f64,
+    pub m31: f64,
+    pub m32: f64,
+    pub m33: f64,
+    pub m34: f64,
+    pub m41: f64,
+    pub m42: f64,
+    pub m43: f64,
+    pub m44: f64,
+}
+
+pub static CA_TRANSFORM3D_IDENTITY: CATransform3D = CATransform3D {
+    m11: 1.0,
+    m12: 0.0,
+    m13: 0.0,
+    m14: 0.0,
+    m21: 0.0,
+    m22: 1.0,
+    m23: 0.0,
+    m24: 0.0,
+    m31: 0.0,
+    m32: 0.0,
+    m33: 1.0,
+    m34: 0.0,
+    m41: 0.0,
+    m42: 0.0,
+    m43: 0.0,
+    m44: 1.0,
+};
+
+pub extern "C" fn ca_current_media_time() -> f64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: Valid stack `timespec`.
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut ts) };
+    ts.tv_sec as f64 + (ts.tv_nsec as f64 / 1_000_000_000.0)
+}
+
+pub extern "C" fn ca_transform3d_make_translation(tx: f64, ty: f64, tz: f64) -> CATransform3D {
+    let mut t = CA_TRANSFORM3D_IDENTITY;
+    t.m41 = tx;
+    t.m42 = ty;
+    t.m43 = tz;
+    t
+}
+
+pub extern "C" fn ca_transform3d_get_affine(t: CATransform3D) -> CGAffineTransform {
+    CGAffineTransform {
+        a: t.m11,
+        b: t.m12,
+        c: t.m21,
+        d: t.m22,
+        tx: t.m41,
+        ty: t.m42,
+    }
+}
+
+pub extern "C" fn ca_transform3d_concat(a: CATransform3D, b: CATransform3D) -> CATransform3D {
+    CATransform3D {
+        m11: a.m11 * b.m11 + a.m12 * b.m21 + a.m13 * b.m31 + a.m14 * b.m41,
+        m12: a.m11 * b.m12 + a.m12 * b.m22 + a.m13 * b.m32 + a.m14 * b.m42,
+        m13: a.m11 * b.m13 + a.m12 * b.m23 + a.m13 * b.m33 + a.m14 * b.m43,
+        m14: a.m11 * b.m14 + a.m12 * b.m24 + a.m13 * b.m34 + a.m14 * b.m44,
+        m21: a.m21 * b.m11 + a.m22 * b.m21 + a.m23 * b.m31 + a.m24 * b.m41,
+        m22: a.m21 * b.m12 + a.m22 * b.m22 + a.m23 * b.m32 + a.m24 * b.m42,
+        m23: a.m21 * b.m13 + a.m22 * b.m23 + a.m23 * b.m33 + a.m24 * b.m43,
+        m24: a.m21 * b.m14 + a.m22 * b.m24 + a.m23 * b.m34 + a.m24 * b.m44,
+        m31: a.m31 * b.m11 + a.m32 * b.m21 + a.m33 * b.m31 + a.m34 * b.m41,
+        m32: a.m31 * b.m12 + a.m32 * b.m22 + a.m33 * b.m32 + a.m34 * b.m42,
+        m33: a.m31 * b.m13 + a.m32 * b.m23 + a.m33 * b.m33 + a.m34 * b.m43,
+        m34: a.m31 * b.m14 + a.m32 * b.m24 + a.m33 * b.m34 + a.m34 * b.m44,
+        m41: a.m41 * b.m11 + a.m42 * b.m21 + a.m43 * b.m31 + a.m44 * b.m41,
+        m42: a.m41 * b.m12 + a.m42 * b.m22 + a.m43 * b.m32 + a.m44 * b.m42,
+        m43: a.m41 * b.m13 + a.m42 * b.m23 + a.m43 * b.m33 + a.m44 * b.m43,
+        m44: a.m41 * b.m14 + a.m42 * b.m24 + a.m43 * b.m34 + a.m44 * b.m44,
+    }
+}
+
+static APPKIT_STRING_CONSTANTS: OnceLock<HashMap<&'static str, usize>> = OnceLock::new();
+
+const STRING_SYMBOLS: &[&str] = &[
+    "NSApplicationDidBecomeActiveNotification",
+    "NSApplicationDidChangeOcclusionStateNotification",
+    "NSApplicationDidChangeScreenParametersNotification",
+    "NSApplicationDidFinishLaunchingNotification",
+    "NSApplicationDidHideNotification",
+    "NSApplicationDidResignActiveNotification",
+    "NSApplicationDidUnhideNotification",
+    "NSApplicationWillBecomeActiveNotification",
+    "NSApplicationWillFinishLaunchingNotification",
+    "NSApplicationWillHideNotification",
+    "NSApplicationWillResignActiveNotification",
+    "NSApplicationWillTerminateNotification",
+    "NSApplicationWillUnhideNotification",
+    "NSWindowDidChangeScreenNotification",
+    "NSAppearanceNameVibrantDark",
+    "NSAppearanceNameVibrantLight",
+    "NSPasteboardTypeString",
+    "NSPasteboardTypeFileURL",
+    "NSPasteboardTypeURL",
+    "NSPasteboardURLReadingFileURLsOnlyKey",
+    "NSTextContentTypeOneTimeCode",
+    "NSTextContentTypePassword",
+    "NSTextContentTypeUsername",
+    "kCAAlignmentCenter",
+    "kCALineCapButt",
+    "kCALineCapRound",
+    "kCATruncationEnd",
+];
+
+fn appkit_constants() -> &'static HashMap<&'static str, usize> {
+    APPKIT_STRING_CONSTANTS.get_or_init(|| {
+        let mut map = HashMap::with_capacity(STRING_SYMBOLS.len());
+        for &name in STRING_SYMBOLS {
+            let cf = cfstring_from_str(name) as usize;
+            let slot = Box::into_raw(Box::new(cf)) as usize;
+            map.insert(name, slot);
+        }
+        map
+    })
+}
+
+extern "C" fn objc_noop_void(_this: Id, _cmd: Sel) {}
+extern "C" fn objc_noop_id(_this: Id, _cmd: Sel) -> Id {
+    ptr::null_mut()
+}
+
+pub extern "C" fn appkit_nsbeep() {}
+
+pub fn register_quartzcore_and_extended_appkit() {
+    let _ = appkit_constants();
+    let obj_sz = std::mem::size_of::<ObjcObject>();
+
+    for cls in [
+        "CALayer",
+        "CAShapeLayer",
+        "CATextLayer",
+        "CATransaction",
+        "NSAccessibilityElement",
+        "NSCursor",
+        "NSEvent",
+        "NSFont",
+        "NSGraphicsContext",
+        "NSImage",
+        "NSImageView",
+        "NSMenu",
+        "NSMenuItem",
+        "NSOpenPanel",
+        "NSPanel",
+        "NSPasteboard",
+        "NSProgressIndicator",
+        "NSRunningApplication",
+        "NSSavePanel",
+        "NSStatusBar",
+        "NSTextField",
+        "NSTextFieldCell",
+        "NSTextInputContext",
+        "NSTextView",
+        "NSTrackingArea",
+        "NSViewController",
+    ] {
+        register_native_class(
+            cls,
+            Some("NSObject"),
+            obj_sz,
+            &[
+                ("setNeedsDisplay:", objc_noop_void as *const () as usize),
+                ("description", objc_noop_id as *const () as usize),
+            ],
+            &[],
+        );
+    }
+}
+
+pub fn resolve_quartzcore_or_extended_appkit(normalized: &str) -> Option<usize> {
+    if let Some(&slot) = appkit_constants().get(normalized) {
+        return Some(slot);
+    }
+    let addr: usize = match normalized {
+        "NSBeep" => appkit_nsbeep as *const () as usize,
+        "CACurrentMediaTime" => ca_current_media_time as *const () as usize,
+        "CATransform3DIdentity" => (&raw const CA_TRANSFORM3D_IDENTITY) as usize,
+        "CATransform3DMakeTranslation" => ca_transform3d_make_translation as *const () as usize,
+        "CATransform3DGetAffineTransform" => ca_transform3d_get_affine as *const () as usize,
+        "CATransform3DConcat" => ca_transform3d_concat as *const () as usize,
+        _ => return None,
+    };
+    Some(addr)
+}

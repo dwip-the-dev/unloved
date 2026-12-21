@@ -6,6 +6,8 @@
 //! `NSAutoreleasePool`, `NSRunLoop`) backed by toll-free CoreFoundation storage
 //! and Linux host APIs, plus `NSLog`.
 
+pub mod classes;
+
 use std::ffi::{c_char, CStr, CString};
 use std::ptr;
 use std::sync::Once;
@@ -61,6 +63,7 @@ pub fn ensure_foundation_initialized() {
         register_nsfilemanager();
         register_nsautoreleasepool();
         register_nsrunloop();
+        classes::register_extended_foundation_classes();
     });
 }
 
@@ -552,6 +555,30 @@ pub fn resolve_foundation_symbol(symbol_name: &str) -> Option<usize> {
         "NSKeyValueChangeOldKey" => (&raw const NS_KEY_VAL_OLD) as usize,
         "NSKeyValueChangeNotificationIsPriorKey" => (&raw const NS_KEY_VAL_PRIOR) as usize,
         "NSLocalizedDescriptionKey" => (&raw const NS_LOCALIZED_DESC) as usize,
+        "NSCocoaErrorDomain" => (&raw const classes::NS_COCOA_ERROR_DOMAIN) as usize,
+        "NSFilePathErrorKey" => (&raw const classes::NS_FILE_PATH_ERROR_KEY) as usize,
+        "NSLocalizedFailureReasonErrorKey" => {
+            (&raw const classes::NS_LOCALIZED_FAILURE_REASON_ERROR_KEY) as usize
+        }
+        "NSUnderlyingErrorKey" => (&raw const classes::NS_UNDERLYING_ERROR_KEY) as usize,
+        "NSFileSize" => (&raw const classes::NS_FILE_SIZE_KEY) as usize,
+        "NSFileCreationDate" => (&raw const classes::NS_FILE_CREATION_DATE_KEY) as usize,
+        "NSCurrentLocaleDidChangeNotification" => {
+            (&raw const classes::NS_CURRENT_LOCALE_DID_CHANGE) as usize
+        }
+        "NSLocaleCountryCode" => (&raw const classes::NS_LOCALE_COUNTRY_CODE) as usize,
+        "NSLocaleLanguageCode" => (&raw const classes::NS_LOCALE_LANGUAGE_CODE) as usize,
+        "NSLocaleScriptCode" => (&raw const classes::NS_LOCALE_SCRIPT_CODE) as usize,
+        "NSLocaleVariantCode" => (&raw const classes::NS_LOCALE_VARIANT_CODE) as usize,
+        "__NSArray0__" => (&raw const classes::NS_ARRAY0_EMPTY) as usize,
+        "NSZeroPoint" => (&raw const classes::NS_ZERO_POINT) as usize,
+        "NSZeroRect" => (&raw const classes::NS_ZERO_RECT) as usize,
+        "NSEqualSizes" => classes::foundation_equal_sizes as *const () as usize,
+        "NSPointInRect" => classes::foundation_point_in_rect as *const () as usize,
+        "NSSelectorFromString" => classes::foundation_selector_from_string as *const () as usize,
+        "NSStringFromSelector" => classes::foundation_string_from_selector as *const () as usize,
+        "NSStringFromClass" => classes::foundation_string_from_class as *const () as usize,
+        "NSTemporaryDirectory" => classes::foundation_temporary_directory as *const () as usize,
         _ => return None,
     };
     Some(addr)
