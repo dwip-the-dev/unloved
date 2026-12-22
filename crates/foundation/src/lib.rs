@@ -124,6 +124,13 @@ extern "C" fn cf_release_imp(this: Id, _cmd: Sel) {
     cf_release(this.cast());
 }
 
+extern "C" fn nsstring_string_with_format(_cls: Id, _cmd: Sel, fmt: Id) -> Id {
+    if fmt.is_null() {
+        return cfstring_from_str("").cast_mut().cast();
+    }
+    cf_retain(fmt.cast()).cast_mut().cast()
+}
+
 fn register_nsstring() {
     let inst: &[(&str, usize)] = &[
         (
@@ -145,13 +152,21 @@ fn register_nsstring() {
             nsstring_string_by_appending_string as *const () as usize,
         ),
         ("description", nsstring_description as *const () as usize),
+        ("copy", cf_retain_imp as *const () as usize),
+        ("copyWithZone:", cf_retain_imp as *const () as usize),
         ("retain", cf_retain_imp as *const () as usize),
         ("release", cf_release_imp as *const () as usize),
     ];
-    let cls: &[(&str, usize)] = &[(
-        "stringWithUTF8String:",
-        nsstring_string_with_utf8 as *const () as usize,
-    )];
+    let cls: &[(&str, usize)] = &[
+        (
+            "stringWithUTF8String:",
+            nsstring_string_with_utf8 as *const () as usize,
+        ),
+        (
+            "stringWithFormat:",
+            nsstring_string_with_format as *const () as usize,
+        ),
+    ];
 
     register_native_class("NSString", Some("NSObject"), 64, inst, cls);
     register_native_class("NSMutableString", Some("NSString"), 64, inst, cls);
@@ -244,6 +259,26 @@ extern "C" fn nsdict_set_object_for_key(this: Id, _cmd: Sel, obj: Id, key: Id) {
     cf_dictionary_set_value(this.cast(), key.cast(), obj.cast());
 }
 
+extern "C" fn nsdict_with_objects_for_keys_count(
+    _cls: Id,
+    _cmd: Sel,
+    objects: *const Id,
+    keys: *const Id,
+    count: usize,
+) -> Id {
+    let dict = cf_dictionary_create_mutable(ptr::null(), count as isize, ptr::null(), ptr::null());
+    if !objects.is_null() && !keys.is_null() {
+        for i in 0..count {
+            let k = unsafe { *keys.add(i) };
+            let v = unsafe { *objects.add(i) };
+            if !k.is_null() && !v.is_null() {
+                cf_dictionary_set_value(dict, k.cast(), v.cast());
+            }
+        }
+    }
+    dict.cast()
+}
+
 fn register_nsdictionary() {
     let inst: &[(&str, usize)] = &[
         ("count", nsdict_count as *const () as usize),
@@ -259,7 +294,13 @@ fn register_nsdictionary() {
         ("retain", cf_retain_imp as *const () as usize),
         ("release", cf_release_imp as *const () as usize),
     ];
-    let cls: &[(&str, usize)] = &[("dictionary", nsdict_mutable as *const () as usize)];
+    let cls: &[(&str, usize)] = &[
+        ("dictionary", nsdict_mutable as *const () as usize),
+        (
+            "dictionaryWithObjects:forKeys:count:",
+            nsdict_with_objects_for_keys_count as *const () as usize,
+        ),
+    ];
     register_native_class("NSDictionary", Some("NSObject"), 64, inst, cls);
     register_native_class("NSMutableDictionary", Some("NSDictionary"), 64, inst, cls);
     register_native_class(
@@ -319,6 +360,26 @@ extern "C" fn nsnumber_with_integer(_cls: Id, _cmd: Sel, v: isize) -> Id {
         .cast()
 }
 
+extern "C" fn nsnumber_with_uint(_cls: Id, _cmd: Sel, v: u32) -> Id {
+    let n = i64::from(v);
+    unsafe { unloved_corefoundation::cf_number_create(ptr::null(), 4, (&raw const n).cast()) }
+        .cast_mut()
+        .cast()
+}
+
+extern "C" fn nsnumber_with_bool(_cls: Id, _cmd: Sel, v: bool) -> Id {
+    let n: i8 = i8::from(v);
+    unsafe { unloved_corefoundation::cf_number_create(ptr::null(), 1, (&raw const n).cast()) }
+        .cast_mut()
+        .cast()
+}
+
+extern "C" fn nsnumber_with_double(_cls: Id, _cmd: Sel, v: f64) -> Id {
+    unsafe { unloved_corefoundation::cf_number_create(ptr::null(), 13, (&raw const v).cast()) }
+        .cast_mut()
+        .cast()
+}
+
 extern "C" fn nsnumber_int_value(this: Id, _cmd: Sel) -> i32 {
     let mut out: i32 = 0;
     unsafe {
@@ -338,19 +399,51 @@ extern "C" fn nsnumber_integer_value(this: Id, _cmd: Sel) -> isize {
 fn register_nsnumber() {
     let inst: &[(&str, usize)] = &[
         ("intValue", nsnumber_int_value as *const () as usize),
+        ("unsignedIntValue", nsnumber_int_value as *const () as usize),
         ("integerValue", nsnumber_integer_value as *const () as usize),
+        (
+            "unsignedIntegerValue",
+            nsnumber_integer_value as *const () as usize,
+        ),
         (
             "longLongValue",
             nsnumber_integer_value as *const () as usize,
         ),
+        ("longValue", nsnumber_integer_value as *const () as usize),
+        ("boolValue", nsnumber_int_value as *const () as usize),
         ("retain", cf_retain_imp as *const () as usize),
         ("release", cf_release_imp as *const () as usize),
     ];
     let cls: &[(&str, usize)] = &[
         ("numberWithInt:", nsnumber_with_int as *const () as usize),
         (
+            "numberWithUnsignedInt:",
+            nsnumber_with_uint as *const () as usize,
+        ),
+        (
             "numberWithInteger:",
             nsnumber_with_integer as *const () as usize,
+        ),
+        (
+            "numberWithUnsignedInteger:",
+            nsnumber_with_integer as *const () as usize,
+        ),
+        (
+            "numberWithLong:",
+            nsnumber_with_integer as *const () as usize,
+        ),
+        (
+            "numberWithLongLong:",
+            nsnumber_with_integer as *const () as usize,
+        ),
+        (
+            "numberWithUnsignedLong:",
+            nsnumber_with_integer as *const () as usize,
+        ),
+        ("numberWithBool:", nsnumber_with_bool as *const () as usize),
+        (
+            "numberWithDouble:",
+            nsnumber_with_double as *const () as usize,
         ),
     ];
     register_native_class("NSNumber", Some("NSObject"), 64, inst, cls);
@@ -399,12 +492,42 @@ extern "C" fn nsbundle_bundle_path(this: Id, _cmd: Sel) -> Id {
     }
 }
 
+extern "C" fn nsbundle_object_for_info_key(this: Id, _cmd: Sel, key: Id) -> Id {
+    let key_str = cfstring_to_rust(key.cast()).unwrap_or_default();
+    if key_str.is_empty() {
+        return ptr::null_mut();
+    }
+    let bundle_path = match unsafe { cf_payload_ref(this.cast()) } {
+        Some(CfPayload::Bundle(p)) => p.clone(),
+        _ => return ptr::null_mut(),
+    };
+    let Ok(xml) = std::fs::read_to_string(bundle_path.join("Contents/Info.plist")) else {
+        return ptr::null_mut();
+    };
+    let needle = format!("<key>{key_str}</key>");
+    let Some(pos) = xml.find(&needle) else {
+        return ptr::null_mut();
+    };
+    let rest = &xml[pos + needle.len()..];
+    if let (Some(open), Some(close)) = (rest.find("<string>"), rest.find("</string>")) {
+        let val = rest[open + "<string>".len()..close].trim();
+        return cfstring_from_str(val).cast_mut().cast();
+    }
+    ptr::null_mut()
+}
+
 fn register_nsbundle() {
     register_native_class(
         "NSBundle",
         Some("NSObject"),
         64,
-        &[("bundlePath", nsbundle_bundle_path as *const () as usize)],
+        &[
+            ("bundlePath", nsbundle_bundle_path as *const () as usize),
+            (
+                "objectForInfoDictionaryKey:",
+                nsbundle_object_for_info_key as *const () as usize,
+            ),
+        ],
         &[("mainBundle", nsbundle_main as *const () as usize)],
     );
 }

@@ -12,6 +12,7 @@ workspace = true
 [dependencies]
 thiserror.workspace = true
 tracing.workspace = true
+unloved-corefoundation.workspace = true
 unloved-execution.workspace = true
 unloved-linker.workspace = true
 unloved-loader.workspace = true

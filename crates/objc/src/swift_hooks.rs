@@ -513,8 +513,57 @@ pub unsafe extern "C" fn objc_add_load_image_func(func: *const c_void) {
     hooks().lock().unwrap().load_image_funcs.push(func as usize);
 }
 
+pub extern "C" fn objc_alloc_with_zone(cls: *mut ObjcClass, _zone: *mut c_void) -> Id {
+    crate::runtime::objc_alloc_instance(cls)
+}
+
+pub extern "C" fn objc_enumeration_mutation(obj: Id) -> ! {
+    tracing::error!(
+        "Objective-C collection mutated during enumeration: {:?}",
+        obj
+    );
+    // SAFETY: Mirrors Apple `objc_enumerationMutation` abort behavior.
+    unsafe { libc::abort() }
+}
+
+pub extern "C" fn objc_retain_autorelease(obj: Id) -> Id {
+    objc_autorelease(objc_retain(obj))
+}
+
+pub extern "C" fn objc_unsafe_claim_autoreleased_return_value(obj: Id) -> Id {
+    objc_retain(obj)
+}
+
+pub extern "C" fn objc_retain_block(block: Id) -> Id {
+    objc_retain(block)
+}
+
+/// # Safety
+/// `self_obj` must be a valid object pointer with a writable pointer field at `offset`.
+pub unsafe extern "C" fn objc_set_property_nonatomic_copy(
+    self_obj: Id,
+    _cmd: Sel,
+    new_value: Id,
+    offset: isize,
+) {
+    if self_obj.is_null() {
+        return;
+    }
+    // SAFETY: Caller passes object base and ivar byte offset per Apple ABI.
+    let slot = unsafe { self_obj.cast::<u8>().offset(offset).cast::<Id>() };
+    unsafe { crate::runtime::objc_store_strong(slot, new_value) };
+}
+
 pub fn resolve_swift_objc_hook_symbol(normalized: &str) -> Option<usize> {
     let addr: usize = match normalized {
+        "objc_allocWithZone" => objc_alloc_with_zone as *const () as usize,
+        "objc_enumerationMutation" => objc_enumeration_mutation as *const () as usize,
+        "objc_retainAutorelease" => objc_retain_autorelease as *const () as usize,
+        "objc_retainBlock" => objc_retain_block as *const () as usize,
+        "objc_setProperty_nonatomic_copy" => objc_set_property_nonatomic_copy as *const () as usize,
+        "objc_unsafeClaimAutoreleasedReturnValue" => {
+            objc_unsafe_claim_autoreleased_return_value as *const () as usize
+        }
         "_objc_realizeClassFromSwift" => objc_realize_class_from_swift as *const () as usize,
         "_objc_rootAutorelease" => objc_root_autorelease as *const () as usize,
         "objc_msgSend_stret" => crate::msg_send::unloved_objc_msgSend_stret as *const () as usize,

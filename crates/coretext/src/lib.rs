@@ -9,6 +9,8 @@
 
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+pub mod font_tables;
+
 use std::collections::HashMap;
 use std::ffi::{c_char, c_void};
 use std::ptr;
@@ -114,12 +116,16 @@ pub extern "C" fn ct_font_create_with_name(
 }
 
 pub extern "C" fn ct_font_create_with_font_descriptor(
-    _desc: CFTypeRef,
+    desc: CFTypeRef,
     size: CGFloat,
     matrix: *const c_void,
 ) -> *const c_void {
-    ct_font_create_with_name(ptr::null(), size, matrix)
+    let f = ct_font_create_with_name(ptr::null(), size, matrix);
+    font_tables::attach_descriptor_sfnt_to_font(desc, f);
+    f
 }
+
+pub(crate) fn register_font_handle() {}
 
 pub extern "C" fn ct_font_descriptor_create_with_attributes(_attrs: CFDictionaryRef) -> CFTypeRef {
     cfstring_from_str("CTFontDescriptor")
@@ -283,8 +289,8 @@ pub extern "C" fn ct_font_manager_register_fonts_for_url(
     true
 }
 
-pub extern "C" fn cg_font_copy_table_for_tag(_font: *const c_void, _tag: u32) -> CFDataRef {
-    ptr::null()
+pub extern "C" fn cg_font_copy_table_for_tag(font: *const c_void, tag: u32) -> CFDataRef {
+    font_tables::copy_sfnt_table_cfdata(font, tag)
 }
 
 pub extern "C" fn cg_image_source_create_with_data(
@@ -324,15 +330,78 @@ pub fn resolve_coretext_symbol(symbol_name: &str) -> Option<usize> {
         "CTFontCopyFamilyName" | "CTFontCopyPostScriptName" => {
             ct_font_copy_family_name as *const () as usize
         }
+        "CTFontCopyFullName" => font_tables::ct_font_copy_full_name as *const () as usize,
+        "CTFontCopyLocalizedName" => font_tables::ct_font_copy_localized_name as *const () as usize,
+        "CTFontCopyAttribute" => font_tables::ct_font_copy_attribute as *const () as usize,
+        "CTFontCopyAvailableTables" => {
+            font_tables::ct_font_copy_available_tables as *const () as usize
+        }
+        "CTFontCopyCharacterSet" => font_tables::ct_font_copy_character_set as *const () as usize,
+        "CTFontCopyFontDescriptor" => {
+            font_tables::ct_font_copy_font_descriptor as *const () as usize
+        }
+        "CTFontCopyGraphicsFont" => font_tables::ct_font_copy_graphics_font as *const () as usize,
+        "CTFontCopyTable" => font_tables::ct_font_copy_table as *const () as usize,
+        "CTFontCopyVariation" => font_tables::ct_font_copy_variation as *const () as usize,
+        "CTFontCopyVariationAxes" => font_tables::ct_font_copy_variation_axes as *const () as usize,
+        "CTFontCreateCopyWithAttributes" => {
+            font_tables::ct_font_create_copy_with_attributes as *const () as usize
+        }
+        "CTFontCreateCopyWithSymbolicTraits" => {
+            font_tables::ct_font_create_copy_with_symbolic_traits as *const () as usize
+        }
+        "CTFontCreateForStringWithLanguage" => {
+            font_tables::ct_font_create_for_string_with_language as *const () as usize
+        }
+        "CTFontCreatePathForGlyph" => {
+            font_tables::ct_font_create_path_for_glyph as *const () as usize
+        }
+        "CTFontCreateUIFontForLanguage" => {
+            font_tables::ct_font_create_ui_font_for_language as *const () as usize
+        }
+        "CTFontDrawGlyphs" => font_tables::ct_font_draw_glyphs as *const () as usize,
         "CTFontGetSize" => ct_font_get_size as *const () as usize,
         "CTFontGetAscent" => ct_font_get_ascent as *const () as usize,
         "CTFontGetDescent" => ct_font_get_descent as *const () as usize,
         "CTFontGetLeading" => ct_font_get_leading as *const () as usize,
+        "CTFontGetCapHeight" => font_tables::ct_font_get_cap_height as *const () as usize,
+        "CTFontGetXHeight" => font_tables::ct_font_get_x_height as *const () as usize,
+        "CTFontGetSlantAngle" => font_tables::ct_font_get_slant_angle as *const () as usize,
+        "CTFontGetSymbolicTraits" => font_tables::ct_font_get_symbolic_traits as *const () as usize,
+        "CTFontGetUnderlinePosition" => {
+            font_tables::ct_font_get_underline_position as *const () as usize
+        }
+        "CTFontGetUnderlineThickness" => {
+            font_tables::ct_font_get_underline_thickness as *const () as usize
+        }
+        "CTFontGetBoundingBox" => font_tables::ct_font_get_bounding_box as *const () as usize,
+        "CTFontGetBoundingRectsForGlyphs" => {
+            font_tables::ct_font_get_bounding_rects_for_glyphs as *const () as usize
+        }
+        "CTFontGetGlyphCount" => font_tables::ct_font_get_glyph_count as *const () as usize,
         "CTFontGetUnitsPerEm" | "CGFontGetUnitsPerEm" => {
             ct_font_get_units_per_em as *const () as usize
         }
         "CTFontGetGlyphsForCharacters" => ct_font_get_glyphs_for_characters as *const () as usize,
         "CTFontGetAdvancesForGlyphs" => ct_font_get_advances_for_glyphs as *const () as usize,
+        "CTFontCollectionCreateFromAvailableFonts" => {
+            font_tables::ct_font_collection_create_from_available_fonts as *const () as usize
+        }
+        "CTFontCollectionCreateMatchingFontDescriptors" => {
+            font_tables::ct_font_collection_create_matching_font_descriptors as *const () as usize
+        }
+        "CTFontDescriptorCopyAttribute" => {
+            font_tables::ct_font_descriptor_copy_attribute as *const () as usize
+        }
+        "CTFontDescriptorCreateMatchingFontDescriptor" => {
+            font_tables::ct_font_descriptor_create_matching_font_descriptor as *const () as usize
+        }
+        "CTFontDescriptorCreateMatchingFontDescriptors" => {
+            font_tables::ct_font_descriptor_create_matching_font_descriptors as *const () as usize
+        }
+        "CTFontManagerCreateFontDescriptorFromData" => {
+            font_tables::ct_font_manager_create_font_descriptor_from_data as *const () as usize
+        }
         "CTLineCreateWithAttributedString" | "CTTypesetterCreateWithAttributedString" => {
             ct_line_create_with_attributed_string as *const () as usize
         }
@@ -348,8 +417,21 @@ pub fn resolve_coretext_symbol(symbol_name: &str) -> Option<usize> {
         }
         "CGFontCopyTableForTag" => cg_font_copy_table_for_tag as *const () as usize,
         "CGImageSourceCreateWithData" => cg_image_source_create_with_data as *const () as usize,
+        "CGImageSourceCreateWithDataProvider" => {
+            font_tables::cg_image_source_create_with_data_provider as *const () as usize
+        }
+        "CGImageSourceCreateImageAtIndex" => {
+            font_tables::cg_image_source_create_image_at_index as *const () as usize
+        }
         "CGImageSourceCopyPropertiesAtIndex" => {
             cg_image_source_copy_properties_at_index as *const () as usize
+        }
+        "LMGetKbdLast" => font_tables::lm_get_kbd_last as *const () as usize,
+        "TISCopyCurrentKeyboardInputSource" | "TISCopyCurrentKeyboardLayoutInputSource" => {
+            font_tables::tis_copy_current_keyboard_input_source as *const () as usize
+        }
+        "TISGetInputSourceProperty" => {
+            font_tables::tis_get_input_source_property as *const () as usize
         }
         _ => return None,
     };

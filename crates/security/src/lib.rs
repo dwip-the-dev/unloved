@@ -324,6 +324,44 @@ pub extern "C" fn sec_trust_copy_certificates(_trust: CFTypeRef) -> CFArrayRef {
     unsafe { cf_array_create(ptr::null(), ptr::null(), 0, ptr::null()) }
 }
 
+/// # Safety
+/// `trust_out` must be writable.
+pub unsafe extern "C" fn sec_trust_create_with_certificates(
+    certs: CFTypeRef,
+    _policies: CFTypeRef,
+    trust_out: *mut CFTypeRef,
+) -> c_int {
+    if trust_out.is_null() {
+        return ERR_SEC_PARAM;
+    }
+    // SAFETY: Caller passes writable output slot.
+    unsafe { *trust_out = cf_retain(certs) };
+    ERR_SEC_SUCCESS
+}
+
+/// # Safety
+/// `result` must be writable.
+pub unsafe extern "C" fn sec_trust_get_trust_result(_trust: CFTypeRef, result: *mut u32) -> c_int {
+    if result.is_null() {
+        return ERR_SEC_PARAM;
+    }
+    // kSecTrustResultUnspecified = 4 (trusted according to system/custom anchors)
+    // SAFETY: Caller passes writable `SecTrustResultType*`.
+    unsafe { *result = 4 };
+    ERR_SEC_SUCCESS
+}
+
+pub extern "C" fn sec_trust_set_anchor_certificates(
+    _trust: CFTypeRef,
+    _anchors: CFArrayRef,
+) -> c_int {
+    ERR_SEC_SUCCESS
+}
+
+pub extern "C" fn sec_trust_set_anchor_certificates_only(_trust: CFTypeRef, _only: u8) -> c_int {
+    ERR_SEC_SUCCESS
+}
+
 /// Resolves `Security.framework` symbols.
 #[must_use]
 pub fn resolve_security_symbol(symbol_name: &str) -> Option<usize> {
@@ -345,6 +383,14 @@ pub fn resolve_security_symbol(symbol_name: &str) -> Option<usize> {
         "SecPolicyCreateBasicX509" => sec_policy_create_basic_x509 as *const () as usize,
         "SecPolicyCreateSSL" => sec_policy_create_ssl as *const () as usize,
         "SecTrustCopyCertificateChain" => sec_trust_copy_certificates as *const () as usize,
+        "SecTrustCreateWithCertificates" => {
+            sec_trust_create_with_certificates as *const () as usize
+        }
+        "SecTrustGetTrustResult" => sec_trust_get_trust_result as *const () as usize,
+        "SecTrustSetAnchorCertificates" => sec_trust_set_anchor_certificates as *const () as usize,
+        "SecTrustSetAnchorCertificatesOnly" => {
+            sec_trust_set_anchor_certificates_only as *const () as usize
+        }
         _ => return None,
     };
     Some(addr)

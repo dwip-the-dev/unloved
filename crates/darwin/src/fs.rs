@@ -1,6 +1,7 @@
 //! Darwin filesystem, file descriptor, `stat`, `fcntl`, and `mmap` compatibility.
 
 use std::ffi::{c_char, c_int, c_uint, c_void};
+use std::ptr;
 
 use crate::errno::{set_darwin_errno, sync_darwin_errno_from_host, DARWIN_ENOSYS};
 
@@ -396,4 +397,181 @@ pub unsafe extern "C" fn darwin_mprotect(addr: *mut c_void, len: usize, prot: c_
         sync_darwin_errno_from_host();
     }
     rc
+}
+
+/// # Safety
+/// `addr` and `len` must follow `madvise` contract.
+pub unsafe extern "C" fn darwin_madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int {
+    let linux_advice = match advice {
+        0..=4 => advice,
+        5..=7 => libc::MADV_DONTNEED, // MADV_FREE / ZERO_WIRED_PAGES
+        _ => libc::MADV_NORMAL,
+    };
+    // SAFETY: Translated advice passed to host `madvise`.
+    unsafe { libc::madvise(addr, len, linux_advice) }
+}
+
+/// Darwin 64-bit `struct dirent` layout (`$INODE64`).
+#[repr(C)]
+pub struct DarwinDirent {
+    pub d_ino: u64,
+    pub d_seekoff: u64,
+    pub d_reclen: u16,
+    pub d_namlen: u16,
+    pub d_type: u8,
+    pub d_name: [c_char; 1024],
+}
+
+fn dir_cache() -> &'static std::sync::Mutex<std::collections::HashMap<usize, Box<DarwinDirent>>> {
+    static CACHE: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<usize, Box<DarwinDirent>>>,
+    > = std::sync::OnceLock::new();
+    CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn translate_dirent(host: &libc::dirent, out: &mut DarwinDirent) {
+    out.d_ino = host.d_ino;
+    out.d_seekoff = host.d_off as u64;
+    out.d_type = host.d_type;
+    out.d_name = [0; 1024];
+    // SAFETY: `host.d_name` is NUL-terminated.
+    let cstr = unsafe { std::ffi::CStr::from_ptr(host.d_name.as_ptr()) };
+    let bytes = cstr.to_bytes();
+    let copy_len = bytes.len().min(1023);
+    out.d_namlen = copy_len as u16;
+    for (i, &b) in bytes[..copy_len].iter().enumerate() {
+        out.d_name[i] = b as c_char;
+    }
+    out.d_reclen = std::mem::size_of::<DarwinDirent>() as u16;
+}
+
+/// # Safety
+/// `dirp` must be a valid `DIR*` returned by `opendir`.
+pub unsafe extern "C" fn darwin_readdir(dirp: *mut libc::DIR) -> *mut DarwinDirent {
+    if dirp.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: Valid `DIR*`.
+    let host_ent = unsafe { libc::readdir(dirp) };
+    if host_ent.is_null() {
+        return ptr::null_mut();
+    }
+    let mut guard = dir_cache().lock().unwrap();
+    let slot = guard.entry(dirp as usize).or_insert_with(|| {
+        Box::new(DarwinDirent {
+            d_ino: 0,
+            d_seekoff: 0,
+            d_reclen: 0,
+            d_namlen: 0,
+            d_type: 0,
+            d_name: [0; 1024],
+        })
+    });
+    // SAFETY: `host_ent` is non-null.
+    translate_dirent(unsafe { &*host_ent }, slot);
+    (&mut **slot) as *mut DarwinDirent
+}
+
+/// # Safety
+/// `dirp`, `entry`, and `result` must be valid per `readdir_r`.
+pub unsafe extern "C" fn darwin_readdir_r(
+    dirp: *mut libc::DIR,
+    entry: *mut DarwinDirent,
+    result: *mut *mut DarwinDirent,
+) -> c_int {
+    if dirp.is_null() || entry.is_null() || result.is_null() {
+        return libc::EINVAL;
+    }
+    let d_ptr = unsafe { darwin_readdir(dirp) };
+    if d_ptr.is_null() {
+        unsafe { *result = ptr::null_mut() };
+        return 0;
+    }
+    unsafe {
+        ptr::copy_nonoverlapping(d_ptr, entry, 1);
+        *result = entry;
+    }
+    0
+}
+
+/// # Safety
+/// `dirp` must be a valid `DIR*` opened by `opendir`.
+pub unsafe extern "C" fn darwin_closedir(dirp: *mut libc::DIR) -> c_int {
+    if let Ok(mut guard) = dir_cache().lock() {
+        guard.remove(&(dirp as usize));
+    }
+    // SAFETY: Valid `DIR*`.
+    unsafe { libc::closedir(dirp) }
+}
+
+/// # Safety
+/// `fd` must be a valid open directory file descriptor.
+pub unsafe extern "C" fn darwin_fdopendir(fd: c_int) -> *mut libc::DIR {
+    let dirp = unsafe { libc::fdopendir(fd) };
+    if dirp.is_null() {
+        sync_darwin_errno_from_host();
+    }
+    dirp
+}
+
+/// # Safety
+/// `path` and `buf` must follow POSIX `openat`.
+pub unsafe extern "C" fn darwin_openat(
+    dirfd: c_int,
+    path: *const c_char,
+    flags: c_int,
+    mode: c_uint,
+) -> c_int {
+    let linux_flags = darwin_open_flags_to_linux(flags);
+    let rc = unsafe { libc::openat(dirfd, path, linux_flags, mode) };
+    if rc < 0 {
+        sync_darwin_errno_from_host();
+    }
+    rc
+}
+
+pub extern "C" fn darwin_copyfile_state_alloc() -> *mut c_void {
+    Box::into_raw(Box::new(0usize)).cast()
+}
+
+/// # Safety
+/// `state` must be null or allocated by [`darwin_copyfile_state_alloc`].
+pub unsafe extern "C" fn darwin_copyfile_state_free(state: *mut c_void) -> c_int {
+    if !state.is_null() {
+        unsafe { drop(Box::from_raw(state.cast::<usize>())) };
+    }
+    0
+}
+
+/// # Safety
+/// `dst` must be null or writable (`u32`/`u64`).
+pub unsafe extern "C" fn darwin_copyfile_state_get(
+    _state: *mut c_void,
+    _flag: u32,
+    _dst: *mut c_void,
+) -> c_int {
+    0
+}
+
+/// # Safety
+/// `from` and `to` must be valid C file paths.
+pub unsafe extern "C" fn darwin_copyfile(
+    from: *const c_char,
+    to: *const c_char,
+    _state: *mut c_void,
+    _flags: u32,
+) -> c_int {
+    if from.is_null() || to.is_null() {
+        set_darwin_errno(libc::EINVAL);
+        return -1;
+    }
+    let src = unsafe { std::ffi::CStr::from_ptr(from) }.to_string_lossy();
+    let dst = unsafe { std::ffi::CStr::from_ptr(to) }.to_string_lossy();
+    match std::fs::copy(src.as_ref(), dst.as_ref()) {
+        Ok(_) => 0,
+        Err(e) => {
+            set_darwin_errno(e.raw_os_error().unwrap_or(libc::EIO));
+            -1
+        }
+    }
 }

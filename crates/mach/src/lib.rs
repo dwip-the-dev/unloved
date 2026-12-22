@@ -456,6 +456,51 @@ pub unsafe extern "C" fn mach_thread_info(
     KERN_SUCCESS
 }
 
+/// # Safety
+/// `task_info_out` and `count` must be valid writable pointers.
+pub unsafe extern "C" fn mach_task_info(
+    _target_task: MachPortT,
+    flavor: c_int,
+    task_info_out: *mut u32,
+    count: *mut u32,
+) -> KernReturnT {
+    if task_info_out.is_null() || count.is_null() {
+        return KERN_INVALID_ARGUMENT;
+    }
+    // MACH_TASK_BASIC_INFO = 20 (virtual_size: u64 at +0, resident_size: u64 at +8)
+    let cap = unsafe { *count as usize };
+    unsafe { ptr::write_bytes(task_info_out, 0, cap) };
+    if flavor == 20 && cap >= 4 {
+        let mut vsize: u64 = 64 * 1024 * 1024;
+        let mut rss: u64 = 8 * 1024 * 1024;
+        if let Ok(statm) = std::fs::read_to_string("/proc/self/statm") {
+            let mut parts = statm.split_whitespace();
+            if let (Some(total_p), Some(res_p)) = (parts.next(), parts.next()) {
+                vsize = total_p.parse::<u64>().unwrap_or(0) * 4096;
+                rss = res_p.parse::<u64>().unwrap_or(0) * 4096;
+            }
+        }
+        unsafe {
+            let words = task_info_out.cast::<u64>();
+            ptr::write_unaligned(words, vsize);
+            ptr::write_unaligned(words.add(1), rss);
+        }
+    }
+    KERN_SUCCESS
+}
+
+/// # Safety
+/// `address` must be writable.
+pub unsafe extern "C" fn mach_vm_map(
+    target: MachPortT,
+    address: *mut VmAddressT,
+    size: VmSizeT,
+    _mask: usize,
+    flags: c_int,
+) -> KernReturnT {
+    unsafe { mach_vm_allocate(target, address, size, flags) }
+}
+
 /// Resolves a Mach kernel interface symbol name to its host compatibility pointer.
 #[must_use]
 pub fn resolve_mach_symbol(symbol_name: &str) -> Option<usize> {
@@ -465,6 +510,7 @@ pub fn resolve_mach_symbol(symbol_name: &str) -> Option<usize> {
         "mach_task_self" => mach_task_self as *const () as usize,
         "mach_host_self" => mach_host_self as *const () as usize,
         "mach_thread_self" => mach_thread_self as *const () as usize,
+        "task_info" => mach_task_info as *const () as usize,
         "task_threads" => mach_task_threads as *const () as usize,
         "thread_info" => mach_thread_info as *const () as usize,
         "thread_suspend" => mach_thread_suspend as *const () as usize,
@@ -478,6 +524,9 @@ pub fn resolve_mach_symbol(symbol_name: &str) -> Option<usize> {
         "vm_page_size" => (&raw const VM_PAGE_SIZE) as usize,
         "vm_page_shift" => (&raw const VM_PAGE_SHIFT) as usize,
         "vm_allocate" | "mach_vm_allocate" => mach_vm_allocate as *const () as usize,
+        "vm_map" | "mach_vm_map" | "vm_remap" | "mach_vm_remap" => {
+            mach_vm_map as *const () as usize
+        }
         "vm_deallocate" | "mach_vm_deallocate" => mach_vm_deallocate as *const () as usize,
         "vm_protect" | "mach_vm_protect" => mach_vm_protect as *const () as usize,
         "semaphore_create" => mach_semaphore_create as *const () as usize,

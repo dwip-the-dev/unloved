@@ -6,6 +6,8 @@
 
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+pub mod path_image;
+
 use std::cell::Cell;
 use std::ffi::{c_int, c_void};
 use std::ptr;
@@ -490,6 +492,37 @@ pub fn resolve_coregraphics_symbol(symbol_name: &str) -> Option<usize> {
     let addr: usize = match normalized {
         "CGAffineTransformIdentity" => (&raw const CG_AFFINE_TRANSFORM_IDENTITY) as usize,
         "CGRectZero" => (&raw const CG_RECT_ZERO) as usize,
+        "CGRectNull" => (&raw const path_image::CG_RECT_NULL) as usize,
+        "CGSizeZero" => (&raw const path_image::CG_SIZE_ZERO) as usize,
+        "CGRectIsNull" => path_image::cg_rect_is_null as *const () as usize,
+        "CGRectEqualToRect" => path_image::cg_rect_equal_to_rect as *const () as usize,
+        "CGRectContainsPoint" => path_image::cg_rect_contains_point as *const () as usize,
+        "CGRectIntersection" => path_image::cg_rect_intersection as *const () as usize,
+        "CGRectApplyAffineTransform" => {
+            path_image::cg_rect_apply_affine_transform as *const () as usize
+        }
+        "CGPathCreateMutable" => path_image::cg_path_create_mutable as *const () as usize,
+        "CGPathRelease" => path_image::cg_path_release as *const () as usize,
+        "CGPathMoveToPoint" => path_image::cg_path_move_to_point as *const () as usize,
+        "CGPathAddLineToPoint" => path_image::cg_path_add_line_to_point as *const () as usize,
+        "CGPathAddCurveToPoint" => path_image::cg_path_add_curve_to_point as *const () as usize,
+        "CGPathCloseSubpath" => path_image::cg_path_close_subpath as *const () as usize,
+        "CGPathCreateWithRect" => path_image::cg_path_create_with_rect as *const () as usize,
+        "CGPathCreateCopyByTransformingPath" => {
+            path_image::cg_path_create_copy_by_transforming as *const () as usize
+        }
+        "CGPathIsEmpty" => path_image::cg_path_is_empty as *const () as usize,
+        "CGPathGetBoundingBox" => path_image::cg_path_get_bounding_box as *const () as usize,
+        "CGPathApply" => path_image::cg_path_apply as *const () as usize,
+        "CGDataProviderCreateWithData" => {
+            path_image::cg_data_provider_create_with_data as *const () as usize
+        }
+        "CGContextSetGrayFillColor" => {
+            path_image::cg_context_set_gray_fill_color as *const () as usize
+        }
+        "CGContextSetTextMatrix" => path_image::cg_context_set_text_matrix as *const () as usize,
+        "CGContextSetTextDrawingMode" => cg_context_noop_u32 as *const () as usize,
+        "CGContextDrawImage" => path_image::cg_context_draw_image as *const () as usize,
         "CGAffineTransformMakeScale" => cg_affine_transform_make_scale as *const () as usize,
         "CGAffineTransformMakeTranslation" => {
             cg_affine_transform_make_translation as *const () as usize
@@ -513,7 +546,9 @@ pub fn resolve_coregraphics_symbol(symbol_name: &str) -> Option<usize> {
         | "CGContextSetBlendMode"
         | "CGContextSetShouldSmoothFonts"
         | "CGContextSetAllowsFontSubpixelPositioning"
-        | "CGContextSetAllowsFontSubpixelQuantization" => cg_context_noop_u32 as *const () as usize,
+        | "CGContextSetAllowsFontSubpixelQuantization"
+        | "CGContextSetShouldSubpixelPositionFonts"
+        | "CGContextSetShouldSubpixelQuantizeFonts" => cg_context_noop_u32 as *const () as usize,
         "CGBitmapContextCreate" => cg_bitmap_context_create as *const () as usize,
         "CGContextRelease" => cg_context_release as *const () as usize,
         "CGContextSaveGState" => cg_context_save_gstate as *const () as usize,

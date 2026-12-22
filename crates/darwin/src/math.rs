@@ -645,20 +645,22 @@ pub fn resolve_math_and_runtime_symbol(normalized: &str) -> Option<usize> {
         "localeconv_l" => host_rtld_sym("localeconv")?,
         "fopen$DARWIN_EXTSN" => host_rtld_sym("fopen")?,
         "asl_log" => darwin_os_signpost_emit as *const () as usize,
-        "ldexp" | "frexp" | "modf" | "nextafter" | "scalbn" | "nan" | "nanf" | "remainder"
-        | "remainderf" | "remainderl" | "sinl" | "cosl" | "ceill" | "floorl" | "roundl"
-        | "truncl" | "rintl" | "expl" | "exp2l" | "logl" | "log2l" | "log10l" | "nearbyintl"
-        | "fmal" | "fmodl" | "asprintf" | "vasprintf" | "vfprintf" | "vsnprintf" | "sscanf"
-        | "fopen" | "fclose" | "fseek" | "fseeko" | "ftell" | "ftello" | "getc" | "getline"
-        | "ungetc" | "flockfile" | "funlockfile" | "putc" | "rewind" | "memchr" | "nanosleep"
-        | "sysconf" | "strerror_r" | "strtod" | "strtof" | "strtold" | "strtoll" | "strtoull"
-        | "strtod_l" | "strtof_l" | "strtold_l" | "strtoll_l" | "strtoull_l" | "strcoll_l"
-        | "strxfrm_l" | "strftime_l" | "newlocale" | "freelocale" | "setlocale" | "wcscoll_l"
-        | "wcsxfrm_l" | "wcslen" | "wcstod" | "wcstof" | "wcstol" | "wcstold" | "wcstoll"
-        | "wcstoul" | "wcstoull" | "wmemchr" | "wmemcmp" | "wmemcpy" | "wmemmove" | "wmemset"
-        | "swprintf" | "catopen" | "catgets" | "catclose" | "dlopen" | "dlsym" | "dlerror"
-        | "backtrace" | "sigaction" | "signal" | "sigaltstack" | "waitpid" | "posix_spawn"
-        | "environ" | "__progname" => {
+        "ldexp" | "frexp" | "modf" | "modff" | "nextafter" | "nextafterf" | "scalbn"
+        | "scalbnf" | "nan" | "nanf" | "remainder" | "remainderf" | "remainderl" | "sinl"
+        | "cosl" | "tanhf" | "ceill" | "floorl" | "roundl" | "llround" | "llroundf" | "truncl"
+        | "rintl" | "expl" | "exp2l" | "logl" | "log2l" | "log10l" | "nearbyintl" | "erff"
+        | "ilogbf" | "fmal" | "fmodl" | "asprintf" | "vasprintf" | "vfprintf" | "vsnprintf"
+        | "sscanf" | "fopen" | "fclose" | "fseek" | "fseeko" | "ftell" | "ftello" | "getc"
+        | "getline" | "ungetc" | "getwc" | "ungetwc" | "flockfile" | "funlockfile" | "putc"
+        | "rewind" | "memchr" | "nanosleep" | "sysconf" | "strerror_r" | "strtod" | "strtof"
+        | "strtold" | "strtoll" | "strtoull" | "strtod_l" | "strtof_l" | "strtold_l"
+        | "strtoll_l" | "strtoull_l" | "strcoll_l" | "strxfrm_l" | "strftime_l" | "newlocale"
+        | "freelocale" | "setlocale" | "uselocale" | "wcscoll_l" | "wcsxfrm_l" | "wcslen"
+        | "wcstod" | "wcstof" | "wcstol" | "wcstold" | "wcstoll" | "wcstoul" | "wcstoull"
+        | "wmemchr" | "wmemcmp" | "wmemcpy" | "wmemmove" | "wmemset" | "swprintf" | "catopen"
+        | "catgets" | "catclose" | "dlopen" | "dlsym" | "dlerror" | "backtrace" | "sigaction"
+        | "signal" | "sigaltstack" | "waitpid" | "posix_spawn" | "vsyslog" | "environ"
+        | "__progname" => {
             return host_rtld_sym(normalized);
         }
 

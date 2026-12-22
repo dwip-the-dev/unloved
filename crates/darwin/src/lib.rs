@@ -9,6 +9,7 @@ pub mod dispatch;
 pub mod dyld;
 pub mod errno;
 pub mod fs;
+pub mod fsevents;
 pub mod math;
 pub mod sync;
 pub mod sys;
@@ -168,6 +169,9 @@ pub fn resolve_libsystem_symbol(symbol_name: &str) -> Option<usize> {
     if let Some(addr) = math::resolve_math_and_runtime_symbol(normalized) {
         return Some(addr);
     }
+    if let Some(addr) = fsevents::resolve_fsevents_symbol(normalized) {
+        return Some(addr);
+    }
 
     let addr: usize = match normalized {
         // Process, runtime, TLS, dyld introspection
@@ -253,16 +257,49 @@ pub fn resolve_libsystem_symbol(symbol_name: &str) -> Option<usize> {
         "unlink" => fs::darwin_unlink as *const () as usize,
         "rename" => fs::darwin_rename as *const () as usize,
         "access" => fs::darwin_access as *const () as usize,
+        "faccessat" => libc::faccessat as *const () as usize,
+        "openat" => fs::darwin_openat as *const () as usize,
+        "mkdirat" => libc::mkdirat as *const () as usize,
+        "renameat" => libc::renameat as *const () as usize,
+        "unlinkat" => libc::unlinkat as *const () as usize,
+        "readlink" => libc::readlink as *const () as usize,
+        "symlink" => libc::symlink as *const () as usize,
+        "realpath" | "realpath$DARWIN_EXTSN" => libc::realpath as *const () as usize,
+        "mkdtemp" => libc::mkdtemp as *const () as usize,
+        "remove" => libc::remove as *const () as usize,
+        "utime" => libc::utime as *const () as usize,
         "chmod" => libc::chmod as *const () as usize,
         "chown" => libc::chown as *const () as usize,
         "chroot" => libc::chroot as *const () as usize,
         "getcwd" => fs::darwin_getcwd as *const () as usize,
         "chdir" => fs::darwin_chdir as *const () as usize,
-        "closedir" => libc::closedir as *const () as usize,
+        "opendir" | "opendir$INODE64" => libc::opendir as *const () as usize,
+        "readdir" | "readdir$INODE64" => fs::darwin_readdir as *const () as usize,
+        "readdir_r" | "readdir_r$INODE64" => fs::darwin_readdir_r as *const () as usize,
+        "rewinddir" | "rewinddir$INODE64" => libc::rewinddir as *const () as usize,
+        "closedir" => fs::darwin_closedir as *const () as usize,
+        "fdopendir" | "fdopendir$INODE64" => fs::darwin_fdopendir as *const () as usize,
+        "feof" => libc::feof as *const () as usize,
+        "ferror" => libc::ferror as *const () as usize,
+        "fgets" => libc::fgets as *const () as usize,
+        "fileno" => libc::fileno as *const () as usize,
+        "fputwc" => host_stdio_ptr(b"fputwc\0")?,
+        "fork" => libc::fork as *const () as usize,
+        "fsync" => libc::fsync as *const () as usize,
+        "ftruncate" => libc::ftruncate as *const () as usize,
+        "getentropy" => darwin_getentropy as *const () as usize,
+        "gethostname" => libc::gethostname as *const () as usize,
+        "getpagesize" => darwin_getpagesize as *const () as usize,
+        "os_release" | "voucher_adopt" => darwin_os_object_release as *const () as usize,
         "dirfd" => libc::dirfd as *const () as usize,
+        "copyfile" => fs::darwin_copyfile as *const () as usize,
+        "copyfile_state_alloc" => fs::darwin_copyfile_state_alloc as *const () as usize,
+        "copyfile_state_free" => fs::darwin_copyfile_state_free as *const () as usize,
+        "copyfile_state_get" => fs::darwin_copyfile_state_get as *const () as usize,
         "mmap" => fs::darwin_mmap as *const () as usize,
         "munmap" => fs::darwin_munmap as *const () as usize,
         "mprotect" => fs::darwin_mprotect as *const () as usize,
+        "madvise" => fs::darwin_madvise as *const () as usize,
 
         // Memory allocation
         "malloc" => libc::malloc as *const () as usize,
@@ -278,20 +315,34 @@ pub fn resolve_libsystem_symbol(symbol_name: &str) -> Option<usize> {
         "memcpy" => libc::memcpy as *const () as usize,
         "memmove" => libc::memmove as *const () as usize,
         "memset" => libc::memset as *const () as usize,
+        "memset_pattern16" => darwin_memset_pattern16 as *const () as usize,
         "memcmp" => libc::memcmp as *const () as usize,
         "strlen" => libc::strlen as *const () as usize,
+        "strnlen" => libc::strnlen as *const () as usize,
         "strcmp" => libc::strcmp as *const () as usize,
         "strncmp" => libc::strncmp as *const () as usize,
         "strcpy" => libc::strcpy as *const () as usize,
         "strncpy" => libc::strncpy as *const () as usize,
+        "strcat" => libc::strcat as *const () as usize,
+        "strncat" => libc::strncat as *const () as usize,
         "strchr" => libc::strchr as *const () as usize,
         "strrchr" => libc::strrchr as *const () as usize,
         "strstr" => libc::strstr as *const () as usize,
+        "strcasestr" => libc::strcasestr as *const () as usize,
+        "strcspn" => libc::strcspn as *const () as usize,
+        "strspn" => libc::strspn as *const () as usize,
+        "strtok_r" => libc::strtok_r as *const () as usize,
         "strdup" => libc::strdup as *const () as usize,
+        "strndup" => libc::strndup as *const () as usize,
         "strerror" => libc::strerror as *const () as usize,
+        "perror" => libc::perror as *const () as usize,
+        "setbuf" => libc::setbuf as *const () as usize,
         "atoi" => libc::atoi as *const () as usize,
         "strtol" => libc::strtol as *const () as usize,
         "strtoul" => libc::strtoul as *const () as usize,
+        "rand" => libc::rand as *const () as usize,
+        "time" => libc::time as *const () as usize,
+        "localtime_r" => libc::localtime_r as *const () as usize,
 
         // Threading & synchronization
         "pthread_create" => libc::pthread_create as *const () as usize,
@@ -299,6 +350,26 @@ pub fn resolve_libsystem_symbol(symbol_name: &str) -> Option<usize> {
         "pthread_detach" => libc::pthread_detach as *const () as usize,
         "pthread_self" => libc::pthread_self as *const () as usize,
         "pthread_equal" => libc::pthread_equal as *const () as usize,
+        "pthread_atfork" => libc::pthread_atfork as *const () as usize,
+        "pthread_sigmask" => libc::pthread_sigmask as *const () as usize,
+        "pthread_attr_init" => sync::darwin_pthread_attr_init as *const () as usize,
+        "pthread_attr_destroy" => sync::darwin_pthread_attr_destroy as *const () as usize,
+        "pthread_attr_setdetachstate" => {
+            sync::darwin_pthread_attr_setdetachstate as *const () as usize
+        }
+        "pthread_attr_setstacksize" => sync::darwin_pthread_attr_setstacksize as *const () as usize,
+        "pthread_condattr_init" => sync::darwin_pthread_condattr_init as *const () as usize,
+        "pthread_condattr_destroy" => sync::darwin_pthread_condattr_destroy as *const () as usize,
+        "pthread_cond_timedwait_relative_np" => {
+            sync::darwin_pthread_cond_timedwait_relative_np as *const () as usize
+        }
+        "pthread_setname_np" => sync::darwin_pthread_setname_np as *const () as usize,
+        "pthread_getname_np" => sync::darwin_pthread_getname_np as *const () as usize,
+        "pthread_getschedparam" => libc::pthread_getschedparam as *const () as usize,
+        "pthread_setschedparam" => libc::pthread_setschedparam as *const () as usize,
+        "pthread_set_qos_class_self_np" => {
+            sync::darwin_pthread_set_qos_class_self_np as *const () as usize
+        }
         "pthread_mutexattr_init" => sync::darwin_pthread_mutexattr_init as *const () as usize,
         "pthread_mutexattr_destroy" => sync::darwin_pthread_mutexattr_destroy as *const () as usize,
         "pthread_mutexattr_settype" => sync::darwin_pthread_mutexattr_settype as *const () as usize,
@@ -344,6 +415,17 @@ pub fn resolve_libsystem_symbol(symbol_name: &str) -> Option<usize> {
         "confstr" => libc::confstr as *const () as usize,
         "alarm" => libc::alarm as *const () as usize,
         "acct" => libc::acct as *const () as usize,
+        "kill" => libc::kill as *const () as usize,
+        "execvp" => libc::execvp as *const () as usize,
+        "wait" => libc::wait as *const () as usize,
+        "setsid" => libc::setsid as *const () as usize,
+        "getrusage" => libc::getrusage as *const () as usize,
+        "tcgetattr" => libc::tcgetattr as *const () as usize,
+        "tcsetattr" => libc::tcsetattr as *const () as usize,
+        "ioctl" => libc::ioctl as *const () as usize,
+        "uname" => darwin_uname as *const () as usize,
+        "if_nametoindex" => libc::if_nametoindex as *const () as usize,
+        "dlclose" => libc::dlclose as *const () as usize,
         "sysctl" => sys::darwin_sysctl as *const () as usize,
         "sysctlbyname" => sys::darwin_sysctlbyname as *const () as usize,
 
@@ -375,6 +457,94 @@ fn host_setjmp_addr() -> Option<usize> {
 
 fn host_longjmp_addr() -> Option<usize> {
     host_stdio_ptr(b"longjmp\0")
+}
+
+/// # Safety
+/// `b` must be writable for `len` bytes and `pattern16` readable for 16 bytes.
+pub unsafe extern "C" fn darwin_memset_pattern16(
+    b: *mut c_void,
+    pattern16: *const c_void,
+    len: usize,
+) {
+    if b.is_null() || pattern16.is_null() || len == 0 {
+        return;
+    }
+    let pat = unsafe { std::slice::from_raw_parts(pattern16.cast::<u8>(), 16) };
+    let dst = unsafe { std::slice::from_raw_parts_mut(b.cast::<u8>(), len) };
+    for (i, byte) in dst.iter_mut().enumerate() {
+        *byte = pat[i & 15];
+    }
+}
+
+/// Darwin `struct utsname` (5 x 256-byte fields = 1280 bytes).
+#[repr(C)]
+pub struct DarwinUtsname {
+    pub sysname: [c_char; 256],
+    pub nodename: [c_char; 256],
+    pub release: [c_char; 256],
+    pub version: [c_char; 256],
+    pub machine: [c_char; 256],
+}
+
+fn copy_cstr_field(dst: &mut [c_char; 256], val: &[u8]) {
+    dst.fill(0);
+    let n = val.len().min(255);
+    for (i, &b) in val[..n].iter().enumerate() {
+        dst[i] = b as c_char;
+    }
+}
+
+/// # Safety
+/// `buf` must be writable for `len` bytes.
+pub unsafe extern "C" fn darwin_getentropy(buf: *mut c_void, len: usize) -> c_int {
+    if buf.is_null() {
+        crate::errno::set_darwin_errno(libc::EFAULT);
+        return -1;
+    }
+    if len > 256 {
+        crate::errno::set_darwin_errno(libc::EIO);
+        return -1;
+    }
+    let mut filled = 0usize;
+    while filled < len {
+        let rc = unsafe {
+            libc::getrandom(
+                buf.cast::<u8>().add(filled).cast::<c_void>(),
+                len - filled,
+                0,
+            )
+        };
+        if rc < 0 {
+            crate::errno::sync_darwin_errno_from_host();
+            return -1;
+        }
+        filled += rc as usize;
+    }
+    0
+}
+
+pub extern "C" fn darwin_getpagesize() -> c_int {
+    unsafe { libc::sysconf(libc::_SC_PAGESIZE) as c_int }
+}
+
+pub extern "C" fn darwin_os_object_release(_obj: *mut c_void) -> *mut c_void {
+    std::ptr::null_mut()
+}
+
+/// # Safety
+/// `name` must point to a writable [`DarwinUtsname`].
+pub unsafe extern "C" fn darwin_uname(name: *mut DarwinUtsname) -> c_int {
+    if name.is_null() {
+        set_darwin_errno(libc::EFAULT);
+        return -1;
+    }
+    let u = unsafe { &mut *name };
+    copy_cstr_field(&mut u.sysname, b"Darwin");
+    copy_cstr_field(&mut u.nodename, b"unloved-linux");
+    copy_cstr_field(&mut u.release, b"23.0.0");
+    copy_cstr_field(&mut u.version, b"Darwin Kernel Version 23.0.0");
+    copy_cstr_field(&mut u.machine, b"x86_64");
+    0
 }
 
 #[cfg(test)]

@@ -371,6 +371,26 @@ pub fn register_extended_foundation_classes() {
         &[],
     );
 
+    register_native_class(
+        "NSPointerArray",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            ("description", ns_noop_id as *const () as usize),
+            ("addPointer:", ns_noop_void as *const () as usize),
+        ],
+        &[
+            (
+                "weakObjectsPointerArray",
+                nsuuid_singleton as *const () as usize,
+            ),
+            (
+                "strongObjectsPointerArray",
+                nsuuid_singleton as *const () as usize,
+            ),
+        ],
+    );
+
     for name in [
         "NSKeyedArchiver",
         "NSKeyedUnarchiver",
@@ -390,7 +410,6 @@ pub fn register_extended_foundation_classes() {
         "NSMapTable",
         "NSMutableOrderedSet",
         "NSNull",
-        "NSPointerArray",
         "NSPredicate",
         "NSSet",
         "NSMutableSet",

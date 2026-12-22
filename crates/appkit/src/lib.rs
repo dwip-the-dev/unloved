@@ -7,6 +7,7 @@
 
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+pub mod nib_loader;
 pub mod quartzcore;
 
 use std::collections::HashMap;
@@ -68,6 +69,7 @@ struct AppKitState {
     view_data: HashMap<usize, ViewState>,
     color_data: HashMap<usize, ColorState>,
     auto_close_frames: Option<u32>,
+    bundle_title: Option<String>,
 }
 
 fn state() -> &'static Mutex<AppKitState> {
@@ -81,6 +83,7 @@ fn state() -> &'static Mutex<AppKitState> {
             view_data: HashMap::new(),
             color_data: HashMap::new(),
             auto_close_frames: None,
+            bundle_title: None,
         })
     })
 }
@@ -165,7 +168,13 @@ extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
                     w.content_view,
                 )
             })
-            .unwrap_or_else(|| (WindowSpec::default(), 0));
+            .unwrap_or_else(|| {
+                let mut spec = WindowSpec::default();
+                if let Some(ref bt) = st.bundle_title {
+                    spec.title = bt.clone();
+                }
+                (spec, 0)
+            });
 
         (
             st.delegate as Id,
@@ -230,6 +239,8 @@ extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
     }
 }
 
+extern "C" fn nsapp_set_services_provider(_this: Id, _cmd: Sel, _provider: Id) {}
+
 extern "C" fn nsapp_terminate(_this: Id, _cmd: Sel, _sender: Id) {
     unloved_darwin::darwin_exit(0);
 }
@@ -251,6 +262,10 @@ fn register_nsapplication() {
                 nsapp_activate as *const () as usize,
             ),
             ("run", nsapp_run as *const () as usize),
+            (
+                "setServicesProvider:",
+                nsapp_set_services_provider as *const () as usize,
+            ),
             ("terminate:", nsapp_terminate as *const () as usize),
         ],
         &[("sharedApplication", nsapp_shared as *const () as usize)],
@@ -332,6 +347,26 @@ extern "C" fn nswindow_frame(this: Id, _cmd: Sel) -> CGRect {
         .unwrap_or(unloved_coregraphics::CG_RECT_ZERO)
 }
 
+extern "C" fn nswindow_set_frame_display(this: Id, _cmd: Sel, frame: CGRect, _display: bool) {
+    if let Ok(mut st) = state().lock() {
+        if let Some(w) = st.window_data.get_mut(&(this as usize)) {
+            w.frame = frame;
+        }
+    }
+}
+
+extern "C" fn nswindow_set_content_view_controller(this: Id, _cmd: Sel, vc: Id) {
+    if !vc.is_null() {
+        let view_sel = sel_register_name(c"view".as_ptr());
+        let get_view: extern "C" fn(Id, Sel) -> Id =
+            unsafe { std::mem::transmute(unloved_objc_msgSend as *const () as usize) };
+        let view = get_view(vc, view_sel);
+        if !view.is_null() {
+            nswindow_set_content_view(this, ptr::null(), view);
+        }
+    }
+}
+
 extern "C" fn nswindow_scale_factor(_this: Id, _cmd: Sel) -> f64 {
     1.0
 }
@@ -350,6 +385,14 @@ fn register_nswindow() {
             (
                 "setContentView:",
                 nswindow_set_content_view as *const () as usize,
+            ),
+            (
+                "setContentViewController:",
+                nswindow_set_content_view_controller as *const () as usize,
+            ),
+            (
+                "setFrame:display:",
+                nswindow_set_frame_display as *const () as usize,
             ),
             ("contentView", nswindow_content_view as *const () as usize),
             (
@@ -524,6 +567,18 @@ extern "C" fn nsscreen_scale(_this: Id, _cmd: Sel) -> f64 {
     1.0
 }
 
+extern "C" fn nsscreen_screens(cls: Id, _cmd: Sel) -> Id {
+    let main = nsscreen_main(cls, ptr::null()) as *const std::ffi::c_void;
+    unsafe { unloved_corefoundation::cf_array_create(ptr::null(), &raw const main, 1, ptr::null()) }
+        .cast_mut()
+        .cast()
+}
+
+extern "C" fn nsscreen_device_description(_this: Id, _cmd: Sel) -> Id {
+    unloved_corefoundation::cf_dictionary_create_mutable(ptr::null(), 0, ptr::null(), ptr::null())
+        .cast()
+}
+
 fn register_nsscreen() {
     register_native_class(
         "NSScreen",
@@ -533,8 +588,15 @@ fn register_nsscreen() {
             ("frame", nsscreen_frame as *const () as usize),
             ("visibleFrame", nsscreen_frame as *const () as usize),
             ("backingScaleFactor", nsscreen_scale as *const () as usize),
+            (
+                "deviceDescription",
+                nsscreen_device_description as *const () as usize,
+            ),
         ],
-        &[("mainScreen", nsscreen_main as *const () as usize)],
+        &[
+            ("mainScreen", nsscreen_main as *const () as usize),
+            ("screens", nsscreen_screens as *const () as usize),
+        ],
     );
 }
 
@@ -543,6 +605,21 @@ pub extern "C" fn appkit_nsapplication_main(_argc: c_int, _argv: *const *const c
     ensure_appkit_initialized();
     let cls = unsafe { unloved_objc::objc_get_class(c"NSApplication".as_ptr()) };
     let app = nsapp_shared(cls.cast(), ptr::null());
+    if let Some(bundle_title) = nib_loader::load_main_nib_if_present(app) {
+        if let Ok(mut st) = state().lock() {
+            if let Some(first_win) = st.windows.first().copied() {
+                if let Some(w) = st.window_data.get_mut(&first_win) {
+                    if w.title == "Unloved Application"
+                        || w.title == "Unloved Window"
+                        || w.title.is_empty()
+                    {
+                        w.title = bundle_title.clone();
+                    }
+                }
+            }
+            st.bundle_title = Some(bundle_title);
+        }
+    }
     nsapp_run(app, ptr::null());
     0
 }

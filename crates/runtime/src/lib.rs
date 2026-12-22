@@ -43,6 +43,14 @@ pub fn run_executable(path: &Path, args: &[String]) -> Result<i32, RuntimeError>
     info!("Unloved Runtime v{}", env!("CARGO_PKG_VERSION"));
     info!("Host: {} {}", std::env::consts::OS, std::env::consts::ARCH);
 
+    // If running inside a macOS `<Name>.app/Contents/MacOS/<Bin>` bundle, register it
+    // so `CFBundleGetMainBundle` / `NSBundle.mainBundle` / `NSApplicationMain` nib loading find it.
+    if let Some(bundle_dir) = path.ancestors().find(|p| {
+        p.extension().and_then(|e| e.to_str()) == Some("app") && p.join("Contents").is_dir()
+    }) {
+        unloved_corefoundation::set_main_bundle_path(bundle_dir);
+    }
+
     let raw_bytes = std::fs::read(path).map_err(|source| RuntimeError::Io {
         path: path.to_path_buf(),
         source,

@@ -788,6 +788,176 @@ pub extern "C" fn darwin_sc_network_reachability_noop() -> u8 {
     1
 }
 
+/// Darwin `struct ifaddrs` matching x86_64 macOS ABI.
+#[repr(C)]
+pub struct DarwinIfaddrs {
+    pub ifa_next: *mut DarwinIfaddrs,
+    pub ifa_name: *mut c_char,
+    pub ifa_flags: u32,
+    pub ifa_addr: *mut libc::sockaddr,
+    pub ifa_netmask: *mut libc::sockaddr,
+    pub ifa_dstaddr: *mut libc::sockaddr,
+    pub ifa_data: *mut c_void,
+}
+
+unsafe fn host_sockaddr_to_darwin_alloc(sa: *const libc::sockaddr) -> *mut libc::sockaddr {
+    if sa.is_null() {
+        return ptr::null_mut();
+    }
+    let fam = unsafe { (*sa).sa_family } as c_int;
+    if fam == libc::AF_INET {
+        let d = Box::into_raw(Box::new([0u8; 16]));
+        unsafe {
+            libc::memcpy(d.cast(), sa.cast(), 16);
+            (*d)[0] = 16;
+            (*d)[1] = DARWIN_AF_INET as u8;
+        }
+        return d.cast();
+    }
+    if fam == libc::AF_INET6 {
+        let d = Box::into_raw(Box::new([0u8; 28]));
+        unsafe {
+            libc::memcpy(d.cast(), sa.cast(), 28);
+            (*d)[0] = 28;
+            (*d)[1] = DARWIN_AF_INET6 as u8;
+        }
+        return d.cast();
+    }
+    let d = Box::into_raw(Box::new([0u8; 16]));
+    unsafe {
+        (*d)[0] = 16;
+        (*d)[1] = fam as u8;
+    }
+    d.cast()
+}
+
+/// # Safety
+/// `ifap` must point to a writable `*mut *mut DarwinIfaddrs`.
+pub unsafe extern "C" fn darwin_getifaddrs(ifap: *mut *mut DarwinIfaddrs) -> c_int {
+    if ifap.is_null() {
+        return -1;
+    }
+    let mut host_list: *mut libc::ifaddrs = ptr::null_mut();
+    if unsafe { libc::getifaddrs(&raw mut host_list) } != 0 {
+        return -1;
+    }
+    let mut head: *mut DarwinIfaddrs = ptr::null_mut();
+    let mut tail: *mut *mut DarwinIfaddrs = &raw mut head;
+    let mut cur = host_list;
+    while !cur.is_null() {
+        let node = unsafe { &*cur };
+        let name_dup = if node.ifa_name.is_null() {
+            ptr::null_mut()
+        } else {
+            unsafe { libc::strdup(node.ifa_name) }
+        };
+        let dnode = Box::into_raw(Box::new(DarwinIfaddrs {
+            ifa_next: ptr::null_mut(),
+            ifa_name: name_dup,
+            ifa_flags: node.ifa_flags,
+            ifa_addr: unsafe { host_sockaddr_to_darwin_alloc(node.ifa_addr) },
+            ifa_netmask: unsafe { host_sockaddr_to_darwin_alloc(node.ifa_netmask) },
+            ifa_dstaddr: ptr::null_mut(),
+            ifa_data: ptr::null_mut(),
+        }));
+        unsafe {
+            *tail = dnode;
+            tail = &raw mut (*dnode).ifa_next;
+        }
+        cur = node.ifa_next;
+    }
+    unsafe {
+        libc::freeifaddrs(host_list);
+        *ifap = head;
+    }
+    0
+}
+
+unsafe fn free_darwin_sockaddr(sa: *mut libc::sockaddr) {
+    if !sa.is_null() {
+        let len = unsafe { *sa.cast::<u8>() };
+        if len >= 28 {
+            unsafe { drop(Box::from_raw(sa.cast::<[u8; 28]>())) };
+        } else {
+            unsafe { drop(Box::from_raw(sa.cast::<[u8; 16]>())) };
+        }
+    }
+}
+
+/// # Safety
+/// `ifa` must have been returned by [`darwin_getifaddrs`].
+pub unsafe extern "C" fn darwin_freeifaddrs(mut ifa: *mut DarwinIfaddrs) {
+    while !ifa.is_null() {
+        let boxed = unsafe { Box::from_raw(ifa) };
+        ifa = boxed.ifa_next;
+        if !boxed.ifa_name.is_null() {
+            unsafe { libc::free(boxed.ifa_name.cast()) };
+        }
+        unsafe {
+            free_darwin_sockaddr(boxed.ifa_addr);
+            free_darwin_sockaddr(boxed.ifa_netmask);
+            free_darwin_sockaddr(boxed.ifa_dstaddr);
+        }
+    }
+}
+
+/// # Safety
+/// Standard POSIX `getnameinfo` buffers with Darwin `sockaddr`.
+pub unsafe extern "C" fn darwin_getnameinfo(
+    sa: *const libc::sockaddr,
+    salen: libc::socklen_t,
+    host: *mut c_char,
+    hostlen: libc::socklen_t,
+    serv: *mut c_char,
+    servlen: libc::socklen_t,
+    flags: c_int,
+) -> c_int {
+    let mut storage = [0u8; 128];
+    let mut host_len = salen;
+    let host_sa = if !sa.is_null() && salen >= 2 {
+        let bytes = unsafe { std::slice::from_raw_parts(sa.cast::<u8>(), salen as usize) };
+        let copy_len = bytes.len().min(128);
+        storage[..copy_len].copy_from_slice(&bytes[..copy_len]);
+        let fam = bytes[1] as c_int;
+        let linux_fam = if fam == DARWIN_AF_INET6 {
+            libc::AF_INET6
+        } else {
+            fam
+        };
+        let linux_sa = storage.as_mut_ptr().cast::<libc::sockaddr>();
+        unsafe { (*linux_sa).sa_family = linux_fam as libc::sa_family_t };
+        if linux_fam == libc::AF_INET {
+            host_len = 16;
+        } else if linux_fam == libc::AF_INET6 {
+            host_len = 28;
+        }
+        linux_sa.cast_const()
+    } else {
+        sa
+    };
+    unsafe { libc::getnameinfo(host_sa, host_len, host, hostlen, serv, servlen, flags) }
+}
+
+/// # Safety
+/// `socket` and `msg` must follow POSIX `recvmsg`/`sendmsg`.
+pub unsafe extern "C" fn darwin_recvmsg(
+    socket: c_int,
+    msg: *mut libc::msghdr,
+    flags: c_int,
+) -> isize {
+    unsafe { libc::recvmsg(socket, msg, flags) }
+}
+
+/// # Safety
+/// `socket` and `msg` must follow POSIX `sendmsg`.
+pub unsafe extern "C" fn darwin_sendmsg(
+    socket: c_int,
+    msg: *const libc::msghdr,
+    flags: c_int,
+) -> isize {
+    unsafe { libc::sendmsg(socket, msg, flags) }
+}
+
 /// Resolves a Darwin networking/socket/kqueue/SystemConfiguration symbol name.
 #[must_use]
 pub fn resolve_network_symbol(symbol_name: &str) -> Option<usize> {
@@ -811,6 +981,11 @@ pub fn resolve_network_symbol(symbol_name: &str) -> Option<usize> {
         "inet_ntop" => darwin_inet_ntop as *const () as usize,
         "getaddrinfo" => darwin_getaddrinfo as *const () as usize,
         "freeaddrinfo" => darwin_freeaddrinfo as *const () as usize,
+        "getnameinfo" => darwin_getnameinfo as *const () as usize,
+        "getifaddrs" => darwin_getifaddrs as *const () as usize,
+        "freeifaddrs" => darwin_freeifaddrs as *const () as usize,
+        "recvmsg" => darwin_recvmsg as *const () as usize,
+        "sendmsg" => darwin_sendmsg as *const () as usize,
         "gai_strerror" => libc::gai_strerror as *const () as usize,
         "poll" => libc::poll as *const () as usize,
         "select" => libc::select as *const () as usize,

@@ -505,6 +505,30 @@ pub unsafe extern "C" fn darwin_dispatch_group_notify(
     unsafe { darwin_dispatch_async(queue.cast(), block) };
 }
 
+/// # Safety
+/// `buffer` must be readable for `size` bytes when non-null.
+pub unsafe extern "C" fn darwin_dispatch_data_create(
+    buffer: *const c_void,
+    size: usize,
+    _queue: *mut c_void,
+    destructor: *const c_void,
+) -> *mut c_void {
+    let vec = if !buffer.is_null() && size > 0 {
+        unsafe { std::slice::from_raw_parts(buffer.cast::<u8>(), size) }.to_vec()
+    } else {
+        Vec::new()
+    };
+    let _ = destructor;
+    Box::into_raw(Box::new(vec)).cast()
+}
+
+pub extern "C" fn darwin_dispatch_data_get_size(data: *const c_void) -> usize {
+    if data.is_null() {
+        return 0;
+    }
+    unsafe { (&*data.cast::<Vec<u8>>()).len() }
+}
+
 /// Resolves Apple Blocks & `libdispatch` symbols.
 #[must_use]
 pub fn resolve_dispatch_symbol(symbol_name: &str) -> Option<usize> {
@@ -548,6 +572,8 @@ pub fn resolve_dispatch_symbol(symbol_name: &str) -> Option<usize> {
         "dispatch_retain" => darwin_dispatch_retain as *const () as usize,
         "dispatch_release" => darwin_dispatch_release as *const () as usize,
         "dispatch_resume" => darwin_dispatch_resume as *const () as usize,
+        "dispatch_data_create" => darwin_dispatch_data_create as *const () as usize,
+        "dispatch_data_get_size" => darwin_dispatch_data_get_size as *const () as usize,
         "dispatch_assert_queue$V2" => darwin_dispatch_assert_queue as *const () as usize,
         _ => return None,
     };

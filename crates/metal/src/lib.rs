@@ -69,6 +69,7 @@ const METAL_CONST_STRINGS: &[&str] = &[
     "kCVPixelBufferMetalCompatibilityKey",
     "kCVPixelBufferIOSurfacePropertiesKey",
     "MTLCommandBufferErrorDomain",
+    "MTLCommandBufferEncoderInfoErrorKey",
     "MTLLibraryErrorDomain",
 ];
 
@@ -329,6 +330,21 @@ pub extern "C" fn iosurface_unlock(_surface: *mut c_void, _opts: u32, _seed: *mu
     0
 }
 
+pub extern "C" fn iosurface_align_property(_prop: *const c_void, value: usize) -> usize {
+    value
+}
+
+pub extern "C" fn iosurface_is_in_use(_surface: *const c_void) -> bool {
+    false
+}
+
+pub extern "C" fn iosurface_set_value(
+    _surface: *mut c_void,
+    _key: *const c_void,
+    _val: *const c_void,
+) {
+}
+
 // ---- CoreVideo CVDisplayLink ----
 
 type DisplayLinkCb = unsafe extern "C" fn(
@@ -433,6 +449,167 @@ pub extern "C" fn cv_display_link_release(dl_ptr: *mut c_void) {
     }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct CvTime {
+    pub time_value: i64,
+    pub time_scale: i32,
+    pub flags: i32,
+}
+
+#[derive(Clone)]
+struct CvPixelBuffer {
+    width: usize,
+    height: usize,
+    pixel_format: u32,
+}
+
+struct CvMetalTexture {
+    mtl_texture: usize,
+}
+
+fn cv_buffers() -> &'static Mutex<HashMap<usize, CvPixelBuffer>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, CvPixelBuffer>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn cv_mtl_textures() -> &'static Mutex<HashMap<usize, CvMetalTexture>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, CvMetalTexture>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub extern "C" fn cv_get_host_clock_frequency() -> f64 {
+    1_000_000_000.0
+}
+
+pub extern "C" fn cv_display_link_create_with_cg_display(
+    _display: u32,
+    display_link_out: *mut *mut c_void,
+) -> c_int {
+    unsafe { cv_display_link_create_with_active_cg_displays(display_link_out) }
+}
+
+pub extern "C" fn cv_display_link_get_nominal_refresh(dl_ptr: *mut c_void) -> CvTime {
+    let _ = dl_ptr;
+    CvTime {
+        time_value: 16_666_667,
+        time_scale: 1_000_000_000,
+        flags: 0,
+    }
+}
+
+pub extern "C" fn cv_display_link_is_running(dl_ptr: *mut c_void) -> u8 {
+    if dl_ptr.is_null() {
+        return 0;
+    }
+    let dl = unsafe { &*dl_ptr.cast::<DisplayLink>() };
+    u8::from(dl.running.load(Ordering::Acquire))
+}
+
+pub extern "C" fn cv_display_link_set_output_handler(
+    dl_ptr: *mut c_void,
+    _block: *mut c_void,
+) -> c_int {
+    if dl_ptr.is_null() {
+        -6661
+    } else {
+        0
+    }
+}
+
+pub extern "C" fn cv_buffer_release(buf: *mut c_void) {
+    if !buf.is_null() {
+        cv_buffers().lock().unwrap().remove(&(buf as usize));
+        cv_mtl_textures().lock().unwrap().remove(&(buf as usize));
+    }
+}
+
+pub extern "C" fn cv_pixel_buffer_get_width(pb: *const c_void) -> usize {
+    if let Some(entry) = cv_buffers().lock().unwrap().get(&(pb as usize)) {
+        return entry.width;
+    }
+    if iosurface_get_width(pb.cast()) > 0 {
+        return iosurface_get_width(pb.cast());
+    }
+    0
+}
+
+pub extern "C" fn cv_pixel_buffer_get_height(pb: *const c_void) -> usize {
+    if let Some(entry) = cv_buffers().lock().unwrap().get(&(pb as usize)) {
+        return entry.height;
+    }
+    if iosurface_get_height(pb.cast()) > 0 {
+        return iosurface_get_height(pb.cast());
+    }
+    0
+}
+
+pub extern "C" fn cv_pixel_buffer_get_width_of_plane(pb: *const c_void, _plane: usize) -> usize {
+    cv_pixel_buffer_get_width(pb)
+}
+
+pub extern "C" fn cv_pixel_buffer_get_height_of_plane(pb: *const c_void, _plane: usize) -> usize {
+    cv_pixel_buffer_get_height(pb)
+}
+
+pub extern "C" fn cv_pixel_buffer_get_pixel_format_type(pb: *const c_void) -> u32 {
+    cv_buffers()
+        .lock()
+        .unwrap()
+        .get(&(pb as usize))
+        .map_or(0x4247_5241 /* 'BGRA' */, |e| e.pixel_format)
+}
+
+pub extern "C" fn cv_metal_texture_cache_create(
+    _allocator: *const c_void,
+    _cache_attrs: *const c_void,
+    metal_device: *const c_void,
+    _tex_attrs: *const c_void,
+    cache_out: *mut *mut c_void,
+) -> c_int {
+    if cache_out.is_null() {
+        return -6661;
+    }
+    let cache = Box::into_raw(Box::new(metal_device as usize)).cast::<c_void>();
+    unsafe { *cache_out = cache };
+    0
+}
+
+pub extern "C" fn cv_metal_texture_cache_create_texture_from_image(
+    _allocator: *const c_void,
+    _cache: *const c_void,
+    source_image: *const c_void,
+    _tex_attrs: *const c_void,
+    _pixel_format: usize,
+    _width: usize,
+    _height: usize,
+    _plane_index: usize,
+    tex_out: *mut *mut c_void,
+) -> c_int {
+    if tex_out.is_null() {
+        return -6661;
+    }
+    let mtl_cls = unsafe { unloved_objc::objc_get_class(c"MTLTextureDescriptor".as_ptr()) };
+    let tex = objc_alloc_instance(mtl_cls) as usize;
+    let cv_tex = Box::into_raw(Box::new(source_image as usize)) as usize;
+    cv_mtl_textures()
+        .lock()
+        .unwrap()
+        .insert(cv_tex, CvMetalTexture { mtl_texture: tex });
+    unsafe { *tex_out = cv_tex as *mut c_void };
+    0
+}
+
+pub extern "C" fn cv_metal_texture_cache_flush(_cache: *mut c_void, _options: u64) {}
+
+pub extern "C" fn cv_metal_texture_get_texture(cv_tex: *const c_void) -> *mut c_void {
+    cv_mtl_textures()
+        .lock()
+        .unwrap()
+        .get(&(cv_tex as usize))
+        .map_or(ptr::null_mut(), |t| t.mtl_texture as *mut c_void)
+}
+
 /// Resolves `Metal.framework`, `MetalPerformanceShaders`, `IOSurface.framework`,
 /// and `CoreVideo.framework` symbols.
 #[must_use]
@@ -456,15 +633,43 @@ pub fn resolve_metal_symbol(symbol_name: &str) -> Option<usize> {
         "IOSurfaceGetID" => iosurface_get_id as *const () as usize,
         "IOSurfaceLock" => iosurface_lock as *const () as usize,
         "IOSurfaceUnlock" => iosurface_unlock as *const () as usize,
+        "IOSurfaceAlignProperty" => iosurface_align_property as *const () as usize,
+        "IOSurfaceIsInUse" => iosurface_is_in_use as *const () as usize,
+        "IOSurfaceSetValue" => iosurface_set_value as *const () as usize,
+        "CVBufferRelease" | "CVPixelBufferRelease" => cv_buffer_release as *const () as usize,
+        "CVGetHostClockFrequency" => cv_get_host_clock_frequency as *const () as usize,
         "CVDisplayLinkCreateWithActiveCGDisplays" => {
             cv_display_link_create_with_active_cg_displays as *const () as usize
         }
+        "CVDisplayLinkCreateWithCGDisplay" => {
+            cv_display_link_create_with_cg_display as *const () as usize
+        }
+        "CVDisplayLinkGetNominalOutputVideoRefreshPeriod" => {
+            cv_display_link_get_nominal_refresh as *const () as usize
+        }
+        "CVDisplayLinkIsRunning" => cv_display_link_is_running as *const () as usize,
         "CVDisplayLinkSetOutputCallback" => {
             cv_display_link_set_output_callback as *const () as usize
         }
+        "CVDisplayLinkSetOutputHandler" => cv_display_link_set_output_handler as *const () as usize,
         "CVDisplayLinkStart" => cv_display_link_start as *const () as usize,
         "CVDisplayLinkStop" => cv_display_link_stop as *const () as usize,
         "CVDisplayLinkRelease" => cv_display_link_release as *const () as usize,
+        "CVPixelBufferGetWidth" => cv_pixel_buffer_get_width as *const () as usize,
+        "CVPixelBufferGetHeight" => cv_pixel_buffer_get_height as *const () as usize,
+        "CVPixelBufferGetWidthOfPlane" => cv_pixel_buffer_get_width_of_plane as *const () as usize,
+        "CVPixelBufferGetHeightOfPlane" => {
+            cv_pixel_buffer_get_height_of_plane as *const () as usize
+        }
+        "CVPixelBufferGetPixelFormatType" => {
+            cv_pixel_buffer_get_pixel_format_type as *const () as usize
+        }
+        "CVMetalTextureCacheCreate" => cv_metal_texture_cache_create as *const () as usize,
+        "CVMetalTextureCacheCreateTextureFromImage" => {
+            cv_metal_texture_cache_create_texture_from_image as *const () as usize
+        }
+        "CVMetalTextureCacheFlush" => cv_metal_texture_cache_flush as *const () as usize,
+        "CVMetalTextureGetTexture" => cv_metal_texture_get_texture as *const () as usize,
         _ => return None,
     };
     let _keep: c_char = 0;

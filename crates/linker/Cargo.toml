@@ -27,3 +27,4 @@ unloved-metal.workspace = true
 unloved-networking.workspace = true
 unloved-objc.workspace = true
 unloved-security.workspace = true
+unloved-swift.workspace = true

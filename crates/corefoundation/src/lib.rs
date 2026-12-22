@@ -1230,6 +1230,72 @@ fn cf_common_modes_sym() -> usize {
         .get_or_init(|| cfstring_from_str("kCFRunLoopCommonModes") as usize)
 }
 
+pub extern "C" fn cf_number_get_byte_size(_num: CFNumberRef) -> CFIndex {
+    8
+}
+
+pub extern "C" fn cf_number_get_type(num: CFNumberRef) -> CFIndex {
+    match unsafe { cf_payload_ref(num) } {
+        Some(CfPayload::NumberF64(_)) => 13, // kCFNumberFloat64Type
+        _ => 11,                             // kCFNumberSInt64Type
+    }
+}
+
+/// # Safety
+/// `values` must be writable for `CFSetGetCount(set)` pointers.
+pub unsafe extern "C" fn cf_set_get_values(set: CFTypeRef, values: *mut CFTypeRef) {
+    if values.is_null() {
+        return;
+    }
+    if let Some(CfPayload::Set(vec)) = unsafe { cf_payload_ref(set) } {
+        for (i, &val) in vec.iter().enumerate() {
+            unsafe { *values.add(i) = val as CFTypeRef };
+        }
+    }
+}
+
+pub extern "C" fn cf_locale_copy_current() -> CFTypeRef {
+    cfstring_from_str("en_US")
+}
+
+pub extern "C" fn cf_locale_get_identifier(locale: CFTypeRef) -> CFStringRef {
+    if cfstring_to_rust(locale).is_some() {
+        locale
+    } else {
+        cfstring_from_str("en_US")
+    }
+}
+
+pub extern "C" fn cf_locale_copy_preferred_languages() -> CFArrayRef {
+    let lang = cfstring_from_str("en-US");
+    unsafe { cf_array_create(ptr::null(), &raw const lang, 1, ptr::null()) }
+}
+
+pub extern "C" fn cf_notification_center_get_local() -> *mut c_void {
+    static LOCAL: OnceLock<usize> = OnceLock::new();
+    *LOCAL.get_or_init(|| Box::into_raw(Box::new(1usize)) as usize) as *mut c_void
+}
+
+pub extern "C" fn cf_notification_center_noop() {}
+
+pub extern "C" fn cf_character_set_bitmap_rep(
+    _alloc: CFAllocatorRef,
+    _cset: CFTypeRef,
+) -> CFDataRef {
+    let zeros = [0u8; 8192];
+    unsafe { cf_data_create(ptr::null(), zeros.as_ptr(), zeros.len() as CFIndex) }
+}
+
+pub extern "C" fn cf_property_list_create_with_data(
+    _alloc: CFAllocatorRef,
+    _data: CFDataRef,
+    _opts: usize,
+    _fmt: *mut CFIndex,
+    _err: *mut CFTypeRef,
+) -> CFTypeRef {
+    cf_dictionary_create_mutable(ptr::null(), 0, ptr::null(), ptr::null())
+}
+
 /// Resolves CoreFoundation framework symbols (`CoreFoundation.framework`).
 #[must_use]
 pub fn resolve_corefoundation_symbol(symbol_name: &str) -> Option<usize> {
@@ -1298,9 +1364,12 @@ pub fn resolve_corefoundation_symbol(symbol_name: &str) -> Option<usize> {
         "CFStringCompare" => cf_string_compare as *const () as usize,
         "CFBooleanGetValue" => cf_boolean_get_value as *const () as usize,
         "CFBooleanGetTypeID" => cf_boolean_get_type_id as *const () as usize,
+        "CFNumberGetTypeID" => cf_number_get_type_id as *const () as usize,
         "CFNumberCreate" => cf_number_create as *const () as usize,
         "CFNumberGetValue" => cf_number_get_value as *const () as usize,
         "CFNumberIsFloatType" => cf_number_is_float_type as *const () as usize,
+        "CFNumberGetByteSize" => cf_number_get_byte_size as *const () as usize,
+        "CFNumberGetType" => cf_number_get_type as *const () as usize,
         "CFArrayGetTypeID" => cf_array_get_type_id as *const () as usize,
         "CFArrayCreate" => cf_array_create as *const () as usize,
         "CFArrayCreateMutable" => cf_array_create_mutable as *const () as usize,
@@ -1330,6 +1399,25 @@ pub fn resolve_corefoundation_symbol(symbol_name: &str) -> Option<usize> {
         "CFSetCreateMutable" => cf_set_create_mutable as *const () as usize,
         "CFSetAddValue" => cf_set_add_value as *const () as usize,
         "CFSetGetCount" => cf_set_get_count as *const () as usize,
+        "CFSetGetValues" => cf_set_get_values as *const () as usize,
+        "CFLocaleCopyCurrent" => cf_locale_copy_current as *const () as usize,
+        "CFLocaleGetIdentifier" => cf_locale_get_identifier as *const () as usize,
+        "CFLocaleCopyPreferredLanguages" => {
+            cf_locale_copy_preferred_languages as *const () as usize
+        }
+        "CFNotificationCenterGetLocalCenter" | "CFNotificationCenterGetDistributedCenter" => {
+            cf_notification_center_get_local as *const () as usize
+        }
+        "CFNotificationCenterAddObserver"
+        | "CFNotificationCenterRemoveObserver"
+        | "CFNotificationCenterRemoveEveryObserver"
+        | "CFNotificationCenterPostNotification" => {
+            cf_notification_center_noop as *const () as usize
+        }
+        "CFCharacterSetCreateBitmapRepresentation" => {
+            cf_character_set_bitmap_rep as *const () as usize
+        }
+        "CFPropertyListCreateWithData" => cf_property_list_create_with_data as *const () as usize,
         "CFErrorCreate" => cf_error_create as *const () as usize,
         "CFErrorGetCode" => cf_error_get_code as *const () as usize,
         "CFErrorGetDomain" => cf_error_get_domain as *const () as usize,

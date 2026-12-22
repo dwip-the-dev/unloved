@@ -23,6 +23,45 @@ pub static mut OBJC_EMPTY_CACHE: [usize; 2] = [0, 0];
 #[unsafe(no_mangle)]
 pub static mut OBJC_EMPTY_VTABLE: usize = 0;
 
+/// Swift ABI places `ValueWitnessTable*` at offset `-8` of every Objective-C `Class` pointer.
+#[repr(C)]
+struct ObjcClassAlloc {
+    vwt: usize,
+    class: ObjcClass,
+}
+
+static DEFAULT_OBJC_VWT: AtomicUsize = AtomicUsize::new(0);
+
+fn class_alloc_headers() -> &'static std::sync::Mutex<Vec<usize>> {
+    static HEADERS: OnceLock<std::sync::Mutex<Vec<usize>>> = OnceLock::new();
+    HEADERS.get_or_init(|| std::sync::Mutex::new(Vec::new()))
+}
+
+/// Allocates an [`ObjcClass`] preceded by an 8-byte Swift `ValueWitnessTable*` slot at `cls - 8`.
+fn alloc_objc_class(class: ObjcClass) -> *mut ObjcClass {
+    let boxed = Box::into_raw(Box::new(ObjcClassAlloc {
+        vwt: DEFAULT_OBJC_VWT.load(Ordering::Acquire),
+        class,
+    }));
+    if let Ok(mut list) = class_alloc_headers().lock() {
+        list.push(boxed as usize);
+    }
+    // SAFETY: Field `class` lives at offset +8 of `boxed`.
+    unsafe { &raw mut (*boxed).class }
+}
+
+/// Sets the Swift `ValueWitnessTable*` installed at `cls - 8` for all Objective-C classes
+/// (both already registered and registered in the future).
+pub fn set_default_objc_vwt(vwt: usize) {
+    DEFAULT_OBJC_VWT.store(vwt, Ordering::Release);
+    if let Ok(list) = class_alloc_headers().lock() {
+        for &hdr in list.iter() {
+            // SAFETY: Every pointer in `class_alloc_headers()` is a leaked `ObjcClassAlloc`.
+            unsafe { (*(hdr as *mut ObjcClassAlloc)).vwt = vwt };
+        }
+    }
+}
+
 pub(crate) struct ClassMeta {
     pub(crate) name: String,
     pub(crate) instance_size: usize,
@@ -65,22 +104,22 @@ impl ObjcRegistry {
     }
 
     fn init_root_nsobject(&mut self) {
-        let meta = Box::into_raw(Box::new(ObjcClass {
+        let meta = alloc_objc_class(ObjcClass {
             isa: ptr::null_mut(),
             superclass: ptr::null_mut(),
             cache_buckets: (&raw mut OBJC_EMPTY_CACHE).cast(),
             cache_mask: 0,
             cache_occupied: 0,
             bits: 0,
-        }));
-        let cls = Box::into_raw(Box::new(ObjcClass {
+        });
+        let cls = alloc_objc_class(ObjcClass {
             isa: meta,
             superclass: ptr::null_mut(),
             cache_buckets: (&raw mut OBJC_EMPTY_CACHE).cast(),
             cache_mask: 0,
             cache_occupied: 0,
             bits: 0,
-        }));
+        });
         // SAFETY: Setting self-isa on root metaclass and superclass on metaclass -> NSObject.
         unsafe {
             (*meta).isa = meta;
@@ -616,22 +655,22 @@ pub fn register_native_class(
         .map(|c| c.metaclass)
         .unwrap_or(reg.ns_object_meta);
 
-    let meta = Box::into_raw(Box::new(ObjcClass {
+    let meta = alloc_objc_class(ObjcClass {
         isa: reg.ns_object_meta as *mut ObjcClass,
         superclass: super_meta_addr as *mut ObjcClass,
         cache_buckets: (&raw mut OBJC_EMPTY_CACHE).cast(),
         cache_mask: 0,
         cache_occupied: 0,
         bits: 0,
-    }));
-    let cls = Box::into_raw(Box::new(ObjcClass {
+    });
+    let cls = alloc_objc_class(ObjcClass {
         isa: meta,
         superclass: super_addr as *mut ObjcClass,
         cache_buckets: (&raw mut OBJC_EMPTY_CACHE).cast(),
         cache_mask: 0,
         cache_occupied: 0,
         bits: 0,
-    }));
+    });
 
     let mut inst_map = HashMap::new();
     for &(m_name, imp) in instance_methods {
@@ -1049,14 +1088,50 @@ pub extern "C" fn objc_exception_throw(exception: Id) -> ! {
 /// Resolves Objective-C runtime (`libobjc.A.dylib`) symbols and `OBJC_CLASS_$_*` references.
 #[must_use]
 pub fn resolve_objc_symbol(symbol_name: &str) -> Option<usize> {
+    // ObjC exception-type descriptors are data symbols; a stable shared slot is
+    // sufficient for dyld binding (the runtime does not inspect its contents).
+    if symbol_name.starts_with("_OBJC_EHTYPE_$_") {
+        static OBJC_EHTYPE_SLOT: u8 = 0;
+        return Some((&raw const OBJC_EHTYPE_SLOT) as usize);
+    }
     if let Some(class_name) = symbol_name.strip_prefix("_OBJC_CLASS_$_") {
-        let reg = registry().read().ok()?;
-        return reg.classes_by_name.get(class_name).copied();
+        let existing = {
+            let reg = registry().read().ok()?;
+            reg.classes_by_name.get(class_name).copied()
+        };
+        if let Some(addr) = existing {
+            return Some(addr);
+        }
+        // Framework classes that the guest only *references* (e.g. AVAsset,
+        // WKWebView) need not be fully realized for the image to bind.  Synthesize
+        // them as NSObject subclasses so dyld can resolve the class reference;
+        // real implementations can register over them later via `register_native_class`.
+        let super_name = if class_name == "NSObject" {
+            None
+        } else {
+            Some("NSObject")
+        };
+        return Some(register_native_class(class_name, super_name, 0, &[], &[]) as usize);
     }
     if let Some(meta_name) = symbol_name.strip_prefix("_OBJC_METACLASS_$_") {
+        let existing = {
+            let reg = registry().read().ok()?;
+            reg.classes_by_name
+                .get(meta_name)
+                .copied()
+                .and_then(|cls_addr| reg.classes.get(&cls_addr).map(|c| c.metaclass))
+        };
+        if let Some(meta) = existing {
+            return Some(meta);
+        }
+        let super_name = if meta_name == "NSObject" {
+            None
+        } else {
+            Some("NSObject")
+        };
+        let cls = register_native_class(meta_name, super_name, 0, &[], &[]) as usize;
         let reg = registry().read().ok()?;
-        let cls_addr = reg.classes_by_name.get(meta_name).copied()?;
-        return reg.classes.get(&cls_addr).map(|c| c.metaclass);
+        return reg.classes.get(&cls).map(|c| c.metaclass);
     }
 
     let normalized = symbol_name.strip_prefix('_').unwrap_or(symbol_name);

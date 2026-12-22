@@ -524,3 +524,152 @@ pub unsafe extern "C" fn darwin_pthread_once(
         }
     }
 }
+
+/// Darwin `pthread_attr_t` (`64` bytes on x86_64; stores inline host `libc::pthread_attr_t`).
+#[repr(C)]
+pub struct DarwinPthreadAttr {
+    pub sig: c_long,
+    pub opaque: [u8; 56],
+}
+
+#[repr(C)]
+pub struct DarwinPthreadCondAttr {
+    pub sig: c_long,
+    pub opaque: [u8; 8],
+}
+
+const _: () = {
+    assert!(std::mem::size_of::<libc::pthread_attr_t>() <= 56);
+    assert!(std::mem::size_of::<libc::pthread_condattr_t>() <= 8);
+};
+
+/// # Safety
+/// `attr` must be writable.
+pub unsafe extern "C" fn darwin_pthread_attr_init(attr: *mut DarwinPthreadAttr) -> c_int {
+    if attr.is_null() {
+        return libc::EINVAL;
+    }
+    unsafe {
+        (*attr).sig = INITIALIZED_TAG;
+        libc::pthread_attr_init((*attr).opaque.as_mut_ptr().cast())
+    }
+}
+
+/// # Safety
+/// `attr` must have been initialized by [`darwin_pthread_attr_init`].
+pub unsafe extern "C" fn darwin_pthread_attr_destroy(attr: *mut DarwinPthreadAttr) -> c_int {
+    if attr.is_null() {
+        return libc::EINVAL;
+    }
+    unsafe { libc::pthread_attr_destroy((*attr).opaque.as_mut_ptr().cast()) }
+}
+
+/// # Safety
+/// `attr` must be valid.
+pub unsafe extern "C" fn darwin_pthread_attr_setdetachstate(
+    attr: *mut DarwinPthreadAttr,
+    detachstate: c_int,
+) -> c_int {
+    if attr.is_null() {
+        return libc::EINVAL;
+    }
+    // Darwin PTHREAD_CREATE_JOINABLE=1, PTHREAD_CREATE_DETACHED=2 -> Linux 0 / 1
+    let linux_state = if detachstate == 2 {
+        libc::PTHREAD_CREATE_DETACHED
+    } else {
+        libc::PTHREAD_CREATE_JOINABLE
+    };
+    unsafe { libc::pthread_attr_setdetachstate((*attr).opaque.as_mut_ptr().cast(), linux_state) }
+}
+
+/// # Safety
+/// `attr` must be valid.
+pub unsafe extern "C" fn darwin_pthread_attr_setstacksize(
+    attr: *mut DarwinPthreadAttr,
+    stacksize: usize,
+) -> c_int {
+    if attr.is_null() {
+        return libc::EINVAL;
+    }
+    unsafe { libc::pthread_attr_setstacksize((*attr).opaque.as_mut_ptr().cast(), stacksize) }
+}
+
+/// # Safety
+/// `attr` must be writable.
+pub unsafe extern "C" fn darwin_pthread_condattr_init(attr: *mut DarwinPthreadCondAttr) -> c_int {
+    if attr.is_null() {
+        return libc::EINVAL;
+    }
+    unsafe {
+        (*attr).sig = INITIALIZED_TAG;
+        libc::pthread_condattr_init((*attr).opaque.as_mut_ptr().cast())
+    }
+}
+
+/// # Safety
+/// `attr` must be valid.
+pub unsafe extern "C" fn darwin_pthread_condattr_destroy(
+    attr: *mut DarwinPthreadCondAttr,
+) -> c_int {
+    if attr.is_null() {
+        return libc::EINVAL;
+    }
+    unsafe { libc::pthread_condattr_destroy((*attr).opaque.as_mut_ptr().cast()) }
+}
+
+/// # Safety
+/// `cond`, `mutex`, and `reltime` must be valid.
+pub unsafe extern "C" fn darwin_pthread_cond_timedwait_relative_np(
+    cond: *mut DarwinPthreadCond,
+    mutex: *mut DarwinPthreadMutex,
+    reltime: *const libc::timespec,
+) -> c_int {
+    if reltime.is_null() {
+        return libc::EINVAL;
+    }
+    let mut abs = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    unsafe {
+        libc::clock_gettime(libc::CLOCK_REALTIME, &raw mut abs);
+        let rel = &*reltime;
+        abs.tv_sec = abs.tv_sec.saturating_add(rel.tv_sec);
+        abs.tv_nsec += rel.tv_nsec;
+        if abs.tv_nsec >= 1_000_000_000 {
+            abs.tv_sec += 1;
+            abs.tv_nsec -= 1_000_000_000;
+        }
+        darwin_pthread_cond_timedwait(cond, mutex, &raw const abs)
+    }
+}
+
+/// Darwin 1-argument `pthread_setname_np(const char *name)` sets the calling thread's name.
+///
+/// # Safety
+/// `name` must be a valid C string.
+pub unsafe extern "C" fn darwin_pthread_setname_np(name: *const std::ffi::c_char) -> c_int {
+    if name.is_null() {
+        return libc::EINVAL;
+    }
+    // Linux limits thread names to 15 chars + NUL.
+    let mut buf = [0u8; 16];
+    let cstr = unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes();
+    let take = cstr.len().min(15);
+    buf[..take].copy_from_slice(&cstr[..take]);
+    unsafe { libc::pthread_setname_np(libc::pthread_self(), buf.as_ptr().cast()) }
+}
+
+/// # Safety
+/// `name` must be writable for `len` bytes.
+pub unsafe extern "C" fn darwin_pthread_getname_np(
+    thread: libc::pthread_t,
+    name: *mut std::ffi::c_char,
+    len: usize,
+) -> c_int {
+    unsafe { libc::pthread_getname_np(thread, name, len) }
+}
+
+pub extern "C" fn darwin_pthread_set_qos_class_self_np(_qos: c_int, _rel_prio: c_int) -> c_int {
+    0
+}

@@ -17,6 +17,7 @@ members = [
     "crates/appkit",
     "crates/metal",
     "crates/security",
+    "crates/swift",
     "crates/graphics",
     "crates/window",
     "crates/networking",
@@ -69,6 +70,7 @@ unloved-coretext = { path = "crates/coretext" }
 unloved-appkit = { path = "crates/appkit" }
 unloved-metal = { path = "crates/metal" }
 unloved-security = { path = "crates/security" }
+unloved-swift = { path = "crates/swift" }
 unloved-graphics = { path = "crates/graphics" }
 unloved-window = { path = "crates/window" }
 unloved-networking = { path = "crates/networking" }

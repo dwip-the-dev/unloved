@@ -1,0 +1,1285 @@
+//! Apple Swift 5/6 x86_64 ABI structures, ARC reference counting, value
+//! witness tables, and dynamic metadata/conformance primitives.
+
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
+use std::collections::HashMap;
+use std::ffi::{c_char, c_void};
+use std::ptr;
+use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use unloved_objc::{
+    class_get_name, objc_get_class, objc_release, objc_retain, object_get_class,
+    register_native_class, sel_get_name, Id, ObjcClass, ObjcObject, Sel,
+};
+
+/// Swift `ValueWitnessFlags` bit definitions (`swift/ABI/MetadataValues.h`).
+pub const VWF_ALIGNMENT_MASK: u32 = 0x0000_00FF;
+pub const VWF_IS_NON_POD: u32 = 0x0001_0000;
+pub const VWF_IS_NON_INLINE: u32 = 0x0002_0000;
+pub const VWF_IS_NON_BITWISE_TAKABLE: u32 = 0x0010_0000;
+
+/// Swift `MetadataKind` enumerators (`swift/ABI/MetadataValues.h`).
+pub const METADATA_KIND_CLASS: usize = 0;
+pub const METADATA_KIND_STRUCT: usize = 0x200;
+pub const METADATA_KIND_ENUM: usize = 0x201;
+pub const METADATA_KIND_OPTIONAL: usize = 0x202;
+pub const METADATA_KIND_FOREIGN_CLASS: usize = 0x203;
+pub const METADATA_KIND_OPAQUE: usize = 0x300;
+pub const METADATA_KIND_TUPLE: usize = 0x301;
+pub const METADATA_KIND_FUNCTION: usize = 0x302;
+pub const METADATA_KIND_EXISTENTIAL: usize = 0x303;
+pub const METADATA_KIND_OBJC_CLASS_WRAPPER: usize = 0x305;
+
+/// Swift 5 ABI `ValueWitnessTable` (64-bit x86_64 layout).
+///
+/// Matches LLVM/Swift runtime layout at `include/swift/Runtime/Metadata.h`.
+#[repr(C)]
+pub struct ValueWitnessTable {
+    pub initialize_buffer_with_copy_of_buffer: unsafe extern "C" fn(
+        dest: *mut c_void,
+        src: *mut c_void,
+        self_md: *const c_void,
+    ) -> *mut c_void,
+    pub destroy: unsafe extern "C" fn(object: *mut c_void, self_md: *const c_void),
+    pub initialize_with_copy: unsafe extern "C" fn(
+        dest: *mut c_void,
+        src: *mut c_void,
+        self_md: *const c_void,
+    ) -> *mut c_void,
+    pub assign_with_copy: unsafe extern "C" fn(
+        dest: *mut c_void,
+        src: *mut c_void,
+        self_md: *const c_void,
+    ) -> *mut c_void,
+    pub initialize_with_take: unsafe extern "C" fn(
+        dest: *mut c_void,
+        src: *mut c_void,
+        self_md: *const c_void,
+    ) -> *mut c_void,
+    pub assign_with_take: unsafe extern "C" fn(
+        dest: *mut c_void,
+        src: *mut c_void,
+        self_md: *const c_void,
+    ) -> *mut c_void,
+    pub get_enum_tag_single_payload: unsafe extern "C" fn(
+        enum_ptr: *const c_void,
+        empty_cases: u32,
+        self_md: *const c_void,
+    ) -> u32,
+    pub store_enum_tag_single_payload: unsafe extern "C" fn(
+        enum_ptr: *mut c_void,
+        which_case: u32,
+        empty_cases: u32,
+        self_md: *const c_void,
+    ),
+    pub size: usize,
+    pub stride: usize,
+    pub flags: u32,
+    pub extra_inhabitant_count: u32,
+}
+
+// SAFETY: Function pointers and immutable metadata are thread-safe to share.
+unsafe impl Sync for ValueWitnessTable {}
+unsafe impl Send for ValueWitnessTable {}
+
+#[repr(C)]
+struct LeafTypeMetadata {
+    vwt: *const ValueWitnessTable,
+    kind: usize,
+    descriptor: *const c_void,
+}
+
+unsafe impl Sync for LeafTypeMetadata {}
+unsafe impl Send for LeafTypeMetadata {}
+
+static MD_SAFE_LEAF: LeafTypeMetadata = LeafTypeMetadata {
+    vwt: &raw const VWT_BI64,
+    kind: METADATA_KIND_STRUCT,
+    descriptor: ptr::null(),
+};
+
+/// Safe default trailing metadata matching Swift 5/6 `ClassMetadata` layout:
+/// - `+0x30` (`tail[2]`): `InstanceSize = 64`, `InstanceAlignMask = 7`
+/// - `+0x38` (`tail[3]`): `ClassSize = 0xA0`, `ClassAddressPoint = 0x10`
+/// - `+0x68..+0x78` (`tail[9..11]`): valid generic-arg `TypeMetadata*` pointers
+/// - `+0x80..+0x98` (`tail[12..15]`): valid small byte field offsets (`0x18..0x30`)
+pub const SAFE_MD_TAIL: [*const c_void; 16] = [
+    ptr::null(),
+    ptr::null(),
+    0x0000_0007_0000_0040 as *const c_void,
+    0x0000_0010_0000_00a0 as *const c_void,
+    ptr::null(),
+    ptr::null(),
+    ptr::null(),
+    ptr::null(),
+    (&raw const MD_SAFE_LEAF.kind).cast(),
+    (&raw const MD_SAFE_LEAF.kind).cast(),
+    (&raw const MD_SAFE_LEAF.kind).cast(),
+    (&raw const MD_SAFE_LEAF.kind).cast(),
+    0x18 as *const c_void,
+    0x20 as *const c_void,
+    0x28 as *const c_void,
+    0x30 as *const c_void,
+];
+
+/// Swift full metadata header: `vwt` lives at `(metadata as *const usize).offset(-1)`.
+#[repr(C)]
+pub struct FullTypeMetadata {
+    pub vwt: *const ValueWitnessTable,
+    pub kind: usize,
+    pub descriptor: *const c_void,
+    pub extra0: usize,
+    pub extra1: usize,
+    pub tail: [*const c_void; 16],
+}
+
+// SAFETY: Metadata records initialized at startup are immutable and shared across threads.
+unsafe impl Sync for FullTypeMetadata {}
+unsafe impl Send for FullTypeMetadata {}
+
+impl FullTypeMetadata {
+    #[inline]
+    pub const fn metadata_ptr(&'static self) -> *const c_void {
+        (&raw const self.kind).cast::<c_void>()
+    }
+}
+
+/// Swift `MetadataResponse { const Metadata *Value; MetadataState State; }`.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MetadataResponse {
+    pub value: *const c_void,
+    pub state: usize,
+}
+
+/// Minimal Swift ABI `TypeContextDescriptor` / `ProtocolDescriptor` header (`#[repr(C)]`).
+#[repr(C)]
+pub struct AbiDescriptor {
+    pub flags: u32,
+    pub parent: i32,
+    pub name_rel: i32,
+    pub extra0: u32,
+    pub extra1: u32,
+    pub extra2: u32,
+}
+
+// SAFETY: Read-only static descriptors are safe across threads.
+unsafe impl Sync for AbiDescriptor {}
+unsafe impl Send for AbiDescriptor {}
+
+/// Two-word Swift runtime heap object prefix (`HeapObject`).
+///
+/// Notice `inline_refcounts` uses `(strong_count << 1) | 0` for clean 1-based refcount.
+#[repr(C)]
+pub struct SwiftHeapObject {
+    pub metadata: *const c_void,
+    pub ref_counts: AtomicU64,
+}
+
+const HEAP_OBJ_TAG_BIT: usize = 0x8000_0000_0000_0000;
+const BRIDGE_OBJC_BIT: usize = 0x4000_0000_0000_0000;
+
+fn state_allocated_heap_objects() -> &'static Mutex<HashMap<usize, usize>> {
+    static HEAP_MAP: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+    HEAP_MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn swift_state() -> &'static Mutex<SwiftRuntimeState> {
+    static STATE: OnceLock<Mutex<SwiftRuntimeState>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        Mutex::new(SwiftRuntimeState {
+            descriptors: HashMap::new(),
+            witness_tables: HashMap::new(),
+            generics: HashMap::new(),
+            objc_wrappers: HashMap::new(),
+            swift_object_class: 0,
+            swift_object_metaclass: 0,
+        })
+    })
+}
+
+struct SwiftRuntimeState {
+    descriptors: HashMap<String, usize>,
+    witness_tables: HashMap<String, usize>,
+    generics: HashMap<(usize, usize, usize), usize>,
+    objc_wrappers: HashMap<usize, usize>,
+    swift_object_class: usize,
+    swift_object_metaclass: usize,
+}
+
+// ---------------------------------------------------------------------------
+// Value Witness operations
+// ---------------------------------------------------------------------------
+
+#[inline]
+unsafe fn metadata_vwt(md: *const c_void) -> Option<&'static ValueWitnessTable> {
+    if md.is_null() {
+        return None;
+    }
+    let vwt_ptr = unsafe { *md.cast::<*const ValueWitnessTable>().offset(-1) };
+    if vwt_ptr.is_null() {
+        None
+    } else {
+        Some(unsafe { &*vwt_ptr })
+    }
+}
+
+unsafe extern "C" fn pod_init_buf_with_copy_of_buf(
+    dest: *mut c_void,
+    src: *mut c_void,
+    md: *const c_void,
+) -> *mut c_void {
+    let size = unsafe { metadata_vwt(md) }.map_or(8, |v| v.size);
+    if !dest.is_null() && !src.is_null() && size > 0 {
+        unsafe { ptr::copy_nonoverlapping(src.cast::<u8>(), dest.cast::<u8>(), size) };
+    }
+    dest
+}
+
+unsafe extern "C" fn pod_destroy(_object: *mut c_void, _md: *const c_void) {}
+
+unsafe extern "C" fn pod_assign_copy(
+    dest: *mut c_void,
+    src: *mut c_void,
+    md: *const c_void,
+) -> *mut c_void {
+    if dest != src {
+        unsafe { pod_init_buf_with_copy_of_buf(dest, src, md) };
+    }
+    dest
+}
+
+unsafe extern "C" fn pod_get_enum_tag_sp(
+    enum_ptr: *const c_void,
+    empty_cases: u32,
+    md: *const c_void,
+) -> u32 {
+    if empty_cases == 0 || enum_ptr.is_null() {
+        return 0;
+    }
+    let (size, extra) =
+        unsafe { metadata_vwt(md) }.map_or((8, 0), |v| (v.size, v.extra_inhabitant_count));
+    if size >= 8 {
+        let val = unsafe { *enum_ptr.cast::<u64>() };
+        if extra > 0 && val < 4096 {
+            return (val as u32) + 1;
+        }
+        return 0;
+    }
+    if size == 1 {
+        let val = unsafe { *enum_ptr.cast::<u8>() };
+        if extra > 0 && u32::from(val) >= 256u32.saturating_sub(extra) {
+            return (u32::from(val) - (256 - extra)) + 1;
+        }
+    }
+    0
+}
+
+unsafe extern "C" fn pod_store_enum_tag_sp(
+    enum_ptr: *mut c_void,
+    which_case: u32,
+    empty_cases: u32,
+    md: *const c_void,
+) {
+    if which_case == 0 || empty_cases == 0 || enum_ptr.is_null() {
+        return;
+    }
+    let (size, extra) =
+        unsafe { metadata_vwt(md) }.map_or((8, 0), |v| (v.size, v.extra_inhabitant_count));
+    if size >= 8 && which_case <= extra {
+        unsafe { *enum_ptr.cast::<u64>() = u64::from(which_case - 1) };
+    } else if size == 1 && which_case <= extra {
+        let tag = (256 - extra + which_case - 1) as u8;
+        unsafe { *enum_ptr.cast::<u8>() = tag };
+    }
+}
+
+unsafe extern "C" fn bo_destroy(object: *mut c_void, _md: *const c_void) {
+    if !object.is_null() {
+        let val = unsafe { *object.cast::<*mut c_void>() };
+        swift_release(val);
+    }
+}
+
+unsafe extern "C" fn bo_init_copy(
+    dest: *mut c_void,
+    src: *mut c_void,
+    _md: *const c_void,
+) -> *mut c_void {
+    if !dest.is_null() && !src.is_null() {
+        let val = unsafe { *src.cast::<*mut c_void>() };
+        swift_retain(val);
+        unsafe { *dest.cast::<*mut c_void>() = val };
+    }
+    dest
+}
+
+unsafe extern "C" fn bo_assign_copy(
+    dest: *mut c_void,
+    src: *mut c_void,
+    _md: *const c_void,
+) -> *mut c_void {
+    if dest != src && !dest.is_null() && !src.is_null() {
+        let new_val = unsafe { *src.cast::<*mut c_void>() };
+        let old_val = unsafe { *dest.cast::<*mut c_void>() };
+        swift_retain(new_val);
+        unsafe { *dest.cast::<*mut c_void>() = new_val };
+        swift_release(old_val);
+    }
+    dest
+}
+
+unsafe extern "C" fn bo_init_take(
+    dest: *mut c_void,
+    src: *mut c_void,
+    _md: *const c_void,
+) -> *mut c_void {
+    if !dest.is_null() && !src.is_null() {
+        unsafe { *dest.cast::<*mut c_void>() = *src.cast::<*mut c_void>() };
+    }
+    dest
+}
+
+unsafe extern "C" fn bo_assign_take(
+    dest: *mut c_void,
+    src: *mut c_void,
+    _md: *const c_void,
+) -> *mut c_void {
+    if dest != src && !dest.is_null() && !src.is_null() {
+        let old = unsafe { *dest.cast::<*mut c_void>() };
+        unsafe { *dest.cast::<*mut c_void>() = *src.cast::<*mut c_void>() };
+        swift_release(old);
+    }
+    dest
+}
+
+unsafe extern "C" fn bridge_destroy(object: *mut c_void, _md: *const c_void) {
+    if !object.is_null() {
+        swift_bridge_object_release(unsafe { *object.cast::<*mut c_void>() });
+    }
+}
+
+unsafe extern "C" fn bridge_init_copy(
+    dest: *mut c_void,
+    src: *mut c_void,
+    _md: *const c_void,
+) -> *mut c_void {
+    if !dest.is_null() && !src.is_null() {
+        let val = unsafe { *src.cast::<*mut c_void>() };
+        swift_bridge_object_retain(val);
+        unsafe { *dest.cast::<*mut c_void>() = val };
+    }
+    dest
+}
+
+unsafe extern "C" fn bridge_assign_copy(
+    dest: *mut c_void,
+    src: *mut c_void,
+    _md: *const c_void,
+) -> *mut c_void {
+    if dest != src && !dest.is_null() && !src.is_null() {
+        let new_val = unsafe { *src.cast::<*mut c_void>() };
+        let old_val = unsafe { *dest.cast::<*mut c_void>() };
+        swift_bridge_object_retain(new_val);
+        unsafe { *dest.cast::<*mut c_void>() = new_val };
+        swift_bridge_object_release(old_val);
+    }
+    dest
+}
+
+unsafe extern "C" fn any_destroy(object: *mut c_void, _md: *const c_void) {
+    if object.is_null() {
+        return;
+    }
+    let words = object.cast::<usize>();
+    let payload_md = unsafe { *words.add(3) } as *const c_void;
+    if (payload_md as usize) < 0x10000 || (payload_md as usize & 7) != 0 {
+        return;
+    }
+    if let Some(vwt) = unsafe { metadata_vwt(payload_md) } {
+        if vwt.flags & VWF_IS_NON_INLINE != 0 {
+            let box_ptr = unsafe { *words } as *mut c_void;
+            swift_release(box_ptr);
+        } else {
+            unsafe { (vwt.destroy)(object, payload_md) };
+        }
+    }
+}
+
+unsafe extern "C" fn any_init_copy(
+    dest: *mut c_void,
+    src: *mut c_void,
+    _md: *const c_void,
+) -> *mut c_void {
+    if dest.is_null() || src.is_null() {
+        return dest;
+    }
+    let src_words = src.cast::<usize>();
+    let dst_words = dest.cast::<usize>();
+    let payload_md = unsafe { *src_words.add(3) } as *const c_void;
+    unsafe { *dst_words.add(3) = payload_md as usize };
+    if (payload_md as usize) >= 0x10000 && (payload_md as usize & 7) == 0 {
+        if let Some(vwt) = unsafe { metadata_vwt(payload_md) } {
+            if vwt.flags & VWF_IS_NON_INLINE != 0 {
+                let box_ptr = unsafe { *src_words } as *mut c_void;
+                swift_retain(box_ptr);
+                unsafe { *dst_words = box_ptr as usize };
+            } else {
+                unsafe { (vwt.initialize_with_copy)(dest, src, payload_md) };
+            }
+            return dest;
+        }
+    }
+    unsafe { ptr::copy_nonoverlapping(src_words, dst_words, 4) };
+    dest
+}
+
+unsafe extern "C" fn exist40_init_copy(
+    dest: *mut c_void,
+    src: *mut c_void,
+    md: *const c_void,
+) -> *mut c_void {
+    if dest.is_null() || src.is_null() {
+        return dest;
+    }
+    unsafe {
+        *dest.cast::<usize>().add(4) = *src.cast::<usize>().add(4);
+        any_init_copy(dest, src, md)
+    }
+}
+
+unsafe extern "C" fn exist40_init_take(
+    dest: *mut c_void,
+    src: *mut c_void,
+    _md: *const c_void,
+) -> *mut c_void {
+    if !dest.is_null() && !src.is_null() {
+        unsafe { ptr::copy_nonoverlapping(src.cast::<u8>(), dest.cast::<u8>(), 40) };
+    }
+    dest
+}
+
+unsafe extern "C" fn exist40_assign_take(
+    dest: *mut c_void,
+    src: *mut c_void,
+    md: *const c_void,
+) -> *mut c_void {
+    if dest != src && !dest.is_null() && !src.is_null() {
+        unsafe {
+            any_destroy(dest, md);
+            ptr::copy_nonoverlapping(src.cast::<u8>(), dest.cast::<u8>(), 40);
+        }
+    }
+    dest
+}
+
+unsafe extern "C" fn any_assign_copy(
+    dest: *mut c_void,
+    src: *mut c_void,
+    md: *const c_void,
+) -> *mut c_void {
+    if dest != src {
+        unsafe {
+            any_destroy(dest, md);
+            any_init_copy(dest, src, md);
+        }
+    }
+    dest
+}
+
+unsafe extern "C" fn any_init_take(
+    dest: *mut c_void,
+    src: *mut c_void,
+    _md: *const c_void,
+) -> *mut c_void {
+    if !dest.is_null() && !src.is_null() {
+        unsafe { ptr::copy_nonoverlapping(src.cast::<u8>(), dest.cast::<u8>(), 32) };
+    }
+    dest
+}
+
+unsafe extern "C" fn any_assign_take(
+    dest: *mut c_void,
+    src: *mut c_void,
+    md: *const c_void,
+) -> *mut c_void {
+    if dest != src && !dest.is_null() && !src.is_null() {
+        unsafe {
+            any_destroy(dest, md);
+            ptr::copy_nonoverlapping(src.cast::<u8>(), dest.cast::<u8>(), 32);
+        }
+    }
+    dest
+}
+
+const fn make_pod_vwt(
+    size: usize,
+    stride: usize,
+    align_mask: u32,
+    extra_inhabitants: u32,
+) -> ValueWitnessTable {
+    ValueWitnessTable {
+        initialize_buffer_with_copy_of_buffer: pod_init_buf_with_copy_of_buf,
+        destroy: pod_destroy,
+        initialize_with_copy: pod_init_buf_with_copy_of_buf,
+        assign_with_copy: pod_assign_copy,
+        initialize_with_take: pod_init_buf_with_copy_of_buf,
+        assign_with_take: pod_assign_copy,
+        get_enum_tag_single_payload: pod_get_enum_tag_sp,
+        store_enum_tag_single_payload: pod_store_enum_tag_sp,
+        size,
+        stride,
+        flags: align_mask,
+        extra_inhabitant_count: extra_inhabitants,
+    }
+}
+
+pub static VWT_NATIVE_OBJECT: ValueWitnessTable = ValueWitnessTable {
+    initialize_buffer_with_copy_of_buffer: bo_init_copy,
+    destroy: bo_destroy,
+    initialize_with_copy: bo_init_copy,
+    assign_with_copy: bo_assign_copy,
+    initialize_with_take: bo_init_take,
+    assign_with_take: bo_assign_take,
+    get_enum_tag_single_payload: pod_get_enum_tag_sp,
+    store_enum_tag_single_payload: pod_store_enum_tag_sp,
+    size: 8,
+    stride: 8,
+    flags: 7 | VWF_IS_NON_POD,
+    extra_inhabitant_count: 2048,
+};
+
+pub static VWT_BRIDGE_OBJECT: ValueWitnessTable = ValueWitnessTable {
+    initialize_buffer_with_copy_of_buffer: bridge_init_copy,
+    destroy: bridge_destroy,
+    initialize_with_copy: bridge_init_copy,
+    assign_with_copy: bridge_assign_copy,
+    initialize_with_take: bo_init_take,
+    assign_with_take: bo_assign_take,
+    get_enum_tag_single_payload: pod_get_enum_tag_sp,
+    store_enum_tag_single_payload: pod_store_enum_tag_sp,
+    size: 8,
+    stride: 8,
+    flags: 7 | VWF_IS_NON_POD,
+    extra_inhabitant_count: 2048,
+};
+
+pub static VWT_BI64: ValueWitnessTable = make_pod_vwt(8, 8, 7, 0);
+pub static VWT_BI32: ValueWitnessTable = make_pod_vwt(4, 4, 3, 0);
+pub static VWT_BI16: ValueWitnessTable = make_pod_vwt(2, 2, 1, 0);
+pub static VWT_BI8: ValueWitnessTable = make_pod_vwt(1, 1, 0, 0);
+pub static VWT_BOOL: ValueWitnessTable = make_pod_vwt(1, 1, 0, 254);
+pub static VWT_VOID: ValueWitnessTable = make_pod_vwt(0, 1, 0, 0);
+pub static VWT_PAIR64: ValueWitnessTable = make_pod_vwt(16, 16, 7, 0);
+
+pub static VWT_ANY: ValueWitnessTable = ValueWitnessTable {
+    initialize_buffer_with_copy_of_buffer: any_init_copy,
+    destroy: any_destroy,
+    initialize_with_copy: any_init_copy,
+    assign_with_copy: any_assign_copy,
+    initialize_with_take: any_init_take,
+    assign_with_take: any_assign_take,
+    get_enum_tag_single_payload: pod_get_enum_tag_sp,
+    store_enum_tag_single_payload: pod_store_enum_tag_sp,
+    size: 32,
+    stride: 32,
+    flags: 7 | VWF_IS_NON_POD | VWF_IS_NON_BITWISE_TAKABLE,
+    extra_inhabitant_count: 2048,
+};
+
+pub static VWT_EXISTENTIAL_40: ValueWitnessTable = ValueWitnessTable {
+    initialize_buffer_with_copy_of_buffer: exist40_init_copy,
+    destroy: any_destroy,
+    initialize_with_copy: exist40_init_copy,
+    assign_with_copy: any_assign_copy,
+    initialize_with_take: exist40_init_take,
+    assign_with_take: exist40_assign_take,
+    get_enum_tag_single_payload: pod_get_enum_tag_sp,
+    store_enum_tag_single_payload: pod_store_enum_tag_sp,
+    size: 40,
+    stride: 40,
+    flags: 7 | VWF_IS_NON_POD | VWF_IS_NON_BITWISE_TAKABLE,
+    extra_inhabitant_count: 2048,
+};
+
+// ---------------------------------------------------------------------------
+// Core Swift Runtime Entrypoints
+// ---------------------------------------------------------------------------
+
+pub extern "C" fn swift_slow_alloc(bytes: usize, align_mask: usize) -> *mut c_void {
+    let raw_align = align_mask.saturating_add(1).min(4096);
+    let align = raw_align.next_power_of_two().max(16);
+    let size = bytes.max(16);
+    let mut ptr_out: *mut c_void = ptr::null_mut();
+    // SAFETY: posix_memalign writes an aligned heap allocation into `ptr_out`.
+    let rc = unsafe { libc::posix_memalign(&raw mut ptr_out, align, size) };
+    if rc != 0 || ptr_out.is_null() {
+        return ptr::null_mut();
+    }
+    unsafe { ptr::write_bytes(ptr_out.cast::<u8>(), 0, size) };
+    ptr_out
+}
+
+/// # Safety
+/// `ptr` must have been allocated by `swift_slow_alloc`.
+pub unsafe extern "C" fn swift_slow_dealloc(
+    ptr_in: *mut c_void,
+    _bytes: usize,
+    _align_mask: usize,
+) {
+    if !ptr_in.is_null() {
+        unsafe { libc::free(ptr_in) };
+    }
+}
+
+pub extern "C" fn swift_alloc_object(
+    metadata: *const c_void,
+    required_size: usize,
+    required_align_mask: usize,
+) -> *mut c_void {
+    let alloc_size = required_size.max(std::mem::size_of::<SwiftHeapObject>());
+    let ptr_out = swift_slow_alloc(alloc_size, required_align_mask.max(7));
+    if ptr_out.is_null() {
+        return ptr::null_mut();
+    }
+    let obj = ptr_out.cast::<SwiftHeapObject>();
+    unsafe {
+        (*obj).metadata = metadata;
+        (*obj).ref_counts = AtomicU64::new(1 << 1);
+    }
+    if let Ok(mut map) = state_allocated_heap_objects().lock() {
+        map.insert(ptr_out as usize, alloc_size);
+    }
+    ptr_out
+}
+
+pub extern "C" fn swift_init_stack_object(
+    metadata: *const c_void,
+    object: *mut c_void,
+) -> *mut c_void {
+    if !object.is_null() {
+        let obj = object.cast::<SwiftHeapObject>();
+        unsafe {
+            (*obj).metadata = metadata;
+            (*obj).ref_counts = AtomicU64::new(1 << 1);
+        }
+    }
+    object
+}
+
+fn is_valid_heap_object(ptr_in: *mut c_void) -> bool {
+    if ptr_in.is_null() || (ptr_in as usize) < 0x10000 || (ptr_in as usize & HEAP_OBJ_TAG_BIT) != 0
+    {
+        return false;
+    }
+    state_allocated_heap_objects()
+        .lock()
+        .is_ok_and(|m| m.contains_key(&(ptr_in as usize)))
+}
+
+pub extern "C" fn swift_retain(object: *mut c_void) -> *mut c_void {
+    swift_retain_n(object, 1)
+}
+
+pub extern "C" fn swift_retain_n(object: *mut c_void, n: u32) -> *mut c_void {
+    if is_valid_heap_object(object) {
+        let obj = object.cast::<SwiftHeapObject>();
+        // SAFETY: Valid SwiftHeapObject registered in HEAP_MAP.
+        unsafe {
+            (*obj)
+                .ref_counts
+                .fetch_add(u64::from(n) << 1, Ordering::Relaxed)
+        };
+    } else if !object.is_null() && (object as usize) >= 0x10000 && (object as usize & 7) == 0 {
+        let _ = objc_retain(object.cast::<ObjcObject>());
+    }
+    object
+}
+
+pub extern "C" fn swift_release(object: *mut c_void) {
+    swift_release_n(object, 1);
+}
+
+pub extern "C" fn swift_release_n(object: *mut c_void, n: u32) {
+    if is_valid_heap_object(object) {
+        let obj = object.cast::<SwiftHeapObject>();
+        let delta = u64::from(n) << 1;
+        // SAFETY: Valid SwiftHeapObject.
+        let prev = unsafe { (*obj).ref_counts.fetch_sub(delta, Ordering::Release) };
+        if prev <= delta {
+            std::sync::atomic::fence(Ordering::Acquire);
+            unsafe { swift_dealloc_object(object, 0, 7) };
+        }
+    } else if !object.is_null() && (object as usize) >= 0x10000 && (object as usize & 7) == 0 {
+        objc_release(object.cast::<ObjcObject>());
+    }
+}
+
+/// # Safety
+/// `object` must be a Swift heap allocation ready for deallocation.
+pub unsafe extern "C" fn swift_dealloc_object(
+    object: *mut c_void,
+    _allocated_size: usize,
+    _allocated_align_mask: usize,
+) {
+    if object.is_null() {
+        return;
+    }
+    let was_tracked = state_allocated_heap_objects()
+        .lock()
+        .is_ok_and(|mut m| m.remove(&(object as usize)).is_some());
+    if was_tracked {
+        unsafe { libc::free(object) };
+    }
+}
+
+/// # Safety
+/// `object` must be a class instance ready for deallocation.
+pub unsafe extern "C" fn swift_dealloc_class_instance(
+    object: *mut c_void,
+    allocated_size: usize,
+    allocated_align_mask: usize,
+) {
+    unsafe { swift_dealloc_object(object, allocated_size, allocated_align_mask) };
+}
+
+/// # Safety
+/// `object` must be a partial class instance ready for deallocation.
+pub unsafe extern "C" fn swift_dealloc_partial_class_instance(
+    object: *mut c_void,
+    _metadata: *const c_void,
+    allocated_size: usize,
+    allocated_align_mask: usize,
+) {
+    unsafe { swift_dealloc_object(object, allocated_size, allocated_align_mask) };
+}
+
+#[inline]
+fn decode_bridge_object(object: *mut c_void) -> Option<*mut c_void> {
+    let raw = object as usize;
+    if raw == 0 || (raw & HEAP_OBJ_TAG_BIT) != 0 {
+        return None;
+    }
+    let cleaned = raw & !(BRIDGE_OBJC_BIT | 0x07);
+    if cleaned < 0x10000 {
+        None
+    } else {
+        Some(cleaned as *mut c_void)
+    }
+}
+
+pub extern "C" fn swift_bridge_object_retain(object: *mut c_void) -> *mut c_void {
+    if let Some(ptr_val) = decode_bridge_object(object) {
+        swift_retain(ptr_val);
+    }
+    object
+}
+
+pub extern "C" fn swift_bridge_object_retain_n(object: *mut c_void, n: u32) -> *mut c_void {
+    if let Some(ptr_val) = decode_bridge_object(object) {
+        swift_retain_n(ptr_val, n);
+    }
+    object
+}
+
+pub extern "C" fn swift_bridge_object_release(object: *mut c_void) {
+    if let Some(ptr_val) = decode_bridge_object(object) {
+        swift_release(ptr_val);
+    }
+}
+
+pub extern "C" fn swift_bridge_object_release_n(object: *mut c_void, n: u32) {
+    if let Some(ptr_val) = decode_bridge_object(object) {
+        swift_release_n(ptr_val, n);
+    }
+}
+
+pub extern "C" fn swift_unknown_object_retain(object: *mut c_void) -> *mut c_void {
+    swift_retain(object)
+}
+
+pub extern "C" fn swift_unknown_object_retain_n(object: *mut c_void, n: u32) -> *mut c_void {
+    swift_retain_n(object, n)
+}
+
+pub extern "C" fn swift_unknown_object_release(object: *mut c_void) {
+    swift_release(object);
+}
+
+pub extern "C" fn swift_unknown_object_release_n(object: *mut c_void, n: u32) {
+    swift_release_n(object, n);
+}
+
+pub extern "C" fn swift_error_retain(error: *mut c_void) -> *mut c_void {
+    swift_retain(error)
+}
+
+pub extern "C" fn swift_error_release(error: *mut c_void) {
+    swift_release(error);
+}
+
+/// # Safety
+/// `ref_slot` must point to an 8-byte `WeakReference` storage cell.
+pub unsafe extern "C" fn swift_weak_init(ref_slot: *mut usize, value: *mut c_void) -> *mut usize {
+    if !ref_slot.is_null() {
+        unsafe { *ref_slot = value as usize };
+    }
+    ref_slot
+}
+
+/// # Safety
+/// `ref_slot` must point to an 8-byte `WeakReference` storage cell.
+pub unsafe extern "C" fn swift_weak_assign(ref_slot: *mut usize, value: *mut c_void) -> *mut usize {
+    unsafe { swift_weak_init(ref_slot, value) }
+}
+
+/// # Safety
+/// `ref_slot` must point to an 8-byte `WeakReference` storage cell.
+pub unsafe extern "C" fn swift_weak_load_strong(ref_slot: *const usize) -> *mut c_void {
+    if ref_slot.is_null() {
+        return ptr::null_mut();
+    }
+    let val = unsafe { *ref_slot } as *mut c_void;
+    swift_retain(val)
+}
+
+/// # Safety
+/// `ref_slot` must point to an 8-byte `WeakReference` storage cell.
+pub unsafe extern "C" fn swift_weak_take_strong(ref_slot: *mut usize) -> *mut c_void {
+    if ref_slot.is_null() {
+        return ptr::null_mut();
+    }
+    let val = unsafe { *ref_slot } as *mut c_void;
+    unsafe { *ref_slot = 0 };
+    swift_retain(val)
+}
+
+/// # Safety
+/// `ref_slot` must point to an 8-byte `WeakReference` storage cell.
+pub unsafe extern "C" fn swift_weak_destroy(ref_slot: *mut usize) {
+    if !ref_slot.is_null() {
+        unsafe { *ref_slot = 0 };
+    }
+}
+
+/// # Safety
+/// `dest` and `src` must point to `WeakReference` storage cells.
+pub unsafe extern "C" fn swift_weak_copy_init(dest: *mut usize, src: *const usize) -> *mut usize {
+    if !dest.is_null() && !src.is_null() {
+        unsafe { *dest = *src };
+    }
+    dest
+}
+
+pub extern "C" fn swift_begin_access(
+    _pointer: *mut c_void,
+    _buffer: *mut c_void,
+    _flags: usize,
+    _pc: *mut c_void,
+) {
+}
+
+pub extern "C" fn swift_end_access(_buffer: *mut c_void) {}
+
+/// # Safety
+/// `predicate` must point to a 64-bit `swift_once` predicate and `fn_ptr` must accept `context`.
+pub unsafe extern "C" fn swift_once(
+    predicate: *mut AtomicUsize,
+    fn_ptr: unsafe extern "C" fn(*mut c_void),
+    context: *mut c_void,
+) {
+    if predicate.is_null() {
+        return;
+    }
+    // 0 = uninitialized, 1 = in-progress, usize::MAX (-1) = completed (`dispatch_once` parity).
+    let pred = unsafe { &*predicate };
+    if pred.load(Ordering::Acquire) == usize::MAX {
+        return;
+    }
+    match pred.compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire) {
+        Ok(_) => {
+            unsafe { fn_ptr(context) };
+            pred.store(usize::MAX, Ordering::Release);
+        }
+        Err(_) => {
+            while pred.load(Ordering::Acquire) != usize::MAX {
+                std::hint::spin_loop();
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// ObjC Interop & Metadata Accessors
+// ---------------------------------------------------------------------------
+
+pub extern "C" fn swift_get_objc_class_from_metadata(metadata: *const c_void) -> *const c_void {
+    if metadata.is_null() {
+        return ptr::null();
+    }
+    // For Objective-C classes bridged cleanly in Unloved, class metadata IS the `ObjcClass*`.
+    metadata
+}
+
+pub extern "C" fn swift_get_objc_class_metadata(the_class: *const c_void) -> *const c_void {
+    the_class
+}
+
+pub extern "C" fn swift_get_initialized_objc_class(the_class: *mut c_void) -> *mut c_void {
+    the_class
+}
+
+pub extern "C" fn swift_get_object_type(object: *mut c_void) -> *const c_void {
+    if object.is_null() {
+        return ptr::null();
+    }
+    if is_valid_heap_object(object) {
+        let obj = object.cast::<SwiftHeapObject>();
+        return unsafe { (*obj).metadata };
+    }
+    object_get_class(object.cast::<ObjcObject>()).cast::<c_void>()
+}
+
+pub extern "C" fn swift_get_foreign_type_metadata(
+    _flags: usize,
+    non_unique: *mut c_void,
+) -> MetadataResponse {
+    MetadataResponse {
+        value: non_unique,
+        state: 0,
+    }
+}
+
+pub extern "C" fn swift_get_witness_table(
+    conformance: *const c_void,
+    _type_metadata: *const c_void,
+    _instantiation_args: *const *const c_void,
+) -> *const c_void {
+    conformance
+}
+
+pub extern "C" fn swift_conforms_to_protocol(
+    _type_md: *const c_void,
+    _protocol: *const c_void,
+) -> *const c_void {
+    ptr::null()
+}
+
+static MD_FALLBACK_OBJ: FullTypeMetadata = FullTypeMetadata {
+    vwt: &raw const VWT_NATIVE_OBJECT,
+    kind: METADATA_KIND_CLASS,
+    descriptor: ptr::null(),
+    extra0: 0,
+    extra1: 0,
+    tail: SAFE_MD_TAIL,
+};
+
+static MD_FALLBACK_ANY: FullTypeMetadata = FullTypeMetadata {
+    vwt: &raw const VWT_ANY,
+    kind: METADATA_KIND_EXISTENTIAL,
+    descriptor: ptr::null(),
+    extra0: 0,
+    extra1: 0,
+    tail: SAFE_MD_TAIL,
+};
+
+static MD_FALLBACK_PROTO_EXISTENTIAL: FullTypeMetadata = FullTypeMetadata {
+    vwt: &raw const VWT_EXISTENTIAL_40,
+    kind: METADATA_KIND_EXISTENTIAL,
+    descriptor: ptr::null(),
+    extra0: 0,
+    extra1: 0,
+    tail: SAFE_MD_TAIL,
+};
+
+pub extern "C" fn swift_get_type_by_mangled_name_in_context(
+    type_name_start: *const c_char,
+    type_name_length: usize,
+    _context: *const c_void,
+    _generic_args: *const *const c_void,
+) -> *const c_void {
+    if !type_name_start.is_null() && type_name_length > 0 {
+        let bytes =
+            unsafe { std::slice::from_raw_parts(type_name_start.cast::<u8>(), type_name_length) };
+        if bytes.windows(2).any(|w| w == b"_p") {
+            return MD_FALLBACK_PROTO_EXISTENTIAL.metadata_ptr();
+        }
+        if bytes.windows(2).any(|w| w == b"yp") {
+            return MD_FALLBACK_ANY.metadata_ptr();
+        }
+        if bytes.starts_with(b"SS") {
+            return crate::overlays::MD_STRING.metadata_ptr();
+        }
+        if bytes.starts_with(b"Sb") {
+            return crate::overlays::MD_BOOL.metadata_ptr();
+        }
+        if bytes.starts_with(b"So") || bytes.starts_with(b"yXl") {
+            return MD_FALLBACK_OBJ.metadata_ptr();
+        }
+    }
+    crate::overlays::MD_INT.metadata_ptr()
+}
+
+pub extern "C" fn swift_get_type_by_mangled_name_in_context2(
+    type_name_start: *const c_char,
+    type_name_length: usize,
+    context: *const c_void,
+    generic_args: *const *const c_void,
+) -> MetadataResponse {
+    MetadataResponse {
+        value: swift_get_type_by_mangled_name_in_context(
+            type_name_start,
+            type_name_length,
+            context,
+            generic_args,
+        ),
+        state: 0,
+    }
+}
+
+pub extern "C" fn swift_get_generic_metadata(
+    _request: usize,
+    args: *const *const c_void,
+    pattern: *const c_void,
+) -> MetadataResponse {
+    let a0 = if args.is_null() {
+        0
+    } else {
+        (unsafe { *args }) as usize
+    };
+    let a1 = if args.is_null() {
+        0
+    } else {
+        (unsafe { *args.add(1) }) as usize
+    };
+    let key = (pattern as usize, a0, a1);
+    let mut guard = swift_state().lock().unwrap();
+    let ptr_val = *guard.generics.entry(key).or_insert_with(|| {
+        let mut tail = SAFE_MD_TAIL;
+        if a0 >= 0x10000 {
+            tail[8] = a0 as *const c_void;
+        }
+        if a1 >= 0x10000 {
+            tail[9] = a1 as *const c_void;
+        }
+        let md = Box::leak(Box::new(FullTypeMetadata {
+            vwt: &raw const VWT_BI64,
+            kind: METADATA_KIND_STRUCT,
+            descriptor: pattern,
+            extra0: a0,
+            extra1: a1,
+            tail,
+        }));
+        md.metadata_ptr() as usize
+    });
+    MetadataResponse {
+        value: ptr_val as *const c_void,
+        state: 0,
+    }
+}
+
+pub extern "C" fn swift_check_metadata_state(
+    _request: usize,
+    type_md: *const c_void,
+) -> MetadataResponse {
+    MetadataResponse {
+        value: type_md,
+        state: 0,
+    }
+}
+
+pub extern "C" fn swift_init_struct_metadata(
+    _struct_md: *mut c_void,
+    _flags: usize,
+    _num_fields: usize,
+    _field_types: *const *const c_void,
+    _field_offsets: *mut u32,
+) {
+}
+
+pub extern "C" fn swift_init_class_metadata2(
+    _self_md: *mut c_void,
+    _flags: usize,
+    _num_fields: usize,
+    _field_types: *const *const c_void,
+    _field_offsets: *mut usize,
+) {
+}
+
+pub extern "C" fn swift_dynamic_cast(
+    _dest: *mut c_void,
+    _src: *mut c_void,
+    _src_type: *const c_void,
+    _target_type: *const c_void,
+    _flags: usize,
+) -> bool {
+    false
+}
+
+pub extern "C" fn swift_dynamic_cast_objc_class(
+    object: *mut c_void,
+    target_class: *const c_void,
+) -> *mut c_void {
+    if object.is_null() || target_class.is_null() {
+        return ptr::null_mut();
+    }
+    let mut cls = object_get_class(object.cast::<ObjcObject>());
+    while !cls.is_null() {
+        if cls.cast::<c_void>().cast_const() == target_class {
+            return object;
+        }
+        cls = unloved_objc::class_get_superclass(cls);
+    }
+    ptr::null_mut()
+}
+
+pub extern "C" fn swift_dynamic_cast_objc_class_unconditional(
+    object: *mut c_void,
+    target_class: *const c_void,
+    _file: *const c_char,
+    _line: u32,
+    _col: u32,
+) -> *mut c_void {
+    let res = swift_dynamic_cast_objc_class(object, target_class);
+    if res.is_null() && !object.is_null() {
+        let obj_cls = object_get_class(object.cast::<ObjcObject>());
+        let got = unsafe { std::ffi::CStr::from_ptr(class_get_name(obj_cls)) }.to_string_lossy();
+        let expected = unsafe {
+            std::ffi::CStr::from_ptr(class_get_name(target_class.cast_mut().cast::<ObjcClass>()))
+        }
+        .to_string_lossy();
+        tracing::error!(
+            "swift_dynamicCastObjCClassUnconditional failed: got {got}, expected {expected}"
+        );
+    }
+    res
+}
+
+pub extern "C" fn swift_deleted_method_error() -> ! {
+    panic!("Swift runtime fatal: deleted method called");
+}
+
+#[repr(C)]
+pub struct SwiftOperatingSystemVersion {
+    pub major: isize,
+    pub minor: isize,
+    pub patch: isize,
+}
+
+pub static SWIFT_STDLIB_OPERATING_SYSTEM_VERSION: SwiftOperatingSystemVersion =
+    SwiftOperatingSystemVersion {
+        major: 14,
+        minor: 5,
+        patch: 0,
+    };
+
+// ---------------------------------------------------------------------------
+// `_TtCs12_SwiftObject` Objective-C Root Class
+// ---------------------------------------------------------------------------
+
+extern "C" fn swift_obj_retain(self_id: Id, _sel: Sel) -> Id {
+    swift_retain(self_id.cast::<c_void>()).cast::<ObjcObject>()
+}
+
+extern "C" fn swift_obj_release(self_id: Id, _sel: Sel) -> Id {
+    swift_release(self_id.cast::<c_void>());
+    ptr::null_mut()
+}
+
+extern "C" fn swift_obj_self(self_id: Id, _sel: Sel) -> Id {
+    self_id
+}
+
+extern "C" fn swift_obj_responds_to(self_id: Id, _sel: Sel, a_sel: Sel) -> bool {
+    let name = unsafe { sel_get_name(a_sel) };
+    let _ = (self_id, name);
+    false
+}
+
+/// Registers `_TtCs12_SwiftObject` (Swift root class) in `unloved-objc`.
+pub fn register_swift_object_class() {
+    let mut guard = swift_state().lock().unwrap();
+    if guard.swift_object_class != 0 {
+        return;
+    }
+    let cls = register_native_class(
+        "_TtCs12_SwiftObject",
+        None,
+        std::mem::size_of::<SwiftHeapObject>(),
+        &[
+            ("retain", swift_obj_retain as *const () as usize),
+            ("release", swift_obj_release as *const () as usize),
+            ("autorelease", swift_obj_self as *const () as usize),
+            ("self", swift_obj_self as *const () as usize),
+            (
+                "respondsToSelector:",
+                swift_obj_responds_to as *const () as usize,
+            ),
+        ],
+        &[("self", swift_obj_self as *const () as usize)],
+    );
+    let meta = object_get_class(cls.cast::<ObjcObject>());
+    guard.swift_object_class = cls as usize;
+    guard.swift_object_metaclass = meta as usize;
+}
+
+#[must_use]
+pub fn swift_object_class_addr() -> usize {
+    register_swift_object_class();
+    let cls = unsafe { objc_get_class(c"_TtCs12_SwiftObject".as_ptr()) };
+    cls as usize
+}
+
+#[must_use]
+pub fn swift_object_metaclass_addr() -> usize {
+    register_swift_object_class();
+    swift_state().lock().unwrap().swift_object_metaclass
+}
+
+pub fn intern_descriptor(key: &str) -> usize {
+    let mut guard = swift_state().lock().unwrap();
+    *guard.descriptors.entry(key.to_string()).or_insert_with(|| {
+        let name_c = std::ffi::CString::new(key)
+            .unwrap_or_else(|_| std::ffi::CString::new("swift").unwrap());
+        let name_ptr = Box::leak(name_c.into_boxed_c_str()).as_ptr();
+        let desc = Box::leak(Box::new(AbiDescriptor {
+            flags: 0x0001_0003,
+            parent: 0,
+            name_rel: 0,
+            extra0: 0,
+            extra1: 0,
+            extra2: name_ptr as usize as u32,
+        }));
+        (desc as *mut AbiDescriptor) as usize
+    })
+}
+
+pub fn intern_witness_table(key: &str) -> usize {
+    let desc_addr = intern_descriptor(key);
+    let mut guard = swift_state().lock().unwrap();
+    *guard
+        .witness_tables
+        .entry(key.to_string())
+        .or_insert_with(|| {
+            let table = Box::leak(Box::new([0usize; 16]));
+            table[0] = desc_addr;
+            (table as *mut [usize; 16]) as usize
+        })
+}
+
+pub fn intern_objc_wrapper(cls_ptr: usize) -> usize {
+    let mut guard = swift_state().lock().unwrap();
+    *guard.objc_wrappers.entry(cls_ptr).or_insert_with(|| {
+        let md = Box::leak(Box::new(FullTypeMetadata {
+            vwt: &raw const VWT_NATIVE_OBJECT,
+            kind: METADATA_KIND_OBJC_CLASS_WRAPPER,
+            descriptor: cls_ptr as *const c_void,
+            extra0: cls_ptr,
+            extra1: 0,
+            tail: SAFE_MD_TAIL,
+        }));
+        md.metadata_ptr() as usize
+    })
+}

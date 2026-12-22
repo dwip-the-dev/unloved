@@ -3,7 +3,7 @@
 
 use std::collections::HashMap;
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use unloved_corefoundation::cfstring_from_str;
 use unloved_coregraphics::CGAffineTransform;
@@ -129,6 +129,61 @@ const STRING_SYMBOLS: &[&str] = &[
     "kCALineCapButt",
     "kCALineCapRound",
     "kCATruncationEnd",
+    "NSAccessibilityAnnouncementKey",
+    "NSAccessibilityAnnouncementRequestedNotification",
+    "NSAccessibilityButtonRole",
+    "NSAccessibilityCheckBoxRole",
+    "NSAccessibilityColorWellRole",
+    "NSAccessibilityColumnRole",
+    "NSAccessibilityComboBoxRole",
+    "NSAccessibilityCreatedNotification",
+    "NSAccessibilityDecrementAction",
+    "NSAccessibilityFocusedUIElementChangedNotification",
+    "NSAccessibilityGroupRole",
+    "NSAccessibilityImageRole",
+    "NSAccessibilityIncrementAction",
+    "NSAccessibilityIncrementorRole",
+    "NSAccessibilityLayoutChangedNotification",
+    "NSAccessibilityLevelIndicatorRole",
+    "NSAccessibilityLinkRole",
+    "NSAccessibilityListRole",
+    "NSAccessibilityMenuBarRole",
+    "NSAccessibilityMenuItemRole",
+    "NSAccessibilityMenuRole",
+    "NSAccessibilityModalRole",
+    "NSAccessibilityOutlineRole",
+    "NSAccessibilityOutlineRowSubrole",
+    "NSAccessibilityPopUpButtonRole",
+    "NSAccessibilityPressAction",
+    "NSAccessibilityPriorityKey",
+    "NSAccessibilityProgressIndicatorRole",
+    "NSAccessibilityRadioButtonRole",
+    "NSAccessibilityRadioGroupRole",
+    "NSAccessibilityRowCollapsedNotification",
+    "NSAccessibilityRowCountChangedNotification",
+    "NSAccessibilityRowExpandedNotification",
+    "NSAccessibilityRowRole",
+    "NSAccessibilityScrollAreaRole",
+    "NSAccessibilityScrollBarRole",
+    "NSAccessibilitySecureTextFieldSubrole",
+    "NSAccessibilitySelectedChildrenChangedNotification",
+    "NSAccessibilitySelectedRowsChangedNotification",
+    "NSAccessibilitySelectedTextChangedNotification",
+    "NSAccessibilityShowMenuAction",
+    "NSAccessibilitySliderRole",
+    "NSAccessibilitySplitterRole",
+    "NSAccessibilityStaticTextRole",
+    "NSAccessibilityTabGroupRole",
+    "NSAccessibilityTableRole",
+    "NSAccessibilityTextAreaRole",
+    "NSAccessibilityTextFieldRole",
+    "NSAccessibilityTitleChangedNotification",
+    "NSAccessibilityToolbarRole",
+    "NSAccessibilityUIElementDestroyedNotification",
+    "NSAccessibilityUnignoredChildren",
+    "NSAccessibilityUnknownRole",
+    "NSAccessibilityValueChangedNotification",
+    "NSAccessibilityValueIndicatorRole",
 ];
 
 fn appkit_constants() -> &'static HashMap<&'static str, usize> {
@@ -148,11 +203,128 @@ extern "C" fn objc_noop_id(_this: Id, _cmd: Sel) -> Id {
     ptr::null_mut()
 }
 
+fn vc_views() -> &'static Mutex<HashMap<usize, usize>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+extern "C" fn nsvc_view(this: Id, _cmd: Sel) -> Id {
+    let key = this as usize;
+    if let Some(&v) = vc_views().lock().unwrap().get(&key) {
+        return v as Id;
+    }
+    let view_cls = unsafe { unloved_objc::objc_get_class(c"NSView".as_ptr()) };
+    if view_cls.is_null() {
+        return ptr::null_mut();
+    }
+    let v = unloved_objc::objc_alloc_instance(view_cls);
+    vc_views().lock().unwrap().insert(key, v as usize);
+    v
+}
+
+extern "C" fn nsvc_set_view(this: Id, _cmd: Sel, view: Id) {
+    vc_views()
+        .lock()
+        .unwrap()
+        .insert(this as usize, view as usize);
+}
+
 pub extern "C" fn appkit_nsbeep() {}
+
+pub extern "C" fn appkit_accessibility_post_notification(_element: Id, _notification: Id) {}
+pub extern "C" fn appkit_accessibility_post_notification_user_info(
+    _element: Id,
+    _notification: Id,
+    _info: Id,
+) {
+}
+pub extern "C" fn appkit_accessibility_role_description(role: Id, _subrole: Id) -> Id {
+    role
+}
+pub extern "C" fn appkit_accessibility_unignored_ancestor(element: Id) -> Id {
+    element
+}
+
+extern "C" fn objc_singleton(cls: Id, _cmd: Sel) -> Id {
+    unloved_objc::objc_alloc_instance(cls.cast())
+}
+
+extern "C" fn objc_ret_false(_this: Id, _cmd: Sel) -> bool {
+    false
+}
 
 pub fn register_quartzcore_and_extended_appkit() {
     let _ = appkit_constants();
     let obj_sz = std::mem::size_of::<ObjcObject>();
+
+    register_native_class(
+        "NSWorkspace",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            ("openURL:", objc_ret_false as *const () as usize),
+            ("openFile:", objc_ret_false as *const () as usize),
+        ],
+        &[("sharedWorkspace", objc_singleton as *const () as usize)],
+    );
+    register_native_class(
+        "SKPaymentQueue",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            (
+                "addTransactionObserver:",
+                objc_noop_void as *const () as usize,
+            ),
+            (
+                "removeTransactionObserver:",
+                objc_noop_void as *const () as usize,
+            ),
+        ],
+        &[
+            ("defaultQueue", objc_singleton as *const () as usize),
+            ("canMakePayments", objc_ret_false as *const () as usize),
+        ],
+    );
+    register_native_class(
+        "NSAppleEventManager",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            (
+                "setEventHandler:andSelector:forEventClass:andEventID:",
+                objc_noop_void as *const () as usize,
+            ),
+            (
+                "removeEventHandlerForEventClass:andEventID:",
+                objc_noop_void as *const () as usize,
+            ),
+            ("currentAppleEvent", objc_noop_id as *const () as usize),
+        ],
+        &[(
+            "sharedAppleEventManager",
+            objc_singleton as *const () as usize,
+        )],
+    );
+    register_native_class(
+        "CWWiFiClient",
+        Some("NSObject"),
+        obj_sz,
+        &[("interface", objc_noop_id as *const () as usize)],
+        &[("sharedWiFiClient", objc_singleton as *const () as usize)],
+    );
+
+    register_native_class(
+        "NSViewController",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            ("view", nsvc_view as *const () as usize),
+            ("setView:", nsvc_set_view as *const () as usize),
+            ("description", objc_noop_id as *const () as usize),
+        ],
+        &[],
+    );
 
     for cls in [
         "CALayer",
@@ -180,7 +352,6 @@ pub fn register_quartzcore_and_extended_appkit() {
         "NSTextInputContext",
         "NSTextView",
         "NSTrackingArea",
-        "NSViewController",
     ] {
         register_native_class(
             cls,
@@ -201,6 +372,18 @@ pub fn resolve_quartzcore_or_extended_appkit(normalized: &str) -> Option<usize> 
     }
     let addr: usize = match normalized {
         "NSBeep" => appkit_nsbeep as *const () as usize,
+        "NSAccessibilityPostNotification" => {
+            appkit_accessibility_post_notification as *const () as usize
+        }
+        "NSAccessibilityPostNotificationWithUserInfo" => {
+            appkit_accessibility_post_notification_user_info as *const () as usize
+        }
+        "NSAccessibilityRoleDescription" => {
+            appkit_accessibility_role_description as *const () as usize
+        }
+        "NSAccessibilityUnignoredAncestor" => {
+            appkit_accessibility_unignored_ancestor as *const () as usize
+        }
         "CACurrentMediaTime" => ca_current_media_time as *const () as usize,
         "CATransform3DIdentity" => (&raw const CA_TRANSFORM3D_IDENTITY) as usize,
         "CATransform3DMakeTranslation" => ca_transform3d_make_translation as *const () as usize,

@@ -5,6 +5,7 @@
 //! and `LC_DYLD_INFO*` rebases/bindings, initializes Mach-O thread-local
 //! variables (`__thread_vars`), and collects image initializers.
 
+mod compat_stubs;
 pub mod compatibility;
 pub mod exports;
 pub mod lazy_trap;
@@ -31,6 +32,7 @@ use unloved_metal::{ensure_metal_initialized, resolve_metal_symbol};
 use unloved_networking::resolve_network_symbol;
 use unloved_objc::{realize_guest_objc_sections, resolve_objc_symbol};
 use unloved_security::{ensure_security_initialized, resolve_security_symbol};
+use unloved_swift::{ensure_swift_initialized, resolve_swift_symbol};
 
 use crate::exports::{parse_export_trie, read_sleb128, read_uleb128, ExportTarget};
 
@@ -148,16 +150,19 @@ impl SymbolResolver {
             ensure_appkit_initialized();
             ensure_metal_initialized();
             ensure_coretext_initialized();
+            ensure_swift_initialized();
             return resolve_libsystem_symbol(symbol)
                 .or_else(|| resolve_mach_symbol(symbol))
                 .or_else(|| resolve_network_symbol(symbol))
                 .or_else(|| resolve_objc_symbol(symbol))
+                .or_else(|| resolve_swift_symbol(symbol))
                 .or_else(|| resolve_corefoundation_symbol(symbol))
                 .or_else(|| resolve_foundation_symbol(symbol))
                 .or_else(|| resolve_coregraphics_symbol(symbol))
                 .or_else(|| resolve_coretext_symbol(symbol))
                 .or_else(|| resolve_appkit_symbol(symbol))
-                .or_else(|| resolve_metal_symbol(symbol));
+                .or_else(|| resolve_metal_symbol(symbol))
+                .or_else(|| compat_stubs::resolve_compat_stub(symbol));
         }
 
         if is_hle_framework(library) {
@@ -166,6 +171,10 @@ impl SymbolResolver {
             ensure_security_initialized();
             ensure_metal_initialized();
             ensure_coretext_initialized();
+            ensure_swift_initialized();
+            if normalized == "$s6AppKit17NSApplicationMainys5Int32VAD_SpySpys4Int8VGSgGtF" {
+                return resolve_appkit_symbol("_NSApplicationMain");
+            }
             return resolve_corefoundation_symbol(symbol)
                 .or_else(|| resolve_foundation_symbol(symbol))
                 .or_else(|| resolve_coregraphics_symbol(symbol))
@@ -173,14 +182,18 @@ impl SymbolResolver {
                 .or_else(|| resolve_appkit_symbol(symbol))
                 .or_else(|| resolve_metal_symbol(symbol))
                 .or_else(|| resolve_security_symbol(symbol))
-                .or_else(|| resolve_network_symbol(symbol));
+                .or_else(|| resolve_network_symbol(symbol))
+                .or_else(|| resolve_swift_symbol(symbol))
+                .or_else(|| resolve_objc_symbol(symbol))
+                .or_else(|| resolve_libsystem_symbol(symbol))
+                .or_else(|| compat_stubs::resolve_compat_stub(symbol));
         }
 
         if normalized == "dyld_stub_binder" || normalized == "_tlv_bootstrap" {
             return resolve_libsystem_symbol(symbol);
         }
 
-        None
+        compat_stubs::resolve_compat_stub(symbol)
     }
 }
 
@@ -197,6 +210,7 @@ pub(crate) fn is_hle_framework(library: &str) -> bool {
         || library.contains("Foundation.framework")
         || library.contains("CoreGraphics.framework")
         || library.contains("CoreText.framework")
+        || library.contains("CoreServices.framework")
         || library.contains("ImageIO.framework")
         || library.contains("ApplicationServices.framework")
         || library.contains("Carbon.framework")
@@ -209,6 +223,20 @@ pub(crate) fn is_hle_framework(library: &str) -> bool {
         || library.contains("CoreVideo.framework")
         || library.contains("Security.framework")
         || library.contains("SystemConfiguration.framework")
+        || library.contains("Combine.framework")
+        || library.contains("SwiftUI.framework")
+        || library.contains("AVFoundation.framework")
+        || library.contains("Photos.framework")
+        || library.contains("PhotosUI.framework")
+        || library.contains("StoreKit.framework")
+        || library.contains("ServiceManagement.framework")
+        || library.contains("IOKit.framework")
+        || library.contains("CoreMedia.framework")
+        || library.contains("Network.framework")
+        || library.contains("CoreWLAN.framework")
+        || library.contains("OpenGL.framework")
+        || library.contains("libswift")
+        || library.contains("/usr/lib/swift/")
 }
 
 struct LoadedUnit {
@@ -443,7 +471,9 @@ impl DynamicLinker {
 
         for (dep_idx, dep) in image.dependencies.iter().enumerate() {
             if is_hle_system_library(&dep.path) || is_hle_framework(&dep.path) {
-                if dep.path.contains("libc++") && std::env::var_os("UNLOVED_DYLD_ROOT").is_some() {
+                if (dep.path.contains("libc++") || dep.path.contains("libswift"))
+                    && std::env::var_os("UNLOVED_DYLD_ROOT").is_some()
+                {
                     if let Some(resolved_path) =
                         resolve_dylib_path(&dep.path, executable_dir, loader_dir, &current_rpaths)
                     {

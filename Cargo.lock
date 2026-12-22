@@ -1927,6 +1927,7 @@ dependencies = [
  "unloved-networking",
  "unloved-objc",
  "unloved-security",
+ "unloved-swift",
 ]
 
 [[package]]
@@ -1992,6 +1993,7 @@ version = "0.1.0"
 dependencies = [
  "thiserror 2.0.21",
  "tracing",
+ "unloved-corefoundation",
  "unloved-execution",
  "unloved-linker",
  "unloved-loader",
@@ -2006,6 +2008,18 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "unloved-corefoundation",
+]
+
+[[package]]
+name = "unloved-swift"
+version = "0.1.0"
+dependencies = [
+ "libc",
+ "thiserror 2.0.21",
+ "tracing",
+ "unloved-corefoundation",
+ "unloved-darwin",
+ "unloved-objc",
 ]
 
 [[package]]
