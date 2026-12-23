@@ -489,16 +489,57 @@ pub unsafe extern "C" fn mach_task_info(
     KERN_SUCCESS
 }
 
+/// Darwin `mach_vm_map` honoring alignment `mask` (`(addr & mask) == 0`) for
+/// `VM_FLAGS_ANYWHERE` allocations (required by Dart VM's 512KB-aligned pages).
+///
 /// # Safety
 /// `address` must be writable.
 pub unsafe extern "C" fn mach_vm_map(
     target: MachPortT,
     address: *mut VmAddressT,
     size: VmSizeT,
-    _mask: usize,
+    mask: usize,
     flags: c_int,
 ) -> KernReturnT {
-    unsafe { mach_vm_allocate(target, address, size, flags) }
+    if address.is_null() || size == 0 {
+        return KERN_INVALID_ARGUMENT;
+    }
+    let anywhere = (flags & 1) != 0;
+    if !anywhere || mask == 0 {
+        return unsafe { mach_vm_allocate(target, address, size, flags) };
+    }
+    let page_sz = 4096usize;
+    let align = (mask.wrapping_add(1)).next_power_of_two().max(page_sz);
+    let total = match size.checked_add(align) {
+        Some(t) => t,
+        None => return KERN_INVALID_ARGUMENT,
+    };
+    let mapped = unsafe {
+        libc::mmap(
+            ptr::null_mut(),
+            total,
+            libc::PROT_READ | libc::PROT_WRITE,
+            libc::MAP_PRIVATE | libc::MAP_ANONYMOUS,
+            -1,
+            0,
+        )
+    };
+    if mapped == libc::MAP_FAILED {
+        return 3; // KERN_NO_SPACE
+    }
+    let base = mapped as usize;
+    let aligned = (base + align - 1) & !(align - 1);
+    let head = aligned - base;
+    if head > 0 {
+        unsafe { libc::munmap(base as *mut c_void, head) };
+    }
+    let end = base + total;
+    let aligned_end = aligned + size;
+    if end > aligned_end {
+        unsafe { libc::munmap(aligned_end as *mut c_void, end - aligned_end) };
+    }
+    unsafe { *address = aligned as VmAddressT };
+    KERN_SUCCESS
 }
 
 /// Resolves a Mach kernel interface symbol name to its host compatibility pointer.

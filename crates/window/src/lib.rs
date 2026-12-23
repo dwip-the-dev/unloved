@@ -2,6 +2,7 @@
 
 use std::num::NonZeroU32;
 use std::sync::Arc;
+use std::time::Duration;
 
 use softbuffer::{Context, Surface};
 use thiserror::Error;
@@ -70,6 +71,7 @@ struct DesktopApp {
     auto_close_after_frames: Option<u32>,
     presented_frames: u32,
     last_error: Option<WindowError>,
+    next_frame: Option<std::time::Instant>,
 }
 
 impl ApplicationHandler for DesktopApp {
@@ -158,6 +160,9 @@ impl ApplicationHandler for DesktopApp {
                 managed.window.request_redraw();
             }
             WindowEvent::RedrawRequested => {
+                if self.presented_frames == 0 {
+                    info!("First RedrawRequested for '{}'", managed.spec.title);
+                }
                 let size = managed.window.inner_size();
                 let w = size.width.max(1);
                 let h = size.height.max(1);
@@ -182,10 +187,12 @@ impl ApplicationHandler for DesktopApp {
                             if let Some(limit) = self.auto_close_after_frames {
                                 if self.presented_frames >= limit {
                                     event_loop.exit();
-                                } else {
-                                    managed.window.request_redraw();
+                                    return;
                                 }
                             }
+                            // Keep repainting in interactive mode so guest frames
+                            // and animation reach the Linux surface.
+                            managed.window.request_redraw();
                         }
                         Err(err) => {
                             self.last_error = Some(WindowError::Surface(err.to_string()));
@@ -195,6 +202,19 @@ impl ApplicationHandler for DesktopApp {
                 }
             }
             _ => {}
+        }
+    }
+
+    fn about_to_wait(&mut self, _event_loop: &ActiveEventLoop) {
+        if let Some(managed) = self.managed.as_ref() {
+            if let Some(next) = self.next_frame {
+                let now = std::time::Instant::now();
+                if now < next {
+                    std::thread::sleep(next - now);
+                }
+            }
+            self.next_frame = Some(std::time::Instant::now() + Duration::from_millis(16));
+            managed.window.request_redraw();
         }
     }
 }
@@ -219,7 +239,7 @@ pub fn run_window(
     on_render: RenderCallback,
 ) -> Result<u32, WindowError> {
     let event_loop = EventLoop::new().map_err(|e| WindowError::EventLoop(e.to_string()))?;
-    event_loop.set_control_flow(ControlFlow::Wait);
+    event_loop.set_control_flow(ControlFlow::Poll);
 
     let mut app = DesktopApp {
         pending: Some((spec, on_render)),
@@ -227,6 +247,7 @@ pub fn run_window(
         auto_close_after_frames,
         presented_frames: 0,
         last_error: None,
+        next_frame: None,
     };
     event_loop
         .run_app(&mut app)

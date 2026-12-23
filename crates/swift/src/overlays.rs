@@ -284,7 +284,13 @@ pub extern "C" fn swift_allocate_uninitialized_array(
 }
 
 unsafe fn deref_stdio(sym: &str) -> *mut libc::FILE {
-    let Some(pp) = resolve_libsystem_symbol(sym) else {
+    // `resolve_libsystem_symbol` strips a single leading `_`, while Mach-O
+    // exports Darwin stdio globals as `___stdoutp` / `___stderrp` / `___stdinp`
+    // (the C name `__stdoutp` plus Mach-O's extra underscore).
+    let with_macho_underscore = format!("_{sym}");
+    let Some(pp) =
+        resolve_libsystem_symbol(&with_macho_underscore).or_else(|| resolve_libsystem_symbol(sym))
+    else {
         return ptr::null_mut();
     };
     unsafe { *(pp as *const *mut libc::FILE) }
@@ -319,7 +325,12 @@ pub extern "C" fn swift_assertion_failure_static(
     line: usize,
     _flags: u32,
 ) -> ! {
-    let msg_str = if !message.is_null() && message_len > 0 {
+    let msg_str = if !message.is_null()
+        && message_len > 0
+        && message_len < 4096
+        && (message as usize) >= 0x10000
+        && (message as usize & 0xF000_0000_0000_0000) == 0
+    {
         String::from_utf8_lossy(unsafe {
             std::slice::from_raw_parts(message.cast::<u8>(), message_len)
         })
@@ -327,7 +338,43 @@ pub extern "C" fn swift_assertion_failure_static(
     } else {
         String::from("<swift assertion failure>")
     };
-    let file_str = if !file.is_null() && file_len > 0 {
+    let file_str = if !file.is_null()
+        && file_len > 0
+        && file_len < 1024
+        && (file as usize) >= 0x10000
+        && (file as usize & 0xF000_0000_0000_0000) == 0
+    {
+        String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(file.cast::<u8>(), file_len) })
+            .into_owned()
+    } else {
+        String::from("<unknown>")
+    };
+    tracing::error!("Swift assertion failure at {file_str}:{line}: {msg_str}");
+    std::process::abort();
+}
+
+pub extern "C" fn swift_assertion_failure_string(
+    _prefix: usize,
+    _prefix_len: usize,
+    _prefix_flags: u8,
+    msg_a: u64,
+    msg_b: u64,
+    file: *const c_char,
+    file_len: usize,
+    _file_flags: u8,
+    line: usize,
+    _flags: u32,
+) -> ! {
+    let msg_str = swift_string_to_rust(SwiftString {
+        count_and_flags: msg_a,
+        object: msg_b,
+    });
+    let file_str = if !file.is_null()
+        && file_len > 0
+        && file_len < 1024
+        && (file as usize) >= 0x10000
+        && (file as usize & 0xF000_0000_0000_0000) == 0
+    {
         String::from_utf8_lossy(unsafe { std::slice::from_raw_parts(file.cast::<u8>(), file_len) })
             .into_owned()
     } else {
@@ -736,9 +783,11 @@ pub fn resolve_overlay_symbol(normalized: &str) -> Option<usize> {
         "$sSd23greatestFiniteMagnitudeSdvgZ" => {
             swift_double_greatest_finite_magnitude as *const () as usize
         }
-        "$ss17_assertionFailure__4file4line5flagss5NeverOs12StaticStringV_A2HSus6UInt32VtF"
-        | "$ss17_assertionFailure__4file4line5flagss5NeverOs12StaticStringV_SSAHSus6UInt32VtF" => {
+        "$ss17_assertionFailure__4file4line5flagss5NeverOs12StaticStringV_A2HSus6UInt32VtF" => {
             swift_assertion_failure_static as *const () as usize
+        }
+        "$ss17_assertionFailure__4file4line5flagss5NeverOs12StaticStringV_SSAHSus6UInt32VtF" => {
+            swift_assertion_failure_string as *const () as usize
         }
         "$s10Foundation3URLV15fileURLWithPathACSSh_tcfC" => {
             swift_url_file_url_with_path as *const () as usize
@@ -784,4 +833,23 @@ pub fn resolve_overlay_symbol(normalized: &str) -> Option<usize> {
         }
     };
     Some(addr)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn darwin_stdio_overlays_resolve_host_streams() {
+        for (sym, stream) in [
+            ("___stdoutp", swift_darwin_stdout()),
+            ("___stderrp", swift_darwin_stderr()),
+            ("___stdinp", swift_darwin_stdin()),
+        ] {
+            let pp = resolve_libsystem_symbol(sym).expect("Darwin stdio symbol");
+            let expected = unsafe { *(pp as *const *mut libc::FILE) };
+            assert!(!stream.is_null(), "{sym} resolved to NULL");
+            assert_eq!(stream, expected, "{sym} did not resolve to host stream");
+        }
+    }
 }

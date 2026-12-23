@@ -208,8 +208,46 @@ fn vc_views() -> &'static Mutex<HashMap<usize, usize>> {
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+extern "C" fn nsvc_init(this: Id, _cmd: Sel) -> Id {
+    let sel = unloved_objc::sel_register_name(c"initWithNibName:bundle:".as_ptr());
+    let send: extern "C" fn(Id, Sel, Id, Id) -> Id = unsafe {
+        std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+    };
+    let res = send(this, sel, ptr::null_mut(), ptr::null_mut());
+    if res.is_null() {
+        this
+    } else {
+        res
+    }
+}
+
+extern "C" fn nsvc_init_with_nib(this: Id, _cmd: Sel, _nib: Id, _bundle: Id) -> Id {
+    this
+}
+
+extern "C" fn nsvc_load_view(this: Id, _cmd: Sel) {
+    let key = this as usize;
+    if vc_views().lock().unwrap().contains_key(&key) {
+        return;
+    }
+    let view_cls = unsafe { unloved_objc::objc_get_class(c"NSView".as_ptr()) };
+    if view_cls.is_null() {
+        return;
+    }
+    let v = unloved_objc::objc_alloc_instance(view_cls);
+    vc_views().lock().unwrap().insert(key, v as usize);
+}
+
 extern "C" fn nsvc_view(this: Id, _cmd: Sel) -> Id {
     let key = this as usize;
+    if let Some(&v) = vc_views().lock().unwrap().get(&key) {
+        return v as Id;
+    }
+    let load_sel = unloved_objc::sel_register_name(c"loadView".as_ptr());
+    let send0: extern "C" fn(Id, Sel) = unsafe {
+        std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+    };
+    send0(this, load_sel);
     if let Some(&v) = vc_views().lock().unwrap().get(&key) {
         return v as Id;
     }
@@ -223,10 +261,29 @@ extern "C" fn nsvc_view(this: Id, _cmd: Sel) -> Id {
 }
 
 extern "C" fn nsvc_set_view(this: Id, _cmd: Sel, view: Id) {
-    vc_views()
+    if !view.is_null() {
+        let _ = unloved_objc::objc_retain(view);
+    }
+    let prev = vc_views()
         .lock()
         .unwrap()
         .insert(this as usize, view as usize);
+    if let Some(old) = prev {
+        if old != 0 && old != view as usize {
+            unloved_objc::objc_release(old as Id);
+        }
+    }
+}
+
+extern "C" fn nstracking_area_init(
+    this: Id,
+    _cmd: Sel,
+    _rect: unloved_coregraphics::CGRect,
+    _opts: usize,
+    _owner: Id,
+    _user_info: Id,
+) -> Id {
+    this
 }
 
 pub extern "C" fn appkit_nsbeep() {}
@@ -245,12 +302,34 @@ pub extern "C" fn appkit_accessibility_unignored_ancestor(element: Id) -> Id {
     element
 }
 
+extern "C" fn nsvc_is_view_loaded(this: Id, _cmd: Sel) -> bool {
+    vc_views().lock().unwrap().contains_key(&(this as usize))
+}
+
+extern "C" fn nsevent_add_local_monitor(_cls: Id, _cmd: Sel, _mask: u64, _handler: Id) -> Id {
+    ptr::null_mut()
+}
+
 extern "C" fn objc_singleton(cls: Id, _cmd: Sel) -> Id {
     unloved_objc::objc_alloc_instance(cls.cast())
 }
 
 extern "C" fn objc_ret_false(_this: Id, _cmd: Sel) -> bool {
     false
+}
+
+extern "C" fn nsrunningapp_localized_name(_this: Id, _cmd: Sel) -> Id {
+    let main_bundle = unloved_corefoundation::cf_bundle_get_main_bundle();
+    let sel = unloved_objc::sel_register_name(c"objectForInfoDictionaryKey:".as_ptr());
+    let key = cfstring_from_str("CFBundleName").cast_mut().cast();
+    let send1: extern "C" fn(Id, Sel, Id) -> Id = unsafe {
+        std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+    };
+    let name = send1(main_bundle.cast_mut().cast(), sel, key);
+    if !name.is_null() {
+        return name;
+    }
+    cfstring_from_str("Application").cast_mut().cast()
 }
 
 pub fn register_quartzcore_and_extended_appkit() {
@@ -319,8 +398,57 @@ pub fn register_quartzcore_and_extended_appkit() {
         Some("NSObject"),
         obj_sz,
         &[
+            ("init", nsvc_init as *const () as usize),
+            (
+                "initWithNibName:bundle:",
+                nsvc_init_with_nib as *const () as usize,
+            ),
+            ("loadView", nsvc_load_view as *const () as usize),
+            ("viewDidLoad", objc_noop_void as *const () as usize),
+            ("viewWillAppear", objc_noop_void as *const () as usize),
+            ("viewDidAppear", objc_noop_void as *const () as usize),
             ("view", nsvc_view as *const () as usize),
+            ("isViewLoaded", nsvc_is_view_loaded as *const () as usize),
             ("setView:", nsvc_set_view as *const () as usize),
+            ("description", objc_noop_id as *const () as usize),
+        ],
+        &[],
+    );
+
+    register_native_class(
+        "NSEvent",
+        Some("NSObject"),
+        obj_sz,
+        &[("description", objc_noop_id as *const () as usize)],
+        &[(
+            "addLocalMonitorForEventsMatchingMask:handler:",
+            nsevent_add_local_monitor as *const () as usize,
+        )],
+    );
+
+    register_native_class(
+        "NSRunningApplication",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            ("description", objc_noop_id as *const () as usize),
+            (
+                "localizedName",
+                nsrunningapp_localized_name as *const () as usize,
+            ),
+        ],
+        &[("currentApplication", objc_singleton as *const () as usize)],
+    );
+
+    register_native_class(
+        "NSTrackingArea",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            (
+                "initWithRect:options:owner:userInfo:",
+                nstracking_area_init as *const () as usize,
+            ),
             ("description", objc_noop_id as *const () as usize),
         ],
         &[],
@@ -333,7 +461,6 @@ pub fn register_quartzcore_and_extended_appkit() {
         "CATransaction",
         "NSAccessibilityElement",
         "NSCursor",
-        "NSEvent",
         "NSFont",
         "NSGraphicsContext",
         "NSImage",
@@ -344,14 +471,12 @@ pub fn register_quartzcore_and_extended_appkit() {
         "NSPanel",
         "NSPasteboard",
         "NSProgressIndicator",
-        "NSRunningApplication",
         "NSSavePanel",
         "NSStatusBar",
         "NSTextField",
         "NSTextFieldCell",
         "NSTextInputContext",
         "NSTextView",
-        "NSTrackingArea",
     ] {
         register_native_class(
             cls,
@@ -359,6 +484,7 @@ pub fn register_quartzcore_and_extended_appkit() {
             obj_sz,
             &[
                 ("setNeedsDisplay:", objc_noop_void as *const () as usize),
+                ("setBackgroundColor:", objc_noop_void as *const () as usize),
                 ("description", objc_noop_id as *const () as usize),
             ],
             &[],

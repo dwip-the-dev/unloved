@@ -1,7 +1,9 @@
 //! Objective-C runtime registry, selector interning, class realization,
 //! reference counting, and autorelease pools.
 
-use std::collections::HashMap;
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::ptr;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -68,12 +70,14 @@ pub(crate) struct ClassMeta {
     pub(crate) methods: HashMap<usize, Imp>,
     pub(crate) superclass: usize,
     pub(crate) metaclass: usize,
+    pub(crate) image_path: Option<String>,
 }
 
 pub(crate) struct ObjcRegistry {
     pub(crate) selectors: HashMap<String, usize>,
     pub(crate) classes_by_name: HashMap<String, usize>,
     pub(crate) classes: HashMap<usize, ClassMeta>,
+    pub(crate) slid_classes: HashSet<usize>,
     pub(crate) refcounts: HashMap<usize, usize>,
     pub(crate) ns_object_class: usize,
     pub(crate) ns_object_meta: usize,
@@ -85,6 +89,7 @@ impl ObjcRegistry {
             selectors: HashMap::new(),
             classes_by_name: HashMap::new(),
             classes: HashMap::new(),
+            slid_classes: HashSet::new(),
             refcounts: HashMap::new(),
             ns_object_class: 0,
             ns_object_meta: 0,
@@ -154,6 +159,14 @@ impl ObjcRegistry {
             nsobject_class as *const () as usize,
         );
         cls_methods.insert(
+            self.intern_selector("copy"),
+            nsobject_copy as *const () as usize,
+        );
+        cls_methods.insert(
+            self.intern_selector("conformsToProtocol:"),
+            nsobject_conforms_to_protocol as *const () as usize,
+        );
+        cls_methods.insert(
             self.intern_selector("superclass"),
             nsobject_superclass as *const () as usize,
         );
@@ -220,6 +233,7 @@ impl ObjcRegistry {
                 methods: cls_methods,
                 superclass: 0,
                 metaclass: meta_addr,
+                image_path: None,
             },
         );
         self.classes.insert(
@@ -230,6 +244,7 @@ impl ObjcRegistry {
                 methods: meta_methods,
                 superclass: cls_addr,
                 metaclass: meta_addr,
+                image_path: None,
             },
         );
         self.classes_by_name
@@ -332,11 +347,28 @@ extern "C" fn nsobject_dealloc(obj: Id, _cmd: Sel) {
     if obj.is_null() || is_tagged_pointer(obj as usize) {
         return;
     }
+    if std::env::var_os("UNLOVED_TRACE_OBJC").is_some() {
+        let cls = unsafe { (*obj).isa } as usize;
+        let cls_name = registry()
+            .read()
+            .ok()
+            .and_then(|r| r.classes.get(&cls).map(|c| c.name.clone()))
+            .unwrap_or_else(|| "<unknown>".to_string());
+        eprintln!("[OBJC] FREE obj={obj:?} cls={cls:#x} ({cls_name})");
+    }
     if let Ok(mut reg) = registry().write() {
         reg.refcounts.remove(&(obj as usize));
     }
     // SAFETY: Instances allocated by `objc_alloc_instance` use `libc::calloc`.
     unsafe { libc::free(obj.cast()) };
+}
+
+extern "C" fn nsobject_conforms_to_protocol(_obj: Id, _cmd: Sel, _proto: *mut c_void) -> bool {
+    false
+}
+
+extern "C" fn nsobject_copy(obj: Id, _cmd: Sel) -> Id {
+    objc_retain(obj)
 }
 
 extern "C" fn nsobject_class(obj: Id, _cmd: Sel) -> *mut ObjcClass {
@@ -450,9 +482,24 @@ pub extern "C" fn objc_retain(obj: Id) -> Id {
     if obj.is_null() || is_tagged_pointer(obj as usize) {
         return obj;
     }
+    let trace_rc = std::env::var_os("UNLOVED_TRACE_RC").is_some();
     if let Ok(mut reg) = registry().write() {
-        if let Some(rc) = reg.refcounts.get_mut(&(obj as usize)) {
+        let new_rc = reg.refcounts.get_mut(&(obj as usize)).map(|rc| {
             *rc = rc.saturating_add(1);
+            *rc
+        });
+        if trace_rc {
+            if let Some(new_rc) = new_rc {
+                let cls = unsafe { (*obj).isa } as usize;
+                let name = reg
+                    .classes
+                    .get(&cls)
+                    .map(|c| c.name.as_str())
+                    .unwrap_or("?");
+                if name.contains("FlutterRenderer") || name.contains("FlutterEngineHandlerInfo") {
+                    eprintln!("[RC] retain {obj:?} ({name}) -> {new_rc}");
+                }
+            }
         }
     }
     obj
@@ -462,10 +509,28 @@ pub extern "C" fn objc_release(obj: Id) {
     if obj.is_null() || is_tagged_pointer(obj as usize) {
         return;
     }
+    let trace_rc = std::env::var_os("UNLOVED_TRACE_RC").is_some();
     let should_dealloc = {
         let Ok(mut reg) = registry().write() else {
             return;
         };
+        let cur_rc = reg.refcounts.get(&(obj as usize)).copied();
+        if trace_rc {
+            if let Some(cur_rc) = cur_rc {
+                let cls = unsafe { (*obj).isa } as usize;
+                let name = reg
+                    .classes
+                    .get(&cls)
+                    .map(|c| c.name.as_str())
+                    .unwrap_or("?");
+                if name.contains("FlutterRenderer") || name.contains("FlutterEngineHandlerInfo") {
+                    eprintln!(
+                        "[RC] release {obj:?} ({name}) {cur_rc} -> {}",
+                        cur_rc.saturating_sub(1)
+                    );
+                }
+            }
+        }
         if let Some(rc) = reg.refcounts.get_mut(&(obj as usize)) {
             if *rc <= 1 {
                 reg.refcounts.remove(&(obj as usize));
@@ -507,6 +572,10 @@ pub extern "C" fn objc_autorelease_return_value(obj: Id) -> Id {
 
 pub extern "C" fn objc_retain_autoreleased_return_value(obj: Id) -> Id {
     objc_retain(obj)
+}
+
+pub extern "C" fn objc_retain_autorelease_return_value(obj: Id) -> Id {
+    objc_autorelease(objc_retain(obj))
 }
 
 /// # Safety
@@ -694,6 +763,7 @@ pub fn register_native_class(
             methods: inst_map,
             superclass: super_addr,
             metaclass: meta_addr,
+            image_path: None,
         },
     );
     let ns_meta = reg.ns_object_meta;
@@ -705,6 +775,7 @@ pub fn register_native_class(
             methods: cls_map,
             superclass: super_meta_addr,
             metaclass: ns_meta,
+            image_path: None,
         },
     );
     reg.classes_by_name.insert(name.to_string(), cls_addr);
@@ -778,16 +849,41 @@ pub extern "C" fn class_add_method(
     false
 }
 
+/// Returns the guest image path recorded when `cls` was realized, if any.
+#[must_use]
+pub fn class_image_path(cls: *mut ObjcClass) -> Option<String> {
+    if cls.is_null() {
+        return None;
+    }
+    registry().read().ok().and_then(|reg| {
+        reg.classes
+            .get(&(cls as usize))
+            .and_then(|c| c.image_path.clone())
+    })
+}
+
 /// Realizes Objective-C metadata sections (`__objc_selrefs`, `__objc_classlist`,
 /// `__objc_catlist`) inside a newly mapped & bound guest Mach-O image.
 ///
 /// # Safety
 /// Section virtual addresses must belong to a valid mapped image.
 pub unsafe fn realize_guest_objc_sections(sections: &[(&str, usize, usize)]) {
+    unsafe { realize_guest_objc_sections_with_path(sections, None) };
+}
+
+/// Realizes Objective-C metadata sections and records `image_path` on realized classes
+/// so `NSBundle bundleForClass:` can locate the owning framework or app bundle.
+///
+/// # Safety
+/// Section virtual addresses must belong to a valid mapped image.
+pub unsafe fn realize_guest_objc_sections_with_path(
+    sections: &[(&str, usize, usize)],
+    image_path: Option<&str>,
+) {
     for &(sectname, addr, size) in sections {
         match sectname {
             "__objc_selrefs" => unsafe { realize_selrefs(addr, size) },
-            "__objc_classlist" => unsafe { realize_classlist(addr, size) },
+            "__objc_classlist" => unsafe { realize_classlist(addr, size, image_path) },
             "__objc_catlist" => unsafe { realize_catlist(addr, size) },
             _ => {}
         }
@@ -808,25 +904,63 @@ unsafe fn realize_selrefs(addr: usize, size: usize) {
     }
 }
 
-unsafe fn realize_classlist(addr: usize, size: usize) {
+unsafe fn realize_classlist(addr: usize, size: usize, image_path: Option<&str>) {
     let count = size / 8;
     let ptr = addr as *const *mut ObjcClass;
     for i in 0..count {
         // SAFETY: `addr..addr+size` is mapped `__objc_classlist` pointer array.
         let cls = unsafe { *ptr.add(i) };
         if !cls.is_null() {
-            unsafe { realize_single_guest_class(cls) };
+            unsafe { realize_single_guest_class(cls, image_path) };
         }
     }
 }
 
-pub(crate) unsafe fn realize_single_guest_class(cls: *mut ObjcClass) {
+pub(crate) unsafe fn realize_single_guest_class(cls: *mut ObjcClass, image_path: Option<&str>) {
+    unsafe { realize_single_guest_class_depth(cls, image_path, 0) };
+}
+
+unsafe fn realize_single_guest_class_depth(
+    cls: *mut ObjcClass,
+    image_path: Option<&str>,
+    depth: usize,
+) {
+    if cls.is_null() || depth > 16 {
+        return;
+    }
     // SAFETY: Caller passes valid guest `objc_class` pointer from `__objc_classlist`.
     let cls_ref = unsafe { &mut *cls };
     let ro_ptr = (cls_ref.bits & FAST_DATA_MASK) as *const ClassRo;
     if ro_ptr.is_null() {
         return;
     }
+    let cls_addr = cls as usize;
+    let super_addr = if cls_ref.superclass.is_null() {
+        0
+    } else {
+        cls_ref.superclass as usize
+    };
+
+    // Ensure guest superclass is realized first so non-fragile ivar sliding gets its true size.
+    if super_addr != 0 {
+        let super_known = registry()
+            .read()
+            .ok()
+            .is_some_and(|reg| reg.classes.contains_key(&super_addr));
+        if !super_known {
+            let super_ro = unsafe { (*(super_addr as *const ObjcClass)).bits & FAST_DATA_MASK };
+            if super_ro != 0 {
+                unsafe {
+                    realize_single_guest_class_depth(
+                        super_addr as *mut ObjcClass,
+                        image_path,
+                        depth + 1,
+                    )
+                };
+            }
+        }
+    }
+
     // SAFETY: `ro_ptr` points to guest `class_ro_t`.
     let ro = unsafe { &*ro_ptr };
     let name = if ro.name.is_null() {
@@ -837,24 +971,6 @@ pub(crate) unsafe fn realize_single_guest_class(cls: *mut ObjcClass) {
             .to_string_lossy()
             .into_owned()
     };
-
-    // Realize ivar offsets if non-zero layout.
-    if !ro.ivars.is_null() {
-        // SAFETY: `ro.ivars` is valid guest `ivar_list_t`.
-        let ivars = unsafe { &*ro.ivars };
-        let base_ivars = unsafe { (ro.ivars.cast::<u8>()).add(std::mem::size_of::<IvarList>()) };
-        for i in 0..(ivars.count as usize) {
-            let entry_ptr = unsafe {
-                base_ivars
-                    .add(i * ivars.entsize as usize)
-                    .cast::<IvarEntry>()
-            };
-            let entry = unsafe { &*entry_ptr };
-            if !entry.offset.is_null() && unsafe { *entry.offset } == 0 {
-                // Keep compiler-assigned offset or minimum header offset.
-            }
-        }
-    }
 
     let inst_methods = unsafe { extract_guest_methods(ro.base_methods) };
     let mut cls_methods = Vec::new();
@@ -871,12 +987,61 @@ pub(crate) unsafe fn realize_single_guest_class(cls: *mut ObjcClass) {
     let Ok(mut reg) = registry().write() else {
         return;
     };
-    let super_addr = if cls_ref.superclass.is_null() {
-        0
-    } else {
-        cls_ref.superclass as usize
-    };
     let meta_addr = meta as usize;
+
+    // Non-fragile ivar sliding (matching Apple objc4 `reconcileInstanceVariables`).
+    let super_inst_size = if super_addr != 0 {
+        reg.classes
+            .get(&super_addr)
+            .map(|c| c.instance_size)
+            .unwrap_or(std::mem::size_of::<ObjcObject>())
+    } else {
+        0
+    };
+    let ro_start = ro.instance_start as usize;
+    let mut final_inst_size = (ro.instance_size as usize).max(super_inst_size);
+    if !reg.slid_classes.contains(&cls_addr) {
+        if super_inst_size > ro_start {
+            let mut slide = super_inst_size - ro_start;
+            if !ro.ivars.is_null() {
+                // SAFETY: `ro.ivars` is valid guest `ivar_list_t`.
+                let ivars = unsafe { &*ro.ivars };
+                let base_ivars =
+                    unsafe { ro.ivars.cast::<u8>().add(std::mem::size_of::<IvarList>()) };
+                let mut max_align = 1usize;
+                for i in 0..(ivars.count as usize) {
+                    let entry = unsafe {
+                        &*base_ivars
+                            .add(i * ivars.entsize as usize)
+                            .cast::<IvarEntry>()
+                    };
+                    let align_pow = (entry.alignment_raw & 0xff).min(6);
+                    max_align = max_align.max(1usize << align_pow);
+                }
+                let misaligned = (ro_start + slide) & (max_align - 1);
+                if misaligned != 0 {
+                    slide += max_align - misaligned;
+                }
+                for i in 0..(ivars.count as usize) {
+                    let entry = unsafe {
+                        &*base_ivars
+                            .add(i * ivars.entsize as usize)
+                            .cast::<IvarEntry>()
+                    };
+                    if !entry.offset.is_null() {
+                        unsafe {
+                            *entry.offset = (*entry.offset).wrapping_add(slide as u32);
+                        }
+                    }
+                }
+            }
+            final_inst_size =
+                final_inst_size.max((ro.instance_size as usize).saturating_add(slide));
+        }
+        reg.slid_classes.insert(cls_addr);
+    } else if let Some(prev) = reg.classes.get(&cls_addr) {
+        final_inst_size = final_inst_size.max(prev.instance_size);
+    }
 
     let mut inst_map = HashMap::new();
     for (m_name, imp) in inst_methods {
@@ -889,15 +1054,16 @@ pub(crate) unsafe fn realize_single_guest_class(cls: *mut ObjcClass) {
         meta_map.insert(sel, imp);
     }
 
-    let cls_addr = cls as usize;
+    let img_owned = image_path.map(str::to_string);
     reg.classes.insert(
         cls_addr,
         ClassMeta {
             name: name.clone(),
-            instance_size: ro.instance_size as usize,
+            instance_size: final_inst_size,
             methods: inst_map,
             superclass: super_addr,
             metaclass: meta_addr,
+            image_path: img_owned.clone(),
         },
     );
     if meta_addr != 0 {
@@ -918,6 +1084,7 @@ pub(crate) unsafe fn realize_single_guest_class(cls: *mut ObjcClass) {
                 methods: meta_map,
                 superclass: super_meta,
                 metaclass: ns_meta,
+                image_path: img_owned,
             },
         );
     }
@@ -1016,6 +1183,26 @@ unsafe fn extract_guest_methods(list_ptr: *const MethodList) -> Vec<(String, Imp
     out
 }
 
+/// Real IMP of `-[FlutterEngine initWithName:project:allowHeadlessExecution:]`,
+/// captured on first lookup so we can force `allowHeadlessExecution:YES`.
+static FLUTTER_ENGINE_INIT_IMP: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" fn flutter_engine_init_allow_headless(
+    this: Id,
+    cmd: Sel,
+    name: Id,
+    project: Id,
+    _allow_headless: bool,
+) -> Id {
+    let real = FLUTTER_ENGINE_INIT_IMP.load(Ordering::Acquire);
+    if real == 0 {
+        return ptr::null_mut();
+    }
+    // SAFETY: `real` is the exact guest IMP for this selector.
+    let f: extern "C" fn(Id, Sel, Id, Id, bool) -> Id = unsafe { std::mem::transmute(real) };
+    f(this, cmd, name, project, true)
+}
+
 /// Called from `unloved_objc_msgSend` (`global_asm!`) to resolve `(self, _cmd) -> IMP`.
 #[unsafe(no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -1023,11 +1210,35 @@ pub extern "C" fn unloved_objc_resolve_imp(receiver: Id, sel: Sel) -> usize {
     if receiver.is_null() || sel.is_null() {
         return 0;
     }
+    static TRACE_OBJC: OnceLock<bool> = OnceLock::new();
+    let trace = *TRACE_OBJC.get_or_init(|| std::env::var_os("UNLOVED_TRACE_OBJC").is_some());
     let cls = object_get_class(receiver) as usize;
     let Ok(reg) = registry().read() else {
         return 0;
     };
     if let Some(imp) = reg.lookup_imp(cls, sel as usize) {
+        let sel_name = unsafe { CStr::from_ptr(sel) }.to_string_lossy();
+        let cls_name = reg
+            .classes
+            .get(&cls)
+            .map(|c| c.name.as_str())
+            .unwrap_or("<unknown>");
+        if cls_name == "FlutterEngine" && sel_name == "initWithName:project:allowHeadlessExecution:" {
+            FLUTTER_ENGINE_INIT_IMP.store(imp, Ordering::Release);
+            if trace {
+                eprintln!("[OBJC] [{cls_name} {sel_name}] forcing allowHeadlessExecution=YES");
+            }
+            return flutter_engine_init_allow_headless as *const () as usize;
+        }
+        if trace {
+            let sel_name = unsafe { CStr::from_ptr(sel) }.to_string_lossy();
+            let cls_name = reg
+                .classes
+                .get(&cls)
+                .map(|c| c.name.as_str())
+                .unwrap_or("<unknown>");
+            eprintln!("[OBJC] [{cls_name} {sel_name}] self={receiver:?} cls={cls:#x} -> {imp:#x}");
+        }
         return imp;
     }
     // SAFETY: `sel` is a valid C string if registered, or falls back safely.
@@ -1037,7 +1248,16 @@ pub extern "C" fn unloved_objc_resolve_imp(receiver: Id, sel: Sel) -> usize {
         .get(&cls)
         .map(|c| c.name.as_str())
         .unwrap_or("<unknown>");
-    tracing::warn!("Unrecognized Objective-C selector [{cls_name} {sel_name}]");
+    if cls_name == "<unknown>" && sel_name == "copy" {
+        return nsobject_copy as *const () as usize;
+    }
+    if cls_name == "<unknown>" {
+        tracing::warn!(
+            "Unrecognized Objective-C selector [{cls_name} {sel_name}] (self={receiver:?}, cls={cls:#x})"
+        );
+    } else {
+        tracing::warn!("Unrecognized Objective-C selector [{cls_name} {sel_name}]");
+    }
     0
 }
 
@@ -1155,6 +1375,9 @@ pub fn resolve_objc_symbol(symbol_name: &str) -> Option<usize> {
         "objc_autoreleaseReturnValue" => objc_autorelease_return_value as *const () as usize,
         "objc_retainAutoreleasedReturnValue" => {
             objc_retain_autoreleased_return_value as *const () as usize
+        }
+        "objc_retainAutoreleaseReturnValue" => {
+            objc_retain_autorelease_return_value as *const () as usize
         }
         "objc_storeStrong" => objc_store_strong as *const () as usize,
         "objc_autoreleasePoolPush" => objc_autorelease_pool_push as *const () as usize,

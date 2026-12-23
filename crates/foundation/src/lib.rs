@@ -212,9 +212,92 @@ extern "C" fn nsarray_add_object(this: Id, _cmd: Sel, obj: Id) {
     cf_array_append_value(this.cast(), obj.cast());
 }
 
+extern "C" fn nsarray_next_object(this: Id, _cmd: Sel) -> Id {
+    static NEXT_STATE: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
+        std::sync::OnceLock::new();
+    let store = NEXT_STATE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = store.lock().unwrap();
+    let cur = guard.entry(this as usize).or_insert(0);
+    let total = nsarray_count(this, ptr::null());
+    if *cur >= total {
+        return ptr::null_mut();
+    }
+    let item = nsarray_object_at_index(this, ptr::null(), *cur);
+    *cur += 1;
+    item
+}
+
+extern "C" fn nsarray_object_enumerator(this: Id, _cmd: Sel) -> Id {
+    let count = nsarray_count(this, ptr::null());
+    if count == 0 {
+        return unsafe { cf_array_create(ptr::null(), ptr::null(), 0, ptr::null()) }
+            .cast_mut()
+            .cast();
+    }
+    let values: Vec<*const std::ffi::c_void> = (0..count)
+        .map(|i| nsarray_object_at_index(this, ptr::null(), i) as *const std::ffi::c_void)
+        .collect();
+    unsafe { cf_array_create(ptr::null(), values.as_ptr(), count as isize, ptr::null()) }
+        .cast_mut()
+        .cast()
+}
+
+#[repr(C)]
+struct NSFastEnumerationState {
+    state: usize,
+    items_ptr: *mut Id,
+    mutations_ptr: *const usize,
+    extra: [usize; 5],
+}
+
+static FAST_ENUM_MUTATION_SENTINEL: usize = 0;
+
+extern "C" fn nsarray_count_by_enumerating(
+    this: Id,
+    _cmd: Sel,
+    state: *mut NSFastEnumerationState,
+    buffer: *mut Id,
+    len: usize,
+) -> usize {
+    if state.is_null() || buffer.is_null() || len == 0 {
+        return 0;
+    }
+    let total = nsarray_count(this, ptr::null());
+    // SAFETY: Caller passes a valid state struct and buffer of `len` Id slots.
+    let st = unsafe { &mut *state };
+    if st.state >= total {
+        return 0;
+    }
+    let n = (total - st.state).min(len);
+    for i in 0..n {
+        // SAFETY: buffer has at least `len` slots.
+        unsafe {
+            *buffer.add(i) = nsarray_object_at_index(this, ptr::null(), st.state + i);
+        }
+    }
+    st.state += n;
+    st.items_ptr = buffer;
+    st.mutations_ptr = &raw const FAST_ENUM_MUTATION_SENTINEL;
+    n
+}
+
+extern "C" fn nsarray_init_with_capacity(_this: Id, _cmd: Sel, _cap: usize) -> Id {
+    cf_array_create_mutable(ptr::null(), 0, ptr::null()).cast()
+}
+
 fn register_nsarray() {
     let inst: &[(&str, usize)] = &[
+        ("initWithCapacity:", nsarray_init_with_capacity as *const () as usize),
+        (
+            "countByEnumeratingWithState:objects:count:",
+            nsarray_count_by_enumerating as *const () as usize,
+        ),
         ("count", nsarray_count as *const () as usize),
+        ("nextObject", nsarray_next_object as *const () as usize),
+        (
+            "objectEnumerator",
+            nsarray_object_enumerator as *const () as usize,
+        ),
         (
             "objectAtIndex:",
             nsarray_object_at_index as *const () as usize,
@@ -259,6 +342,33 @@ extern "C" fn nsdict_set_object_for_key(this: Id, _cmd: Sel, obj: Id, key: Id) {
     cf_dictionary_set_value(this.cast(), key.cast(), obj.cast());
 }
 
+extern "C" fn nsdict_remove_object_for_key(this: Id, _cmd: Sel, key: Id) {
+    unloved_corefoundation::cf_dictionary_remove_value(this.cast(), key.cast());
+}
+
+extern "C" fn nsdict_remove_all_objects(this: Id, _cmd: Sel) {
+    unloved_corefoundation::cf_dictionary_remove_all_values(this.cast());
+}
+
+extern "C" fn nsdict_all_keys(this: Id, _cmd: Sel) -> Id {
+    let mut keys: Vec<*const std::ffi::c_void> = Vec::new();
+    if let Some(unloved_corefoundation::CfPayload::Dictionary(map)) =
+        unsafe { unloved_corefoundation::cf_payload_ref(this.cast()) }
+    {
+        let strs: Vec<Id> = map
+            .keys()
+            .map(|k| cfstring_from_str(k).cast_mut().cast())
+            .collect();
+        for s in &strs {
+            keys.push((*s).cast());
+        }
+        std::mem::forget(strs);
+    }
+    unsafe { cf_array_create(ptr::null(), keys.as_ptr(), keys.len() as isize, ptr::null()) }
+        .cast_mut()
+        .cast()
+}
+
 extern "C" fn nsdict_with_objects_for_keys_count(
     _cls: Id,
     _cmd: Sel,
@@ -291,6 +401,19 @@ fn register_nsdictionary() {
             "setObject:forKey:",
             nsdict_set_object_for_key as *const () as usize,
         ),
+        (
+            "setObject:forKeyedSubscript:",
+            nsdict_set_object_for_key as *const () as usize,
+        ),
+        (
+            "removeObjectForKey:",
+            nsdict_remove_object_for_key as *const () as usize,
+        ),
+        (
+            "removeAllObjects",
+            nsdict_remove_all_objects as *const () as usize,
+        ),
+        ("allKeys", nsdict_all_keys as *const () as usize),
         ("retain", cf_retain_imp as *const () as usize),
         ("release", cf_release_imp as *const () as usize),
     ];
@@ -368,16 +491,22 @@ extern "C" fn nsnumber_with_uint(_cls: Id, _cmd: Sel, v: u32) -> Id {
 }
 
 extern "C" fn nsnumber_with_bool(_cls: Id, _cmd: Sel, v: bool) -> Id {
-    let n: i8 = i8::from(v);
-    unsafe { unloved_corefoundation::cf_number_create(ptr::null(), 1, (&raw const n).cast()) }
-        .cast_mut()
-        .cast()
+    // JSON consumers (Flutter's PlatformDispatcher locale settings) require a real
+    // boolean, so route through the kCFBooleanTrue/False singletons.
+    unloved_corefoundation::bool_singleton(v).cast_mut().cast()
 }
 
 extern "C" fn nsnumber_with_double(_cls: Id, _cmd: Sel, v: f64) -> Id {
     unsafe { unloved_corefoundation::cf_number_create(ptr::null(), 13, (&raw const v).cast()) }
         .cast_mut()
         .cast()
+}
+
+extern "C" fn nsnumber_bool_value(this: Id, _cmd: Sel) -> i32 {
+    match unsafe { unloved_corefoundation::cf_payload_ref(this.cast()) } {
+        Some(unloved_corefoundation::CfPayload::Boolean(b)) => i32::from(*b),
+        _ => nsnumber_int_value(this, ptr::null()),
+    }
 }
 
 extern "C" fn nsnumber_int_value(this: Id, _cmd: Sel) -> i32 {
@@ -410,7 +539,7 @@ fn register_nsnumber() {
             nsnumber_integer_value as *const () as usize,
         ),
         ("longValue", nsnumber_integer_value as *const () as usize),
-        ("boolValue", nsnumber_int_value as *const () as usize),
+        ("boolValue", nsnumber_bool_value as *const () as usize),
         ("retain", cf_retain_imp as *const () as usize),
         ("release", cf_release_imp as *const () as usize),
     ];
@@ -419,6 +548,30 @@ fn register_nsnumber() {
         (
             "numberWithUnsignedInt:",
             nsnumber_with_uint as *const () as usize,
+        ),
+        (
+            "numberWithUnsignedShort:",
+            nsnumber_with_uint as *const () as usize,
+        ),
+        (
+            "numberWithUnsignedLongLong:",
+            nsnumber_with_integer as *const () as usize,
+        ),
+        (
+            "numberWithUnsignedChar:",
+            nsnumber_with_uint as *const () as usize,
+        ),
+        (
+            "numberWithShort:",
+            nsnumber_with_int as *const () as usize,
+        ),
+        (
+            "numberWithChar:",
+            nsnumber_with_int as *const () as usize,
+        ),
+        (
+            "numberWithFloat:",
+            nsnumber_with_double as *const () as usize,
         ),
         (
             "numberWithInteger:",
@@ -516,6 +669,49 @@ extern "C" fn nsbundle_object_for_info_key(this: Id, _cmd: Sel, key: Id) -> Id {
     ptr::null_mut()
 }
 
+extern "C" fn nsbundle_bundle_url(this: Id, _cmd: Sel) -> Id {
+    let path = nsbundle_bundle_path(this, ptr::null());
+    let Some(s) = cfstring_to_rust(path.cast()) else {
+        return ptr::null_mut();
+    };
+    unloved_corefoundation::cf_url_create_with_file_system_path(
+        ptr::null(),
+        cfstring_from_str(&s),
+        0,
+        0,
+    )
+    .cast_mut()
+    .cast()
+}
+
+extern "C" fn nsbundle_private_frameworks_url(this: Id, _cmd: Sel) -> Id {
+    let path = nsbundle_bundle_path(this, ptr::null());
+    let Some(s) = cfstring_to_rust(path.cast()) else {
+        return ptr::null_mut();
+    };
+    let fw = std::path::Path::new(&s).join("Contents/Frameworks");
+    unloved_corefoundation::cf_url_create_with_file_system_path(
+        ptr::null(),
+        cfstring_from_str(&fw.to_string_lossy()),
+        0,
+        0,
+    )
+    .cast_mut()
+    .cast()
+}
+
+extern "C" fn nsbundle_load(_this: Id, _cmd: Sel) -> bool {
+    true
+}
+
+extern "C" fn nsbundle_is_loaded(_this: Id, _cmd: Sel) -> bool {
+    true
+}
+
+extern "C" fn nsbundle_with_identifier(_cls: Id, _cmd: Sel, _identifier: Id) -> Id {
+    nsbundle_main(ptr::null_mut(), ptr::null())
+}
+
 fn register_nsbundle() {
     register_native_class(
         "NSBundle",
@@ -523,12 +719,25 @@ fn register_nsbundle() {
         64,
         &[
             ("bundlePath", nsbundle_bundle_path as *const () as usize),
+            ("bundleURL", nsbundle_bundle_url as *const () as usize),
+            (
+                "privateFrameworksURL",
+                nsbundle_private_frameworks_url as *const () as usize,
+            ),
+            ("load", nsbundle_load as *const () as usize),
+            ("isLoaded", nsbundle_is_loaded as *const () as usize),
             (
                 "objectForInfoDictionaryKey:",
                 nsbundle_object_for_info_key as *const () as usize,
             ),
         ],
-        &[("mainBundle", nsbundle_main as *const () as usize)],
+        &[
+            ("mainBundle", nsbundle_main as *const () as usize),
+            (
+                "bundleWithIdentifier:",
+                nsbundle_with_identifier as *const () as usize,
+            ),
+        ],
     );
 }
 
@@ -546,6 +755,17 @@ extern "C" fn nsprocessinfo_os_ver(_this: Id, _cmd: Sel) -> Id {
     cfstring_from_str("macOS 14.0 (Unloved Linux)")
         .cast_mut()
         .cast()
+}
+
+extern "C" fn nsprocessinfo_arguments(_this: Id, _cmd: Sel) -> Id {
+    static ARGS: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *ARGS.get_or_init(|| {
+        let args: Vec<*const std::ffi::c_void> = std::env::args()
+            .map(|a| cfstring_from_str(&a))
+            .collect();
+        (unsafe { cf_array_create(ptr::null(), args.as_ptr(), args.len() as isize, ptr::null()) })
+            as usize
+    }) as Id
 }
 
 fn register_nsprocessinfo() {
@@ -566,6 +786,7 @@ fn register_nsprocessinfo() {
                 "operatingSystemVersionString",
                 nsprocessinfo_os_ver as *const () as usize,
             ),
+            ("arguments", nsprocessinfo_arguments as *const () as usize),
         ],
         &[(
             "processInfo",
@@ -585,15 +806,50 @@ extern "C" fn nsfm_file_exists_at_path(_this: Id, _cmd: Sel, path: Id) -> bool {
     std::path::Path::new(&p).exists()
 }
 
+extern "C" fn nsfm_urls_for_directory(_this: Id, _cmd: Sel, directory: usize, _domains: usize) -> Id {
+    // Darwin NSSearchPathDirectory: NSApplicationSupportDirectory = 14,
+    // NSCachesDirectory = 13, NSDocumentDirectory = 9, NSTemporaryDirectory = 36.
+    let base = match directory {
+        13 => std::env::var_os("XDG_CACHE_HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")).unwrap_or_else(std::env::temp_dir)),
+        14 => std::env::var_os("XDG_DATA_HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| std::env::var_os("HOME").map(|h| std::path::PathBuf::from(h).join(".local/share")).unwrap_or_else(std::env::temp_dir)),
+        9 => std::env::var_os("HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir),
+        _ => std::env::temp_dir(),
+    };
+    let dir = base.join("LocalSend");
+    let _ = std::fs::create_dir_all(&dir);
+    let url = unloved_corefoundation::cf_url_create_with_file_system_path(
+        ptr::null(),
+        cfstring_from_str(&dir.to_string_lossy()),
+        0,
+        0,
+    );
+    let items: [*const std::ffi::c_void; 1] = [url];
+    unsafe { cf_array_create(ptr::null(), items.as_ptr(), 1, ptr::null()) }
+        .cast_mut()
+        .cast()
+}
+
 fn register_nsfilemanager() {
     register_native_class(
         "NSFileManager",
         Some("NSObject"),
         std::mem::size_of::<ObjcObject>(),
-        &[(
-            "fileExistsAtPath:",
-            nsfm_file_exists_at_path as *const () as usize,
-        )],
+        &[
+            (
+                "fileExistsAtPath:",
+                nsfm_file_exists_at_path as *const () as usize,
+            ),
+            (
+                "URLsForDirectory:inDomains:",
+                nsfm_urls_for_directory as *const () as usize,
+            ),
+        ],
         &[("defaultManager", nsfm_default as *const () as usize)],
     );
 }

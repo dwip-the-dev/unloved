@@ -7,12 +7,14 @@
 
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
-use std::collections::HashMap;
+pub mod runloop;
+
+use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_int, c_void, CStr, CString};
 use std::path::PathBuf;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Mutex, OnceLock, RwLock};
 
 use thiserror::Error;
 use unloved_darwin::dispatch::drain_main_dispatch_queue;
@@ -162,20 +164,45 @@ struct CfClassTable {
     bundle_cls: usize,
 }
 
+fn cf_box_registry() -> &'static RwLock<HashSet<usize>> {
+    static REG: OnceLock<RwLock<HashSet<usize>>> = OnceLock::new();
+    REG.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+#[inline]
+pub fn is_cf_object(cf: CFTypeRef) -> bool {
+    is_constant_cfstring(cf) || is_cf_box(cf)
+}
+
+#[inline]
+fn is_cf_box(cf: CFTypeRef) -> bool {
+    if cf.is_null() {
+        return false;
+    }
+    cf_box_registry()
+        .read()
+        .map(|s| s.contains(&(cf as usize)))
+        .unwrap_or(false)
+}
+
 fn alloc_cf(isa: usize, type_id: CFTypeID, payload: CfPayload) -> CFTypeRef {
-    Box::into_raw(Box::new(CfBox {
+    let ptr = Box::into_raw(Box::new(CfBox {
         isa: isa as *mut ObjcClass,
         type_id,
         refcount: AtomicUsize::new(1),
         payload,
     }))
-    .cast()
+    .cast();
+    if let Ok(mut reg) = cf_box_registry().write() {
+        reg.insert(ptr as usize);
+    }
+    ptr
 }
 
 /// Checks if `obj` is an Apple `__DATA,__cfstring` literal (`isa == &CF_CONSTANT_STRING_CLASS_REF`).
 #[inline]
 fn is_constant_cfstring(obj: CFTypeRef) -> bool {
-    if obj.is_null() {
+    if obj.is_null() || runloop::is_runloop_handle(obj) {
         return false;
     }
     // SAFETY: Caller passes valid CF object pointer; first word is `isa`.
@@ -206,7 +233,10 @@ pub fn cfstring_to_rust(cf: CFStringRef) -> Option<String> {
         let bytes = unsafe { std::slice::from_raw_parts(cs.data.cast::<u8>(), cs.length) };
         return Some(String::from_utf8_lossy(bytes).into_owned());
     }
-    // SAFETY: Non-constant CF object allocated by `alloc_cf`.
+    if !is_cf_box(cf) {
+        return None;
+    }
+    // SAFETY: Non-constant CF object registered in `cf_box_registry`.
     let boxed = unsafe { &*cf.cast::<CfBox>() };
     match &boxed.payload {
         CfPayload::String(s) => Some(s.clone()),
@@ -229,7 +259,7 @@ pub fn cfstring_from_str(s: &str) -> CFStringRef {
 /// # Safety
 /// `cf` must be a valid heap-allocated `CfBox`.
 pub unsafe fn cf_payload_ref<'a>(cf: CFTypeRef) -> Option<&'a CfPayload> {
-    if cf.is_null() || is_constant_cfstring(cf) {
+    if cf.is_null() || is_constant_cfstring(cf) || !is_cf_box(cf) {
         return None;
     }
     // SAFETY: Caller guarantees `cf` is a live `CfBox`.
@@ -241,7 +271,7 @@ pub unsafe fn cf_payload_ref<'a>(cf: CFTypeRef) -> Option<&'a CfPayload> {
 /// # Safety
 /// `cf` must be a valid heap-allocated mutable `CfBox` with no aliasing references.
 pub unsafe fn cf_payload_mut<'a>(cf: *mut c_void) -> Option<&'a mut CfPayload> {
-    if cf.is_null() || is_constant_cfstring(cf.cast_const()) {
+    if cf.is_null() || is_constant_cfstring(cf.cast_const()) || !is_cf_box(cf.cast_const()) {
         return None;
     }
     // SAFETY: Caller guarantees `cf` is a valid exclusive `CfBox` pointer.
@@ -251,7 +281,11 @@ pub unsafe fn cf_payload_mut<'a>(cf: *mut c_void) -> Option<&'a mut CfPayload> {
 // ---- CFType ----
 
 pub extern "C" fn cf_retain(cf: CFTypeRef) -> CFTypeRef {
-    if cf.is_null() || is_constant_cfstring(cf) {
+    if cf.is_null() || is_constant_cfstring(cf) || runloop::is_runloop_handle(cf) {
+        return cf;
+    }
+    if !is_cf_box(cf) {
+        unloved_objc::objc_retain(cf.cast_mut().cast());
         return cf;
     }
     // SAFETY: Valid `CfBox`.
@@ -264,7 +298,11 @@ pub extern "C" fn cf_retain(cf: CFTypeRef) -> CFTypeRef {
 }
 
 pub extern "C" fn cf_release(cf: CFTypeRef) {
-    if cf.is_null() || is_constant_cfstring(cf) {
+    if cf.is_null() || is_constant_cfstring(cf) || runloop::is_runloop_handle(cf) {
+        return;
+    }
+    if !is_cf_box(cf) {
+        unloved_objc::objc_release(cf.cast_mut().cast());
         return;
     }
     // SAFETY: Valid `CfBox`.
@@ -274,6 +312,9 @@ pub extern "C" fn cf_release(cf: CFTypeRef) {
             .fetch_sub(1, Ordering::AcqRel)
     };
     if prev <= 1 {
+        if let Ok(mut reg) = cf_box_registry().write() {
+            reg.remove(&(cf as usize));
+        }
         // SAFETY: Last reference dropped; free `CfBox`.
         unsafe { drop(Box::from_raw(cf.cast::<CfBox>().cast_mut())) };
     }
@@ -285,6 +326,12 @@ pub extern "C" fn cf_get_type_id(cf: CFTypeRef) -> CFTypeID {
     }
     if is_constant_cfstring(cf) {
         return CF_TYPE_STRING;
+    }
+    if runloop::is_runloop_handle(cf) {
+        return runloop::runloop_handle_type_id(cf);
+    }
+    if !is_cf_box(cf) {
+        return 0;
     }
     // SAFETY: Valid `CfBox`.
     unsafe { (*cf.cast::<CfBox>()).type_id }
@@ -376,7 +423,7 @@ pub extern "C" fn cf_string_get_c_string_ptr(
 
 // ---- CFBoolean & CFNumber ----
 
-fn bool_singleton(val: bool) -> CFBooleanRef {
+pub fn bool_singleton(val: bool) -> CFBooleanRef {
     static TRUE_OBJ: OnceLock<usize> = OnceLock::new();
     static FALSE_OBJ: OnceLock<usize> = OnceLock::new();
     let cell = if val { &TRUE_OBJ } else { &FALSE_OBJ };
@@ -410,16 +457,18 @@ pub unsafe extern "C" fn cf_number_create(
     if value_ptr.is_null() {
         return ptr::null();
     }
-    // kCFNumberSInt32Type=3, SInt64Type=4, Float32Type=5, Float64Type=6, IntType=9
+    // Darwin CFNumberType: SInt8=1, SInt16=2, SInt32=3, SInt64=4, Float32=5, Float64=6,
+    // Char=7, Short=8, Int=9 (32-bit!), Long=10, LongLong=11, Float=12, Double=13,
+    // CFIndex=14, NSInteger=15, CGFloat=16.
     let payload = unsafe {
         match the_type {
-            1 | 7 => CfPayload::NumberI64(i64::from(*value_ptr.cast::<i8>())),
-            2 | 8 => CfPayload::NumberI64(i64::from(*value_ptr.cast::<i16>())),
-            3 => CfPayload::NumberI64(i64::from(*value_ptr.cast::<i32>())),
-            4 | 9 | 10 | 11 | 14 | 15 => CfPayload::NumberI64(*value_ptr.cast::<i64>()),
-            5 | 12 => CfPayload::NumberF64(f64::from(*value_ptr.cast::<f32>())),
-            6 | 13 | 16 => CfPayload::NumberF64(*value_ptr.cast::<f64>()),
-            _ => CfPayload::NumberI64(*value_ptr.cast::<i64>()),
+            1 | 7 => CfPayload::NumberI64(i64::from(value_ptr.cast::<i8>().read_unaligned())),
+            2 | 8 => CfPayload::NumberI64(i64::from(value_ptr.cast::<i16>().read_unaligned())),
+            3 | 9 => CfPayload::NumberI64(i64::from(value_ptr.cast::<i32>().read_unaligned())),
+            4 | 10 | 11 | 14 | 15 => CfPayload::NumberI64(value_ptr.cast::<i64>().read_unaligned()),
+            5 | 12 => CfPayload::NumberF64(f64::from(value_ptr.cast::<f32>().read_unaligned())),
+            6 | 13 | 16 => CfPayload::NumberF64(value_ptr.cast::<f64>().read_unaligned()),
+            _ => CfPayload::NumberI64(value_ptr.cast::<i64>().read_unaligned()),
         }
     };
     alloc_cf(cf_classes().number_cls, CF_TYPE_NUMBER, payload)
@@ -445,12 +494,12 @@ pub unsafe extern "C" fn cf_number_get_value(
     };
     unsafe {
         match the_type {
-            1 | 7 => *value_ptr.cast::<i8>() = ival as i8,
-            2 | 8 => *value_ptr.cast::<i16>() = ival as i16,
-            3 => *value_ptr.cast::<i32>() = ival as i32,
-            5 | 12 => *value_ptr.cast::<f32>() = fval as f32,
-            6 | 13 | 16 => *value_ptr.cast::<f64>() = fval,
-            _ => *value_ptr.cast::<i64>() = ival,
+            1 | 7 => value_ptr.cast::<i8>().write_unaligned(ival as i8),
+            2 | 8 => value_ptr.cast::<i16>().write_unaligned(ival as i16),
+            3 | 9 => value_ptr.cast::<i32>().write_unaligned(ival as i32),
+            5 | 12 => value_ptr.cast::<f32>().write_unaligned(fval as f32),
+            6 | 13 | 16 => value_ptr.cast::<f64>().write_unaligned(fval),
+            _ => value_ptr.cast::<i64>().write_unaligned(ival),
         }
     }
     1
@@ -517,9 +566,8 @@ pub extern "C" fn cf_array_append_value(array: CFMutableArrayRef, value: *const 
     if array.is_null() {
         return;
     }
-    // SAFETY: Valid mutable `CfBox`.
-    let boxed = unsafe { &mut *array.cast::<CfBox>() };
-    if let CfPayload::Array(v) = &mut boxed.payload {
+    // SAFETY: Guarded by `is_cf_box` via `cf_payload_mut`.
+    if let Some(CfPayload::Array(v)) = unsafe { cf_payload_mut(array) } {
         cf_retain(value);
         v.push(value as usize);
     }
@@ -541,6 +589,27 @@ pub extern "C" fn cf_dictionary_create_mutable(
     .cast_mut()
 }
 
+/// Produces a stable lookup key for `CFDictionary` supporting strings, numbers,
+/// booleans, URLs, and arbitrary pointer-identity keys (`NSObject`, `NSValue`, `Class`).
+fn cf_dict_key_string(key: CFTypeRef) -> Option<String> {
+    if key.is_null() {
+        return None;
+    }
+    if let Some(s) = cfstring_to_rust(key) {
+        return Some(s);
+    }
+    if let Some(payload) = unsafe { cf_payload_ref(key) } {
+        return match payload {
+            CfPayload::NumberI64(v) => Some(format!("__num_i:{v}")),
+            CfPayload::NumberF64(v) => Some(format!("__num_f:{}", v.to_bits())),
+            CfPayload::Boolean(b) => Some(format!("__bool:{b}")),
+            CfPayload::Url(u) => Some(format!("__url:{u}")),
+            _ => Some(format!("__ptr:{:#x}", key as usize)),
+        };
+    }
+    Some(format!("__ptr:{:#x}", key as usize))
+}
+
 /// # Safety
 /// `keys` and `values` must be readable for `num_values` pointers if `num_values > 0`.
 pub unsafe extern "C" fn cf_dictionary_create(
@@ -556,7 +625,7 @@ pub unsafe extern "C" fn cf_dictionary_create(
         let ks = unsafe { std::slice::from_raw_parts(keys, num_values as usize) };
         let vs = unsafe { std::slice::from_raw_parts(values, num_values as usize) };
         for i in 0..(num_values as usize) {
-            if let Some(kstr) = cfstring_to_rust(ks[i]) {
+            if let Some(kstr) = cf_dict_key_string(ks[i]) {
                 cf_retain(vs[i]);
                 map.insert(kstr, vs[i] as usize);
             }
@@ -584,7 +653,7 @@ pub extern "C" fn cf_dictionary_get_value(dict: CFDictionaryRef, key: CFTypeRef)
     if dict.is_null() || key.is_null() {
         return ptr::null();
     }
-    let Some(kstr) = cfstring_to_rust(key) else {
+    let Some(kstr) = cf_dict_key_string(key) else {
         return ptr::null();
     };
     // SAFETY: Valid `CfBox`.
@@ -602,14 +671,50 @@ pub extern "C" fn cf_dictionary_set_value(
     if dict.is_null() || key.is_null() {
         return;
     }
-    let Some(kstr) = cfstring_to_rust(key) else {
+    let Some(kstr) = cf_dict_key_string(key) else {
         return;
     };
-    // SAFETY: Valid mutable `CfBox`.
-    let boxed = unsafe { &mut *dict.cast::<CfBox>() };
-    if let CfPayload::Dictionary(m) = &mut boxed.payload {
+    // SAFETY: Guarded by `is_cf_box` via `cf_payload_mut`.
+    if let Some(CfPayload::Dictionary(m)) = unsafe { cf_payload_mut(dict) } {
         cf_retain(value);
-        m.insert(kstr, value as usize);
+        let prev = m.insert(kstr, value as usize);
+        if let Some(old_val) = prev {
+            if old_val != 0 && old_val != value as usize {
+                cf_release(old_val as CFTypeRef);
+            }
+        }
+    }
+}
+
+pub extern "C" fn cf_dictionary_remove_value(dict: CFMutableDictionaryRef, key: CFTypeRef) {
+    if dict.is_null() || key.is_null() {
+        return;
+    }
+    let Some(kstr) = cf_dict_key_string(key) else {
+        return;
+    };
+    // SAFETY: Guarded by `is_cf_box` via `cf_payload_mut`.
+    if let Some(CfPayload::Dictionary(m)) = unsafe { cf_payload_mut(dict) } {
+        if let Some(old_val) = m.remove(&kstr) {
+            if old_val != 0 {
+                cf_release(old_val as CFTypeRef);
+            }
+        }
+    }
+}
+
+pub extern "C" fn cf_dictionary_remove_all_values(dict: CFMutableDictionaryRef) {
+    if dict.is_null() {
+        return;
+    }
+    let old_vals: Vec<usize> = match unsafe { cf_payload_mut(dict) } {
+        Some(CfPayload::Dictionary(m)) => m.drain().map(|(_, v)| v).collect(),
+        _ => return,
+    };
+    for v in old_vals {
+        if v != 0 {
+            cf_release(v as CFTypeRef);
+        }
     }
 }
 
@@ -974,13 +1079,6 @@ pub extern "C" fn cf_dictionary_add_value(
     }
 }
 
-pub extern "C" fn cf_dictionary_remove_value(dict: CFMutableDictionaryRef, key: CFTypeRef) {
-    let key_str = cfstring_to_rust(key).unwrap_or_else(|| format!("0x{:x}", key as usize));
-    if let Some(CfPayload::Dictionary(map)) = unsafe { cf_payload_mut(dict) } {
-        map.remove(&key_str);
-    }
-}
-
 /// # Safety
 /// `value` must be null or writable.
 pub unsafe extern "C" fn cf_dictionary_get_value_if_present(
@@ -988,7 +1086,9 @@ pub unsafe extern "C" fn cf_dictionary_get_value_if_present(
     key: CFTypeRef,
     value: *mut *const c_void,
 ) -> u8 {
-    let key_str = cfstring_to_rust(key).unwrap_or_else(|| format!("0x{:x}", key as usize));
+    let Some(key_str) = cf_dict_key_string(key) else {
+        return 0;
+    };
     if let Some(CfPayload::Dictionary(map)) = unsafe { cf_payload_ref(dict) } {
         if let Some(&v) = map.get(&key_str) {
             if !value.is_null() {
@@ -1443,29 +1543,31 @@ pub fn resolve_corefoundation_symbol(symbol_name: &str) -> Option<usize> {
         "CFAttributedStringCreateMutable" => {
             cf_attributed_string_create_mutable as *const () as usize
         }
-        "CFRunLoopGetMain" | "CFRunLoopGetCurrent" => cf_run_loop_get_main as *const () as usize,
+        "CFRunLoopGetMain" => runloop::rl_get_main as *const () as usize,
+        "CFRunLoopGetCurrent" => runloop::rl_get_current as *const () as usize,
         "CFRunLoopCopyCurrentMode" => cf_run_loop_copy_current_mode as *const () as usize,
-        "CFRunLoopRun" => cf_run_loop_run as *const () as usize,
-        "CFRunLoopRunInMode" => cf_run_loop_run_in_mode as *const () as usize,
-        "CFRunLoopStop" => cf_run_loop_stop as *const () as usize,
-        "CFRunLoopWakeUp"
-        | "CFRunLoopAddSource"
-        | "CFRunLoopRemoveSource"
-        | "CFRunLoopAddTimer"
-        | "CFRunLoopRemoveTimer"
-        | "CFRunLoopAddObserver"
-        | "CFRunLoopRemoveObserver"
-        | "CFRunLoopSourceSignal"
-        | "CFRunLoopTimerSetNextFireDate" => cf_run_loop_noop as *const () as usize,
-        "CFRunLoopContainsSource" | "CFRunLoopContainsTimer" | "CFRunLoopContainsObserver" => {
-            cf_run_loop_contains as *const () as usize
+        "CFRunLoopRun" => runloop::rl_run as *const () as usize,
+        "CFRunLoopRunInMode" => runloop::rl_run_in_mode as *const () as usize,
+        "CFRunLoopStop" => runloop::rl_stop as *const () as usize,
+        "CFRunLoopWakeUp" => runloop::rl_wake_up as *const () as usize,
+        "CFRunLoopAddSource" => runloop::rl_add_source as *const () as usize,
+        "CFRunLoopRemoveSource" => runloop::rl_remove_source as *const () as usize,
+        "CFRunLoopAddTimer" => runloop::rl_add_timer as *const () as usize,
+        "CFRunLoopRemoveTimer" => runloop::rl_remove_timer as *const () as usize,
+        "CFRunLoopSourceSignal" => runloop::rl_source_signal as *const () as usize,
+        "CFRunLoopTimerSetNextFireDate" => {
+            runloop::rl_timer_set_next_fire_date as *const () as usize
         }
-        "CFRunLoopSourceCreate" | "CFRunLoopTimerCreate" => {
-            cf_run_loop_source_create as *const () as usize
+        "CFRunLoopAddObserver" | "CFRunLoopRemoveObserver" => {
+            cf_run_loop_noop as *const () as usize
         }
-        "CFRunLoopSourceInvalidate" | "CFRunLoopTimerInvalidate" => {
-            cf_run_loop_item_invalidate as *const () as usize
-        }
+        "CFRunLoopContainsSource" => runloop::rl_contains_source as *const () as usize,
+        "CFRunLoopContainsTimer" => runloop::rl_contains_timer as *const () as usize,
+        "CFRunLoopContainsObserver" => cf_run_loop_contains as *const () as usize,
+        "CFRunLoopSourceCreate" => runloop::rl_source_create as *const () as usize,
+        "CFRunLoopTimerCreate" => runloop::rl_timer_create as *const () as usize,
+        "CFRunLoopSourceInvalidate" => runloop::rl_source_invalidate as *const () as usize,
+        "CFRunLoopTimerInvalidate" => runloop::rl_timer_invalidate as *const () as usize,
         "CFRunLoopPerformBlock" => cf_run_loop_perform_block as *const () as usize,
         _ => return None,
     };

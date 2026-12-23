@@ -1896,6 +1896,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "unloved-corefoundation",
+ "unloved-darwin",
  "unloved-objc",
 ]
 
@@ -1965,6 +1966,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tracing",
  "unloved-corefoundation",
+ "unloved-darwin",
  "unloved-graphics",
  "unloved-objc",
 ]

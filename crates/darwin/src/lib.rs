@@ -345,7 +345,7 @@ pub fn resolve_libsystem_symbol(symbol_name: &str) -> Option<usize> {
         "localtime_r" => libc::localtime_r as *const () as usize,
 
         // Threading & synchronization
-        "pthread_create" => libc::pthread_create as *const () as usize,
+        "pthread_create" => sync::darwin_pthread_create as *const () as usize,
         "pthread_join" => libc::pthread_join as *const () as usize,
         "pthread_detach" => libc::pthread_detach as *const () as usize,
         "pthread_self" => libc::pthread_self as *const () as usize,

@@ -658,17 +658,97 @@ pub fn resolve_math_and_runtime_symbol(normalized: &str) -> Option<usize> {
         | "freelocale" | "setlocale" | "uselocale" | "wcscoll_l" | "wcsxfrm_l" | "wcslen"
         | "wcstod" | "wcstof" | "wcstol" | "wcstold" | "wcstoll" | "wcstoul" | "wcstoull"
         | "wmemchr" | "wmemcmp" | "wmemcpy" | "wmemmove" | "wmemset" | "swprintf" | "catopen"
-        | "catgets" | "catclose" | "dlopen" | "dlsym" | "dlerror" | "backtrace" | "sigaction"
-        | "signal" | "sigaltstack" | "waitpid" | "posix_spawn" | "vsyslog" | "environ"
-        | "__progname" => {
+        | "catgets" | "catclose" | "dlerror" | "backtrace" | "sigaction" | "signal"
+        | "sigaltstack" | "waitpid" | "posix_spawn" | "vsyslog" | "environ" | "__progname" => {
             return host_rtld_sym(normalized);
         }
+        "dlopen" => darwin_dlopen as *const () as usize,
+        "dlsym" => darwin_dlsym as *const () as usize,
 
         _ => return None,
     };
 
     let _unused: (c_uint,) = (0,);
     Some(addr)
+}
+
+pub type GuestDlopenFn = extern "C" fn(*const std::ffi::c_char, c_int) -> *mut c_void;
+pub type GuestDlsymFn = extern "C" fn(*mut c_void, *const std::ffi::c_char) -> *mut c_void;
+
+static GUEST_DLOPEN_HOOK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+static GUEST_DLSYM_HOOK: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Registers guest Mach-O `dlopen`/`dlsym` handlers provided by `unloved-linker`.
+pub fn set_guest_dl_hooks(dlopen: GuestDlopenFn, dlsym: GuestDlsymFn) {
+    GUEST_DLOPEN_HOOK.store(
+        dlopen as *const () as usize,
+        std::sync::atomic::Ordering::Release,
+    );
+    GUEST_DLSYM_HOOK.store(
+        dlsym as *const () as usize,
+        std::sync::atomic::Ordering::Release,
+    );
+}
+
+/// Darwin-compatible `dlopen` trying the guest Mach-O loader hook before host `libc::dlopen`.
+///
+/// # Safety
+/// `path` must be null or a valid NUL-terminated C string.
+pub unsafe extern "C" fn darwin_dlopen(path: *const std::ffi::c_char, mode: c_int) -> *mut c_void {
+    if !path.is_null() {
+        let hook = GUEST_DLOPEN_HOOK.load(std::sync::atomic::Ordering::Acquire);
+        if hook != 0 {
+            let f: GuestDlopenFn = unsafe { std::mem::transmute(hook) };
+            let h = f(path, mode);
+            if !h.is_null() {
+                return h;
+            }
+        }
+    }
+    let linux_mode = if mode == 0 {
+        libc::RTLD_LAZY
+    } else {
+        mode & (libc::RTLD_LAZY | libc::RTLD_NOW | libc::RTLD_GLOBAL | libc::RTLD_LOCAL)
+    };
+    let linux_mode = if (linux_mode & (libc::RTLD_LAZY | libc::RTLD_NOW)) == 0 {
+        linux_mode | libc::RTLD_LAZY
+    } else {
+        linux_mode
+    };
+    unsafe { libc::dlopen(path, linux_mode) }
+}
+
+/// Darwin-compatible `dlsym` checking guest Mach-O exports first and translating macOS
+/// sentinel handles (`RTLD_DEFAULT=-2`, `RTLD_SELF=-3`, `RTLD_MAIN_ONLY=-5`) to Linux `RTLD_DEFAULT`.
+///
+/// # Safety
+/// `symbol` must be a valid NUL-terminated C string.
+pub unsafe extern "C" fn darwin_dlsym(
+    handle: *mut c_void,
+    symbol: *const std::ffi::c_char,
+) -> *mut c_void {
+    if symbol.is_null() {
+        return std::ptr::null_mut();
+    }
+    let hook = GUEST_DLSYM_HOOK.load(std::sync::atomic::Ordering::Acquire);
+    if hook != 0 {
+        let f: GuestDlsymFn = unsafe { std::mem::transmute(hook) };
+        let res = f(handle, symbol);
+        if !res.is_null() {
+            return res;
+        }
+    }
+    let linux_handle = match handle as isize {
+        -2 | -3 | -5 => libc::RTLD_DEFAULT, // RTLD_DEFAULT / RTLD_SELF / RTLD_MAIN_ONLY on Darwin
+        -1 => libc::RTLD_NEXT,
+        _ => handle,
+    };
+    let name = unsafe { std::ffi::CStr::from_ptr(symbol) }.to_string_lossy();
+    let res = unsafe { libc::dlsym(linux_handle, symbol) };
+    if res.is_null() {
+        tracing::debug!("darwin_dlsym(handle={handle:?}, sym='{name}') -> null");
+    }
+    res
 }
 
 pub extern "C" fn darwin_divti3(a_lo: u64, a_hi: u64, b_lo: u64, b_hi: u64) -> i128 {

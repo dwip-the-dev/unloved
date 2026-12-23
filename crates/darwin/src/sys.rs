@@ -90,6 +90,59 @@ pub unsafe extern "C" fn darwin_sysctlbyname(
         "kern.ostype" => write_sysctl_bytes(b"Darwin\0", oldp, oldlenp),
         "kern.osrelease" => write_sysctl_bytes(b"23.0.0\0", oldp, oldlenp),
         "hw.machine" => write_sysctl_bytes(b"x86_64\0", oldp, oldlenp),
+        "hw.model" => write_sysctl_bytes(b"MacPro7,1\0", oldp, oldlenp),
+        "hw.cputype" => write_sysctl_u32(0x0100_0007, oldp, oldlenp), // CPU_TYPE_X86_64
+        "hw.cpusubtype" => write_sysctl_u32(3, oldp, oldlenp),        // CPU_SUBTYPE_X86_64_ALL
+        "hw.cachelinesize" => write_sysctl_u64(64, oldp, oldlenp),
+        "hw.byteorder" => write_sysctl_u32(1234, oldp, oldlenp),
+        "hw.tbfrequency" => write_sysctl_u64(1_000_000_000, oldp, oldlenp),
+        "machdep.cpu.brand_string" => {
+            let mut brand = std::fs::read_to_string("/proc/cpuinfo")
+                .ok()
+                .and_then(|txt| {
+                    txt.lines()
+                        .find(|l| l.starts_with("model name"))
+                        .and_then(|l| l.split_once(':'))
+                        .map(|(_, v)| v.trim().to_string())
+                })
+                .unwrap_or_else(|| "x86_64 Processor".to_string());
+            brand.push('\0');
+            write_sysctl_bytes(brand.as_bytes(), oldp, oldlenp)
+        }
+        "machdep.cpu.vendor" => write_sysctl_bytes(b"GenuineIntel\0", oldp, oldlenp),
+        "machdep.cpu.features" => write_sysctl_bytes(
+            b"FPU SSE SSE2 SSE3 SSSE3 SSE4.1 SSE4.2 AVX1.0\0",
+            oldp,
+            oldlenp,
+        ),
+        "hw.optional.x86_64" => write_sysctl_u32(1, oldp, oldlenp),
+        "hw.optional.sse4_1" | "hw.optional.sse4_2" | "hw.optional.avx1_0"
+        | "hw.optional.avx2_0" | "hw.optional.fma" | "hw.optional.f16c" | "hw.optional.bmi1"
+        | "hw.optional.bmi2" | "hw.optional.aes" | "hw.optional.popcnt" | "hw.optional.lzcnt" => {
+            let flag = match key.as_ref() {
+                "hw.optional.sse4_1" => "sse4_1",
+                "hw.optional.sse4_2" => "sse4_2",
+                "hw.optional.avx1_0" => "avx",
+                "hw.optional.avx2_0" => "avx2",
+                "hw.optional.fma" => "fma",
+                "hw.optional.f16c" => "f16c",
+                "hw.optional.bmi1" => "bmi1",
+                "hw.optional.bmi2" => "bmi2",
+                "hw.optional.aes" => "aes",
+                "hw.optional.popcnt" => "popcnt",
+                "hw.optional.lzcnt" => "abm",
+                _ => "",
+            };
+            let has = std::fs::read_to_string("/proc/cpuinfo")
+                .ok()
+                .and_then(|txt| {
+                    txt.lines()
+                        .find(|l| l.starts_with("flags"))
+                        .map(|l| l.split_whitespace().any(|w| w == flag))
+                })
+                .unwrap_or(false);
+            write_sysctl_u32(u32::from(has), oldp, oldlenp)
+        }
         other => {
             tracing::debug!("Unsupported sysctlbyname key: {other}");
             set_darwin_errno(libc::ENOENT);

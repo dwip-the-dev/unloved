@@ -5,13 +5,14 @@
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use std::collections::HashMap;
-use std::ffi::{c_char, CStr, CString};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
 
 use unloved_corefoundation::{
-    cf_absolute_time_get_current, cf_date_create, cf_date_get_absolute_time,
-    cf_dictionary_create_mutable, cfstring_from_str, cfstring_to_rust,
+    cf_absolute_time_get_current, cf_array_create, cf_data_create, cf_data_get_byte_ptr,
+    cf_data_get_length, cf_date_create, cf_date_get_absolute_time, cf_dictionary_create_mutable,
+    cf_payload_ref, cfstring_from_str, cfstring_to_rust, CfPayload,
 };
 use unloved_objc::{
     class_get_name, register_native_class, sel_get_name, sel_register_name, Id, ObjcObject, Sel,
@@ -253,6 +254,276 @@ extern "C" fn nslock_lock(this: Id, _cmd: Sel) {
 
 extern "C" fn nslock_unlock(_this: Id, _cmd: Sel) {}
 
+// ---- NSJSONSerialization + NSLocale + NSThread (real implementations) ----
+
+fn json_quote(s: &str) -> String {
+    let mut out = String::with_capacity(s.len() + 2);
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+    out
+}
+
+/// Serializes a CF/Foundation object graph to JSON for `NSJSONSerialization`.
+pub fn cf_object_to_json(cf: usize, depth: usize) -> String {
+    if cf == 0 || depth > 32 {
+        return "null".to_string();
+    }
+    let ptr = cf as *const c_void;
+    if let Some(s) = cfstring_to_rust(ptr) {
+        return json_quote(&s);
+    }
+    let Some(payload) = (unsafe { cf_payload_ref(ptr) }) else {
+        return "null".to_string();
+    };
+    match payload {
+        CfPayload::String(s) | CfPayload::Url(s) | CfPayload::AttributedString(s) => json_quote(s),
+        CfPayload::NumberI64(v) => v.to_string(),
+        CfPayload::NumberF64(v) => {
+            if v.is_finite() {
+                format!("{v}")
+            } else {
+                "null".to_string()
+            }
+        }
+        CfPayload::Boolean(b) => {
+            if *b {
+                "true".to_string()
+            } else {
+                "false".to_string()
+            }
+        }
+        CfPayload::Array(items) => {
+            let parts: Vec<String> = items
+                .iter()
+                .map(|&item| cf_object_to_json(item, depth + 1))
+                .collect();
+            format!("[{}]", parts.join(","))
+        }
+        CfPayload::Dictionary(map) => {
+            let mut parts = Vec::with_capacity(map.len());
+            for (key, value) in map {
+                parts.push(format!(
+                    "{}:{}",
+                    json_quote(key),
+                    cf_object_to_json(*value, depth + 1)
+                ));
+            }
+            format!("{{{}}}", parts.join(","))
+        }
+        _ => "null".to_string(),
+    }
+}
+
+extern "C" fn ns_json_data_with_json_object(
+    _cls: Id,
+    _cmd: Sel,
+    obj: Id,
+    _options: usize,
+    _error: *mut Id,
+) -> Id {
+    let json = cf_object_to_json(obj as usize, 0);
+    unsafe { cf_data_create(ptr::null(), json.as_ptr(), json.len() as isize) }
+        .cast_mut()
+        .cast()
+}
+
+static NS_LOCALE_IDS: OnceLock<Mutex<HashMap<usize, String>>> = OnceLock::new();
+
+fn ns_locale_ids() -> &'static Mutex<HashMap<usize, String>> {
+    NS_LOCALE_IDS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn locale_id_for(obj: Id) -> String {
+    let guard = ns_locale_ids().lock().unwrap();
+    guard
+        .get(&(obj as usize))
+        .cloned()
+        .unwrap_or_else(|| "en_US".to_string())
+}
+
+extern "C" fn nslocale_init_with_identifier(this: Id, _cmd: Sel, identifier: Id) -> Id {
+    let ident = cfstring_to_rust(identifier.cast()).unwrap_or_else(|| "en_US".to_string());
+    ns_locale_ids().lock().unwrap().insert(this as usize, ident);
+    this
+}
+
+extern "C" fn nslocale_current_locale(_cls: Id, _cmd: Sel) -> Id {
+    static CURRENT_LOCALE: OnceLock<usize> = OnceLock::new();
+    let obj = *CURRENT_LOCALE.get_or_init(|| {
+        let cls = unsafe { unloved_objc::objc_get_class(c"NSLocale".as_ptr()) };
+        let obj = unloved_objc::objc_alloc_instance(cls) as usize;
+        ns_locale_ids().lock().unwrap().insert(obj, "en_US".to_string());
+        obj
+    });
+    obj as Id
+}
+
+extern "C" fn nslocale_preferred_languages(_cls: Id, _cmd: Sel) -> Id {
+    unloved_corefoundation::cf_locale_copy_preferred_languages()
+        .cast_mut()
+        .cast()
+}
+
+extern "C" fn nslocale_locale_identifier(this: Id, _cmd: Sel) -> Id {
+    let ident = locale_id_for(this);
+    cfstring_from_str(&ident).cast_mut().cast()
+}
+
+extern "C" fn nslocale_language_code(this: Id, _cmd: Sel) -> Id {
+    let ident = locale_id_for(this);
+    let lang = ident
+        .split(['_', '-'])
+        .next()
+        .filter(|s| !s.is_empty())
+        .unwrap_or("en");
+    cfstring_from_str(lang).cast_mut().cast()
+}
+
+extern "C" fn nslocale_country_code(this: Id, _cmd: Sel) -> Id {
+    let ident = locale_id_for(this);
+    let country = ident
+        .split(['_', '-'])
+        .nth(1)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("US");
+    cfstring_from_str(country).cast_mut().cast()
+}
+
+extern "C" fn nslocale_object_for_key(this: Id, _cmd: Sel, key: Id) -> Id {
+    let key = cfstring_to_rust(key.cast()).unwrap_or_default();
+    let ident = locale_id_for(this);
+    let value = match key.as_str() {
+        "kCFLocaleLanguageCodeKey" | "NSLocaleLanguageCode" => {
+            ident.split(['_', '-']).next().unwrap_or("en")
+        }
+        "kCFLocaleCountryCodeKey" | "NSLocaleCountryCode" => {
+            ident.split(['_', '-']).nth(1).unwrap_or("US")
+        }
+        "kCFLocaleScriptCodeKey" | "NSLocaleScriptCode" => "Latn",
+        "kCFLocaleIdentifierKey" | "NSLocaleIdentifier" => ident.as_str(),
+        _ => "",
+    };
+    cfstring_from_str(value).cast_mut().cast()
+}
+
+/// `±[NSThread isMainThread]` returns `YES` on the host main thread.
+/// ObjC `BOOL` is an integer, so return `bool` (rax = 1) rather than an object pointer.
+extern "C" fn ns_thread_is_main_thread(_this: Id, _cmd: Sel) -> bool {
+    true
+}
+
+/// `+[NSNull null]` — shared singleton representing a null message-codec value.
+extern "C" fn ns_null_singleton(cls: Id, _cmd: Sel) -> Id {
+    static NULL_OBJ: OnceLock<usize> = OnceLock::new();
+    *NULL_OBJ.get_or_init(|| unloved_objc::objc_alloc_instance(cls.cast()) as usize) as Id
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+struct NSRange {
+    location: usize,
+    length: usize,
+}
+
+extern "C" fn nscfstring_range_of_string(this: Id, _cmd: Sel, needle: Id) -> NSRange {
+    const NOT_FOUND: usize = usize::MAX;
+    let Some(haystack) = cfstring_to_rust(this.cast()) else {
+        return NSRange {
+            location: NOT_FOUND,
+            length: 0,
+        };
+    };
+    let Some(needle) = cfstring_to_rust(needle.cast()) else {
+        return NSRange {
+            location: NOT_FOUND,
+            length: 0,
+        };
+    };
+    match haystack.find(&needle) {
+        Some(byte_idx) => NSRange {
+            location: haystack[..byte_idx].chars().count(),
+            length: needle.chars().count(),
+        },
+        None => NSRange {
+            location: NOT_FOUND,
+            length: 0,
+        },
+    }
+}
+
+extern "C" fn nscfdata_subdata_with_range(this: Id, _cmd: Sel, range: NSRange) -> Id {
+    let len = cf_data_get_length(this.cast()).max(0) as usize;
+    let start = range.location.min(len);
+    let end = start.saturating_add(range.length).min(len);
+    let bytes = cf_data_get_byte_ptr(this.cast());
+    let slice = if !bytes.is_null() && end > start {
+        unsafe { std::slice::from_raw_parts(bytes.add(start), end - start) }
+    } else {
+        &[]
+    };
+    unsafe { cf_data_create(ptr::null(), slice.as_ptr(), slice.len() as isize) }
+        .cast_mut()
+        .cast()
+}
+
+extern "C" fn nscfdictionary_object_enumerator(this: Id, _cmd: Sel) -> Id {
+    let values: Vec<*const c_void> = match unsafe { cf_payload_ref(this.cast()) } {
+        Some(CfPayload::Dictionary(map)) => map.values().map(|&v| v as *const c_void).collect(),
+        _ => Vec::new(),
+    };
+    unsafe { cf_array_create(ptr::null(), values.as_ptr(), values.len() as isize, ptr::null()) }
+        .cast_mut()
+        .cast()
+}
+
+extern "C" fn nsassertion_handle_failure(
+    _this: Id,
+    _cmd: Sel,
+    _method: Id,
+    _object: Id,
+    file: Id,
+    line: usize,
+    description: Id,
+) {
+    let file = cfstring_to_rust(file.cast()).unwrap_or_default();
+    let desc = cfstring_to_rust(description.cast()).unwrap_or_default();
+    tracing::error!("NSAssertionHandler failure at {file}:{line}: {desc}");
+    eprintln!("unloved: NSAssertionHandler failure at {file}:{line}: {desc}");
+}
+
+extern "C" fn nsdate_formatter_format_from_template(
+    _cls: Id,
+    _cmd: Sel,
+    template: Id,
+    _options: usize,
+    _locale: Id,
+) -> Id {
+    let template = cfstring_to_rust(template.cast()).unwrap_or_default();
+    let pattern = if template.contains('j') || template.contains('J') {
+        "h:mm a"
+    } else if template.contains('y') && template.contains('M') {
+        "MM/dd/yyyy"
+    } else if template.contains('M') && template.contains('d') {
+        "MM/dd"
+    } else if template.is_empty() {
+        "MM/dd/yyyy"
+    } else {
+        template.as_str()
+    };
+    cfstring_from_str(pattern).cast_mut().cast()
+}
+
 pub fn register_extended_foundation_classes() {
     unsafe {
         NS_COCOA_ERROR_DOMAIN = cfstring_from_str("NSCocoaErrorDomain") as usize;
@@ -391,32 +662,112 @@ pub fn register_extended_foundation_classes() {
         ],
     );
 
+    // Real NSJSONSerialization / NSLocale / NSDateFormatter / NSAssertionHandler / NSThread
+    register_native_class(
+        "NSJSONSerialization",
+        Some("NSObject"),
+        obj_sz,
+        &[],
+        &[(
+            "dataWithJSONObject:options:error:",
+            ns_json_data_with_json_object as *const () as usize,
+        )],
+    );
+    register_native_class(
+        "NSLocale",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            ("objectForKey:", nslocale_object_for_key as *const () as usize),
+            ("localeIdentifier", nslocale_locale_identifier as *const () as usize),
+            ("initWithLocaleIdentifier:", nslocale_init_with_identifier as *const () as usize),
+            ("languageCode", nslocale_language_code as *const () as usize),
+            ("countryCode", nslocale_country_code as *const () as usize),
+        ],
+        &[
+            ("preferredLanguages", nslocale_preferred_languages as *const () as usize),
+            ("currentLocale", nslocale_current_locale as *const () as usize),
+            ("systemLocale", nslocale_current_locale as *const () as usize),
+        ],
+    );
+    register_native_class(
+        "NSDateFormatter",
+        Some("NSObject"),
+        obj_sz,
+        &[],
+        &[(
+            "dateFormatFromTemplate:options:locale:",
+            nsdate_formatter_format_from_template as *const () as usize,
+        )],
+    );
+    register_native_class(
+        "NSAssertionHandler",
+        Some("NSObject"),
+        obj_sz,
+        &[(
+            "handleFailureInMethod:object:file:lineNumber:description:",
+            nsassertion_handle_failure as *const () as usize,
+        )],
+        &[],
+    );
+    register_native_class(
+        "NSThread",
+        Some("NSObject"),
+        obj_sz,
+        &[("isMainThread", ns_thread_is_main_thread as *const () as usize)],
+        &[("isMainThread", ns_thread_is_main_thread as *const () as usize)],
+    );
+
+    // Augment CF-backed bridge classes with commonly used methods.
+    register_native_class(
+        "__NSCFString",
+        Some("NSString"),
+        64,
+        &[("rangeOfString:", nscfstring_range_of_string as *const () as usize)],
+        &[],
+    );
+    register_native_class(
+        "__NSCFData",
+        Some("NSMutableData"),
+        64,
+        &[("subdataWithRange:", nscfdata_subdata_with_range as *const () as usize)],
+        &[],
+    );
+    register_native_class(
+        "__NSCFDictionary",
+        Some("NSMutableDictionary"),
+        64,
+        &[("objectEnumerator", nscfdictionary_object_enumerator as *const () as usize)],
+        &[],
+    );
+    register_native_class(
+        "NSNull",
+        Some("NSObject"),
+        obj_sz,
+        &[("description", ns_noop_id as *const () as usize)],
+        &[("null", ns_null_singleton as *const () as usize)],
+    );
+
     for name in [
         "NSKeyedArchiver",
         "NSKeyedUnarchiver",
         "NSAppleEventManager",
-        "NSAssertionHandler",
-        "NSAttributedString",
+                "NSAttributedString",
         "NSCharacterSet",
         "NSConstantIntegerNumber",
-        "NSDateFormatter",
-        "NSDecimalNumber",
+                "NSDecimalNumber",
         "NSException",
         "NSHashTable",
         "NSHost",
-        "NSJSONSerialization",
-        "NSLayoutConstraint",
-        "NSLocale",
-        "NSMapTable",
+                "NSLayoutConstraint",
+                "NSMapTable",
         "NSMutableOrderedSet",
-        "NSNull",
         "NSPredicate",
         "NSSet",
         "NSMutableSet",
         "NSSortDescriptor",
         "NSTask",
-        "NSThread",
-        "NSTimer",
+                "NSTimer",
         "NSValue",
         "OS_object",
         "OS_dispatch_object",

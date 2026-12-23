@@ -340,7 +340,6 @@ const STUB_NAMES: &[&str] = &[
     "objc_begin_catch",
     "objc_end_catch",
     "objc_exception_rethrow",
-    "objc_retainAutoreleaseReturnValue",
     "objc_terminate",
     "os_log_type_enabled",
     "pause",

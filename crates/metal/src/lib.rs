@@ -88,6 +88,31 @@ extern "C" fn mtl_device_max_threads(_this: Id, _cmd: Sel) -> usize {
 extern "C" fn mtl_supports_family(_this: Id, _cmd: Sel, _family: isize) -> bool {
     true
 }
+extern "C" fn mtl_supports_sample_count(_this: Id, _cmd: Sel, count: usize) -> bool {
+    count <= 1
+}
+extern "C" fn mtl_new_command_buffer(_this: Id, _cmd: Sel) -> Id {
+    let cls = unsafe { unloved_objc::objc_get_class(c"MTLCommandBuffer".as_ptr()) };
+    objc_alloc_instance(cls)
+}
+extern "C" fn mtl_self_id(this: Id, _cmd: Sel) -> Id {
+    this
+}
+extern "C" fn mtl_default_device_imp(_this: Id, _cmd: Sel) -> Id {
+    mtl_create_system_default_device()
+}
+extern "C" fn mtl_status_completed(_this: Id, _cmd: Sel) -> usize {
+    4 // MTLCommandBufferStatusCompleted
+}
+extern "C" fn mtl_false(_this: Id, _cmd: Sel) -> bool {
+    false
+}
+extern "C" fn mtl_zero_u64(_this: Id, _cmd: Sel) -> u64 {
+    0
+}
+extern "C" fn mtl_set_label(_this: Id, _cmd: Sel, _label: Id) {}
+extern "C" fn mtl_commit(_this: Id, _cmd: Sel) {}
+extern "C" fn mtl_present_drawable(_this: Id, _cmd: Sel, _drawable: Id) {}
 extern "C" fn mtl_new_command_queue(_this: Id, _cmd: Sel) -> Id {
     let cls = unsafe { unloved_objc::objc_get_class(c"MTLCommandQueue".as_ptr()) };
     objc_alloc_instance(cls)
@@ -129,7 +154,13 @@ pub fn ensure_metal_initialized() {
             obj_sz,
             &[
                 ("name", mtl_device_name as *const () as usize),
+                ("retain", mtl_self_id as *const () as usize),
+                ("release", mtl_noop_void as *const () as usize),
                 ("supportsFamily:", mtl_supports_family as *const () as usize),
+                (
+                    "supportsTextureSampleCount:",
+                    mtl_supports_sample_count as *const () as usize,
+                ),
                 (
                     "maxThreadsPerThreadgroup",
                     mtl_device_max_threads as *const () as usize,
@@ -138,6 +169,20 @@ pub fn ensure_metal_initialized() {
                     "newCommandQueue",
                     mtl_new_command_queue as *const () as usize,
                 ),
+                ("commandQueue", mtl_new_command_queue as *const () as usize),
+                (
+                    "commandBuffer",
+                    mtl_new_command_buffer as *const () as usize,
+                ),
+                ("device", mtl_self_id as *const () as usize),
+                ("isLowPower", mtl_false as *const () as usize),
+                ("isHeadless", mtl_false as *const () as usize),
+                ("isRemovable", mtl_false as *const () as usize),
+                (
+                    "hasUnifiedMemory",
+                    mtl_supports_family as *const () as usize,
+                ),
+                ("registryID", mtl_zero_u64 as *const () as usize),
                 (
                     "newBufferWithLength:options:",
                     mtl_new_buffer_with_length as *const () as usize,
@@ -160,9 +205,43 @@ pub fn ensure_metal_initialized() {
             )],
         );
 
-        for cls in [
+        register_native_class(
             "MTLCommandQueue",
+            Some("NSObject"),
+            obj_sz,
+            &[
+                (
+                    "commandBuffer",
+                    mtl_new_command_buffer as *const () as usize,
+                ),
+                ("setLabel:", mtl_set_label as *const () as usize),
+                ("device", mtl_default_device_imp as *const () as usize),
+            ],
+            &[],
+        );
+        register_native_class(
             "MTLCommandBuffer",
+            Some("NSObject"),
+            obj_sz,
+            &[
+                ("setLabel:", mtl_set_label as *const () as usize),
+                ("commit", mtl_commit as *const () as usize),
+                ("enqueue", mtl_noop_void as *const () as usize),
+                ("waitUntilCompleted", mtl_noop_void as *const () as usize),
+                ("addCompletedHandler:", mtl_set_label as *const () as usize),
+                ("status", mtl_status_completed as *const () as usize),
+                ("error", mtl_noop_id as *const () as usize),
+                ("device", mtl_default_device_imp as *const () as usize),
+                ("commandQueue", mtl_new_command_queue as *const () as usize),
+                (
+                    "presentDrawable:",
+                    mtl_present_drawable as *const () as usize,
+                ),
+            ],
+            &[],
+        );
+
+        for cls in [
             "MTLBuffer",
             "MTLTexture",
             "MTLLibrary",
@@ -356,10 +435,41 @@ type DisplayLinkCb = unsafe extern "C" fn(
     user_info: *mut c_void,
 ) -> c_int;
 
+/// Signature of the `CVDisplayLinkOutputHandler` Block's `invoke` function:
+/// `void (^)(CVDisplayLinkRef, const CVTimeStamp*, const CVTimeStamp*, CVOptionFlags, CVOptionFlags*)`
+type DisplayLinkBlockInvoke = unsafe extern "C" fn(
+    block: *mut c_void,
+    display_link: *mut c_void,
+    in_now: *const c_void,
+    in_output_time: *const c_void,
+    flags_in: u64,
+    flags_out: *mut u64,
+);
+
+#[repr(C)]
+struct BlockLiteral {
+    isa: *mut c_void,
+    flags: i32,
+    reserved: i32,
+    invoke: Option<DisplayLinkBlockInvoke>,
+    descriptor: *mut c_void,
+}
+
 struct DisplayLink {
     running: Arc<AtomicBool>,
     callback: Option<DisplayLinkCb>,
     user_info: usize,
+    /// Heap-copied `CVDisplayLinkOutputHandler` Block from `CVDisplayLinkSetOutputHandler`.
+    output_block: Option<usize>,
+}
+
+impl Drop for DisplayLink {
+    fn drop(&mut self) {
+        if let Some(block) = self.output_block.take() {
+            // SAFETY: `block` came from `darwin_block_copy`.
+            unsafe { unloved_darwin::dispatch::darwin_block_release(block as *mut c_void) };
+        }
+    }
 }
 
 /// # Safety
@@ -374,6 +484,7 @@ pub unsafe extern "C" fn cv_display_link_create_with_active_cg_displays(
         running: Arc::new(AtomicBool::new(false)),
         callback: None,
         user_info: 0,
+        output_block: None,
     }));
     // SAFETY: Caller passes writable output slot.
     unsafe { *display_link_out = dl.cast() };
@@ -385,6 +496,7 @@ pub extern "C" fn cv_display_link_set_output_callback(
     cb: Option<DisplayLinkCb>,
     user_info: *mut c_void,
 ) -> c_int {
+    tracing::info!("CVDisplayLinkSetOutputCallback(dl={dl_ptr:p}, cb={:p})", cb.map(|f| f as *const () as *mut c_void).unwrap_or(std::ptr::null_mut()));
     if dl_ptr.is_null() {
         return -6661;
     }
@@ -406,23 +518,48 @@ pub extern "C" fn cv_display_link_start(dl_ptr: *mut c_void) -> c_int {
     }
     let running = Arc::clone(&dl.running);
     let cb = dl.callback;
+    let block_addr = dl.output_block.unwrap_or(0);
     let user_info = dl.user_info;
     let dl_addr = dl_ptr as usize;
     std::thread::spawn(move || {
+        let start = std::time::Instant::now();
         while running.load(Ordering::Acquire) {
+            let mut flags_out = 0u64;
+            // `CVTimeStamp` starts with `version: u32` + `timeScale: i32` +
+            // `hostTime: u64`. Provide a real monotonic host clock so
+            // Flutter's rasterizer sees time advancing and schedules frames.
+            let nanos = start.elapsed().as_nanos() as u64;
+            let mut now_ts = [0u8; 72];
+            now_ts[0..4].copy_from_slice(&2u32.to_ne_bytes()); // kCVTimeStampVersion = 2
+            now_ts[4..8].copy_from_slice(&1_000_000_000i32.to_ne_bytes()); // nanosecond scale
+            now_ts[8..16].copy_from_slice(&nanos.to_ne_bytes());
+            let output_ts = now_ts;
             if let Some(f) = cb {
-                let mut flags_out = 0u64;
-                let dummy_time = [0u64; 8];
-                // SAFETY: Guest display-link callback with valid stack timestamps.
+                // SAFETY: Guest display-link callback with valid CVTimeStamp buffers.
                 unsafe {
                     f(
                         dl_addr as *mut c_void,
-                        dummy_time.as_ptr().cast(),
-                        dummy_time.as_ptr().cast(),
+                        now_ts.as_ptr().cast(),
+                        output_ts.as_ptr().cast(),
                         0,
                         &raw mut flags_out,
                         user_info as *mut c_void,
                     );
+                }
+            } else if block_addr != 0 {
+                // SAFETY: `block_addr` is a heap-copied Block with a valid `invoke`.
+                unsafe {
+                    let blk = &*(block_addr as *const BlockLiteral);
+                    if let Some(invoke) = blk.invoke {
+                        invoke(
+                            block_addr as *mut c_void,
+                            dl_addr as *mut c_void,
+                            now_ts.as_ptr().cast(),
+                            output_ts.as_ptr().cast(),
+                            0,
+                            &raw mut flags_out,
+                        );
+                    }
                 }
             }
             std::thread::sleep(std::time::Duration::from_millis(16));
@@ -508,13 +645,25 @@ pub extern "C" fn cv_display_link_is_running(dl_ptr: *mut c_void) -> u8 {
 
 pub extern "C" fn cv_display_link_set_output_handler(
     dl_ptr: *mut c_void,
-    _block: *mut c_void,
+    block: *mut c_void,
 ) -> c_int {
-    if dl_ptr.is_null() {
-        -6661
-    } else {
-        0
+    if dl_ptr.is_null() || block.is_null() {
+        return -6661;
     }
+    // Copy the (usually stack-allocated) Block onto the heap so the display-link
+    // thread can invoke it safely after this function returns.
+    let heap_block = unsafe { unloved_darwin::dispatch::darwin_block_copy(block) };
+    if heap_block.is_null() {
+        return -6661;
+    }
+    // SAFETY: `dl_ptr` is a live `DisplayLink` allocated by `cv_display_link_create_*`.
+    unsafe {
+        let dl = &mut *dl_ptr.cast::<DisplayLink>();
+        if let Some(old) = dl.output_block.replace(heap_block as usize) {
+            unloved_darwin::dispatch::darwin_block_release(old as *mut c_void);
+        }
+    }
+    0
 }
 
 pub extern "C" fn cv_buffer_release(buf: *mut c_void) {

@@ -594,6 +594,27 @@ pub unsafe extern "C" fn darwin_pthread_attr_setstacksize(
     unsafe { libc::pthread_attr_setstacksize((*attr).opaque.as_mut_ptr().cast(), stacksize) }
 }
 
+/// Translates Darwin `pthread_attr_t` (`opaque` holds Linux `libc::pthread_attr_t`)
+/// before calling host `pthread_create`.
+///
+/// # Safety
+/// `thread`, `attr`, `start_routine`, and `arg` must satisfy POSIX `pthread_create`.
+pub unsafe extern "C" fn darwin_pthread_create(
+    thread: *mut libc::pthread_t,
+    attr: *const DarwinPthreadAttr,
+    start_routine: extern "C" fn(*mut c_void) -> *mut c_void,
+    arg: *mut c_void,
+) -> c_int {
+    let linux_attr: *const libc::pthread_attr_t = if attr.is_null() {
+        std::ptr::null()
+    } else {
+        // SAFETY: Initialized by `darwin_pthread_attr_init`.
+        unsafe { (*attr).opaque.as_ptr().cast() }
+    };
+    // SAFETY: Forwards translated attributes to host `libc::pthread_create`.
+    unsafe { libc::pthread_create(thread, linux_attr, start_routine, arg) }
+}
+
 /// # Safety
 /// `attr` must be writable.
 pub unsafe extern "C" fn darwin_pthread_condattr_init(attr: *mut DarwinPthreadCondAttr) -> c_int {

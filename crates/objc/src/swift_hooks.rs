@@ -58,7 +58,7 @@ pub unsafe extern "C" fn objc_realize_class_from_swift(
 ) -> *mut ObjcClass {
     if !cls.is_null() {
         // SAFETY: Caller passes valid Swift class struct.
-        unsafe { realize_single_guest_class(cls) };
+        unsafe { realize_single_guest_class(cls, None) };
     }
     cls
 }
@@ -299,7 +299,7 @@ pub unsafe extern "C" fn objc_read_class_pair(
 ) -> *mut ObjcClass {
     if !cls.is_null() {
         // SAFETY: Realizes raw Swift/ObjC class pair in Unloved registry.
-        unsafe { realize_single_guest_class(cls) };
+        unsafe { realize_single_guest_class(cls, None) };
     }
     cls
 }

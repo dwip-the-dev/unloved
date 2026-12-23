@@ -171,6 +171,19 @@ impl Framebuffer {
         let len = dst.len().min(self.pixels.len());
         dst[..len].copy_from_slice(&self.pixels[..len]);
     }
+
+    /// Writes the framebuffer to a binary PPM (`P6`) image file for headless inspection.
+    pub fn write_ppm(&self, path: &std::path::Path) -> std::io::Result<()> {
+        use std::io::Write;
+        let mut buf = Vec::with_capacity(32 + self.pixels.len() * 3);
+        write!(&mut buf, "P6\n{} {}\n255\n", self.width, self.height)?;
+        for &px in &self.pixels {
+            buf.push(((px >> 16) & 0xff) as u8);
+            buf.push(((px >> 8) & 0xff) as u8);
+            buf.push((px & 0xff) as u8);
+        }
+        std::fs::write(path, buf)
+    }
 }
 
 #[cfg(test)]

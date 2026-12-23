@@ -49,9 +49,13 @@ pub fn register_tlv_template(init_data: Vec<u8>, total_size: usize) -> usize {
 
 /// Mach-O `_tlv_get_addr(TLVDescriptor *desc)` (`rdi = desc`).
 ///
+/// Preserves all caller-saved registers except `%rax` (`rcx`, `rdx`, `rsi`, `rdi`,
+/// `r8..r11`, `xmm0..xmm7`, and `rflags`) per Apple's x86_64 TLV ABI.
+///
 /// # Safety
 /// `desc` must be a valid pointer to an initialized [`TlvDescriptor`].
-pub unsafe extern "C" fn darwin_tlv_get_addr(desc: *const TlvDescriptor) -> *mut c_void {
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn unloved_tlv_get_addr_inner(desc: *const TlvDescriptor) -> *mut c_void {
     if desc.is_null() {
         return ptr::null_mut();
     }
@@ -89,4 +93,65 @@ pub unsafe extern "C" fn darwin_tlv_get_addr(desc: *const TlvDescriptor) -> *mut
     }
     // SAFETY: `offset` lies within the image's TLV block.
     unsafe { block_ptr.add(offset).cast() }
+}
+
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    r#"
+    .globl darwin_tlv_get_addr
+    .type darwin_tlv_get_addr, @function
+darwin_tlv_get_addr:
+    pushfq
+    # On entry, rsp % 16 == 8. pushfq makes rsp % 16 == 0.
+    # Subtract 208 (multiple of 16) so rsp stays 16-byte aligned for the call.
+    sub rsp, 208
+    mov [rsp + 0], rdi
+    mov [rsp + 8], rsi
+    mov [rsp + 16], rdx
+    mov [rsp + 24], rcx
+    mov [rsp + 32], r8
+    mov [rsp + 40], r9
+    mov [rsp + 48], r10
+    mov [rsp + 56], r11
+    movaps [rsp + 64], xmm0
+    movaps [rsp + 80], xmm1
+    movaps [rsp + 96], xmm2
+    movaps [rsp + 112], xmm3
+    movaps [rsp + 128], xmm4
+    movaps [rsp + 144], xmm5
+    movaps [rsp + 160], xmm6
+    movaps [rsp + 176], xmm7
+
+    call unloved_tlv_get_addr_inner
+
+    movaps xmm7, [rsp + 176]
+    movaps xmm6, [rsp + 160]
+    movaps xmm5, [rsp + 144]
+    movaps xmm4, [rsp + 128]
+    movaps xmm3, [rsp + 112]
+    movaps xmm2, [rsp + 96]
+    movaps xmm1, [rsp + 80]
+    movaps xmm0, [rsp + 64]
+    mov r11, [rsp + 56]
+    mov r10, [rsp + 48]
+    mov r9, [rsp + 40]
+    mov r8, [rsp + 32]
+    mov rcx, [rsp + 24]
+    mov rdx, [rsp + 16]
+    mov rsi, [rsp + 8]
+    mov rdi, [rsp + 0]
+    add rsp, 208
+    popfq
+    ret
+"#
+);
+
+#[cfg(target_arch = "x86_64")]
+unsafe extern "C" {
+    pub fn darwin_tlv_get_addr(desc: *const TlvDescriptor) -> *mut c_void;
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+pub unsafe extern "C" fn darwin_tlv_get_addr(desc: *const TlvDescriptor) -> *mut c_void {
+    unsafe { unloved_tlv_get_addr_inner(desc) }
 }
