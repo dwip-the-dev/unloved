@@ -69,6 +69,19 @@ pub fn ensure_foundation_initialized() {
 
 // ---- NSString / __NSCFString / __NSCFConstantString ----
 
+extern "C" fn nsstring_path_with_components(_cls: Id, _cmd: Sel, components: Id) -> Id {
+    let count = nsarray_count(components, ptr::null());
+    let mut parts = Vec::with_capacity(count);
+    for i in 0..count {
+        let item = nsarray_object_at_index(components, ptr::null(), i);
+        if let Some(s) = cfstring_to_rust(item.cast()) {
+            parts.push(s);
+        }
+    }
+    let path = parts.join("/");
+    cfstring_from_str(&path).cast_mut().cast()
+}
+
 extern "C" fn nsstring_string_with_utf8(_cls: Id, _cmd: Sel, cstr: *const c_char) -> Id {
     if cstr.is_null() {
         return ptr::null_mut();
@@ -159,6 +172,10 @@ fn register_nsstring() {
     ];
     let cls: &[(&str, usize)] = &[
         (
+            "pathWithComponents:",
+            nsstring_path_with_components as *const () as usize,
+        ),
+        (
             "stringWithUTF8String:",
             nsstring_string_with_utf8 as *const () as usize,
         ),
@@ -210,6 +227,31 @@ extern "C" fn nsarray_object_at_index(this: Id, _cmd: Sel, idx: usize) -> Id {
 
 extern "C" fn nsarray_add_object(this: Id, _cmd: Sel, obj: Id) {
     cf_array_append_value(this.cast(), obj.cast());
+}
+
+extern "C" fn nsarray_first_object(this: Id, _cmd: Sel) -> Id {
+    if nsarray_count(this, ptr::null()) == 0 {
+        return ptr::null_mut();
+    }
+    nsarray_object_at_index(this, ptr::null(), 0)
+}
+
+extern "C" fn nsarray_with_objects_count(
+    _cls: Id,
+    _cmd: Sel,
+    objects: *const Id,
+    count: usize,
+) -> Id {
+    if objects.is_null() || count == 0 {
+        return unsafe { cf_array_create(ptr::null(), ptr::null(), 0, ptr::null()) }
+            .cast_mut()
+            .cast();
+    }
+    // SAFETY: caller passes `count` Id values.
+    let slice = unsafe { std::slice::from_raw_parts(objects.cast::<*const std::ffi::c_void>(), count) };
+    unsafe { cf_array_create(ptr::null(), slice.as_ptr(), count as isize, ptr::null()) }
+        .cast_mut()
+        .cast()
 }
 
 extern "C" fn nsarray_next_object(this: Id, _cmd: Sel) -> Id {
@@ -293,6 +335,7 @@ fn register_nsarray() {
             nsarray_count_by_enumerating as *const () as usize,
         ),
         ("count", nsarray_count as *const () as usize),
+        ("firstObject", nsarray_first_object as *const () as usize),
         ("nextObject", nsarray_next_object as *const () as usize),
         (
             "objectEnumerator",
@@ -310,7 +353,13 @@ fn register_nsarray() {
         ("retain", cf_retain_imp as *const () as usize),
         ("release", cf_release_imp as *const () as usize),
     ];
-    let cls: &[(&str, usize)] = &[("array", nsarray_empty as *const () as usize)];
+    let cls: &[(&str, usize)] = &[
+        ("array", nsarray_empty as *const () as usize),
+        (
+            "arrayWithObjects:count:",
+            nsarray_with_objects_count as *const () as usize,
+        ),
+    ];
     register_native_class("NSArray", Some("NSObject"), 64, inst, cls);
     register_native_class(
         "NSMutableArray",
@@ -669,6 +718,58 @@ extern "C" fn nsbundle_object_for_info_key(this: Id, _cmd: Sel, key: Id) -> Id {
     ptr::null_mut()
 }
 
+extern "C" fn nsbundle_path_for_resource_of_type(
+    this: Id,
+    _cmd: Sel,
+    name: Id,
+    ext: Id,
+) -> Id {
+    let Some(name) = cfstring_to_rust(name.cast()) else {
+        return ptr::null_mut();
+    };
+    let ext = cfstring_to_rust(ext.cast()).unwrap_or_default();
+    let bundle_path = match unsafe { cf_payload_ref(this.cast()) } {
+        Some(CfPayload::Bundle(p)) => p.clone(),
+        _ => std::path::PathBuf::from("."),
+    };
+    tracing::info!(
+        "NSBundle pathForResource:ofType: name='{name}' ext='{ext}' bundle={}",
+        bundle_path.display()
+    );
+    let filename = if ext.is_empty() {
+        name.clone()
+    } else {
+        format!("{name}.{ext}")
+    };
+    let candidates = [
+        bundle_path.join(&filename),
+        bundle_path.join("Contents/Resources").join(&filename),
+        bundle_path.join("Resources").join(&filename),
+        bundle_path
+            .join("Contents/Frameworks/App.framework/Resources")
+            .join(&filename),
+        bundle_path
+            .join("Contents/Frameworks/App.framework/Versions/A/Resources")
+            .join(&filename),
+        bundle_path
+            .join("Contents/Frameworks/FlutterMacOS.framework/Resources")
+            .join(&filename),
+        bundle_path
+            .join("Contents/Frameworks/FlutterMacOS.framework/Versions/A/Resources")
+            .join(&filename),
+    ];
+    for c in candidates {
+        if c.exists() {
+            return cfstring_from_str(&c.to_string_lossy()).cast_mut().cast();
+        }
+    }
+    ptr::null_mut()
+}
+
+extern "C" fn nsbundle_for_class(_cls: Id, _cmd: Sel, _cls_obj: Id) -> Id {
+    nsbundle_main(ptr::null_mut(), ptr::null())
+}
+
 extern "C" fn nsbundle_bundle_url(this: Id, _cmd: Sel) -> Id {
     let path = nsbundle_bundle_path(this, ptr::null());
     let Some(s) = cfstring_to_rust(path.cast()) else {
@@ -719,6 +820,10 @@ fn register_nsbundle() {
         64,
         &[
             ("bundlePath", nsbundle_bundle_path as *const () as usize),
+            (
+                "pathForResource:ofType:",
+                nsbundle_path_for_resource_of_type as *const () as usize,
+            ),
             ("bundleURL", nsbundle_bundle_url as *const () as usize),
             (
                 "privateFrameworksURL",
@@ -736,6 +841,10 @@ fn register_nsbundle() {
             (
                 "bundleWithIdentifier:",
                 nsbundle_with_identifier as *const () as usize,
+            ),
+            (
+                "bundleForClass:",
+                nsbundle_for_class as *const () as usize,
             ),
         ],
     );
@@ -806,6 +915,24 @@ extern "C" fn nsfm_file_exists_at_path(_this: Id, _cmd: Sel, path: Id) -> bool {
     std::path::Path::new(&p).exists()
 }
 
+extern "C" fn nsfm_file_exists_at_path_is_dir(
+    _this: Id,
+    _cmd: Sel,
+    path: Id,
+    is_dir: *mut bool,
+) -> bool {
+    let Some(p) = cfstring_to_rust(path.cast()) else {
+        return false;
+    };
+    let pb = std::path::Path::new(&p);
+    let exists = pb.exists();
+    if exists && !is_dir.is_null() {
+        // SAFETY: caller provides a writable BOOL*.
+        unsafe { *is_dir = pb.is_dir() };
+    }
+    exists
+}
+
 extern "C" fn nsfm_urls_for_directory(_this: Id, _cmd: Sel, directory: usize, _domains: usize) -> Id {
     // Darwin NSSearchPathDirectory: NSApplicationSupportDirectory = 14,
     // NSCachesDirectory = 13, NSDocumentDirectory = 9, NSTemporaryDirectory = 36.
@@ -844,6 +971,10 @@ fn register_nsfilemanager() {
             (
                 "fileExistsAtPath:",
                 nsfm_file_exists_at_path as *const () as usize,
+            ),
+            (
+                "fileExistsAtPath:isDirectory:",
+                nsfm_file_exists_at_path_is_dir as *const () as usize,
             ),
             (
                 "URLsForDirectory:inDomains:",

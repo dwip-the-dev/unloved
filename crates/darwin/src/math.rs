@@ -744,6 +744,11 @@ pub unsafe extern "C" fn darwin_dlsym(
         _ => handle,
     };
     let name = unsafe { std::ffi::CStr::from_ptr(symbol) }.to_string_lossy();
+    // Guest-linked images (e.g. App.framework/App's AOT Dart snapshot symbols)
+    // are not visible to host `libc::dlsym`.
+    if let Some(addr) = crate::dyld::lookup_guest_global_symbol(&name) {
+        return addr as *mut c_void;
+    }
     let res = unsafe { libc::dlsym(linux_handle, symbol) };
     if res.is_null() {
         tracing::debug!("darwin_dlsym(handle={handle:?}, sym='{name}') -> null");

@@ -384,7 +384,6 @@ extern "C" fn nswindow_set_frame_display(this: Id, _cmd: Sel, frame: CGRect, _di
 }
 
 extern "C" fn nswindow_set_content_view_controller(this: Id, _cmd: Sel, vc: Id) {
-    tracing::info!("NSWindow setContentViewController: window={this:p} vc={vc:p}");
     if !vc.is_null() {
         // Retain controller for the lifetime of the window so FlutterViewController is not disposed.
         let _ = unloved_objc::objc_retain(vc);

@@ -306,3 +306,29 @@ pub unsafe extern "C" fn darwin_getsectiondata(
     }
     ptr::null()
 }
+
+/// Global symbol table of exports from linked guest Mach-O images, used for
+/// `dlsym(RTLD_DEFAULT, ...)` so guest plugins (notably Flutter's AOT Dart
+/// snapshot lookup for `kDartVmSnapshotData`) can resolve symbols embedded in
+/// bundled frameworks such as `App.framework/App`.
+fn guest_global_exports() -> &'static Mutex<std::collections::HashMap<String, usize>> {
+    static EXPORTS: OnceLock<Mutex<std::collections::HashMap<String, usize>>> = OnceLock::new();
+    EXPORTS.get_or_init(|| Mutex::new(std::collections::HashMap::new()))
+}
+
+/// Registers a guest export under both its raw (`_name`) and stripped (`name`) forms.
+pub fn register_guest_global_symbol(name: &str, addr: usize) {
+    let mut map = guest_global_exports().lock().unwrap();
+    map.entry(name.to_string()).or_insert(addr);
+    if let Some(stripped) = name.strip_prefix('_') {
+        map.entry(stripped.to_string()).or_insert(addr);
+    } else {
+        map.entry(format!("_{name}")).or_insert(addr);
+    }
+}
+
+/// Looks up a guest export by symbol name.
+#[must_use]
+pub fn lookup_guest_global_symbol(name: &str) -> Option<usize> {
+    guest_global_exports().lock().unwrap().get(name).copied()
+}

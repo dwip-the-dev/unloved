@@ -548,9 +548,7 @@ fn fire_signaled_sources(rl: &Arc<RunLoopObj>) -> bool {
             });
             if let Some((perform_fn, info)) = call {
                 fired = true;
-                tracing::debug!("pump: invoking CFRunLoopSource perform src={src_id:#x} info={info:#x} fn={:p}", perform_fn as *const ());
                 perform_fn(info as *mut c_void);
-                tracing::debug!("pump: source {src_id:#x} returned");
             }
         }
     }
@@ -605,9 +603,7 @@ fn fire_expired_timers(rl: &Arc<RunLoopObj>) -> (bool, Option<Duration>) {
 /// Non-blocking single pump of the main `CFRunLoop` + main dispatch queue
 /// (called from `NSApplication::run` each frame).
 pub fn pump_main_runloop() {
-    tracing::debug!("pump: drain_main_dispatch_queue");
     drain_main_dispatch_queue();
-    tracing::debug!("pump: drain done");
     if let Some(rl) = get_runloop(main_runloop_id()) {
         // Guest CFRunLoopSource perform callbacks can re-enter the ObjC runtime
         // from the UI thread and deadlock against the guest's message-loop

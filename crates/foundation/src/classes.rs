@@ -111,7 +111,7 @@ struct ErrorInfo {
 }
 
 static ERROR_INFO: OnceLock<Mutex<HashMap<usize, ErrorInfo>>> = OnceLock::new();
-static LOCK_STORE: OnceLock<Mutex<HashMap<usize, Box<Mutex<()>>>>> = OnceLock::new();
+static PTHREAD_LOCK_STORE: OnceLock<Mutex<HashMap<usize, Box<std::mem::MaybeUninit<libc::pthread_mutex_t>>>>> = OnceLock::new();
 static USER_DEFAULTS_MAP: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
 
 fn errors() -> &'static Mutex<HashMap<usize, ErrorInfo>> {
@@ -240,19 +240,32 @@ extern "C" fn ns_main_queue(cls: Id, _cmd: Sel) -> Id {
     *MAIN_Q.get_or_init(|| unloved_objc::objc_alloc_instance(cls_addr as _) as usize) as Id
 }
 
-extern "C" fn nslock_lock(this: Id, _cmd: Sel) {
-    let store = LOCK_STORE.get_or_init(|| Mutex::new(HashMap::new()));
-    let ptr_key = this as usize;
-    let mu_ptr = {
-        let mut g = store.lock().unwrap();
-        let boxed = g.entry(ptr_key).or_insert_with(|| Box::new(Mutex::new(())));
-        (&**boxed as *const Mutex<()>) as usize
-    };
-    let mu = unsafe { &*(mu_ptr as *const Mutex<()>) };
-    std::mem::forget(mu.lock());
+/// Returns the `pthread_mutex_t` backing an NSLock instance (with normal,
+/// non-recursive POSIX semantics so `unlock` actually releases the lock).
+fn ns_pthread_mutex(this: Id) -> *mut libc::pthread_mutex_t {
+    let store = PTHREAD_LOCK_STORE.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut g = store.lock().unwrap();
+    g.entry(this as usize)
+        .or_insert_with(|| {
+            let mut mu = Box::new(std::mem::MaybeUninit::<libc::pthread_mutex_t>::uninit());
+            // SAFETY: pthread_mutex_init initializes the allocation.
+            unsafe {
+                libc::pthread_mutex_init(mu.as_mut_ptr(), ptr::null());
+            }
+            mu
+        })
+        .as_mut_ptr()
 }
 
-extern "C" fn nslock_unlock(_this: Id, _cmd: Sel) {}
+extern "C" fn nslock_lock(this: Id, _cmd: Sel) {
+    // SAFETY: `ns_pthread_mutex` returns a live, initialized pthread mutex.
+    unsafe { libc::pthread_mutex_lock(ns_pthread_mutex(this)) };
+}
+
+extern "C" fn nslock_unlock(this: Id, _cmd: Sel) {
+    // SAFETY: `ns_pthread_mutex` returns a live, initialized pthread mutex.
+    unsafe { libc::pthread_mutex_unlock(ns_pthread_mutex(this)) };
+}
 
 // ---- NSJSONSerialization + NSLocale + NSThread (real implementations) ----
 
@@ -421,6 +434,12 @@ extern "C" fn nslocale_object_for_key(this: Id, _cmd: Sel, key: Id) -> Id {
 /// ObjC `BOOL` is an integer, so return `bool` (rax = 1) rather than an object pointer.
 extern "C" fn ns_thread_is_main_thread(_this: Id, _cmd: Sel) -> bool {
     true
+}
+
+/// `+[NSThread currentThread]` — singleton representing the host main thread.
+extern "C" fn ns_thread_current(cls: Id, _cmd: Sel) -> Id {
+    static MAIN_THREAD: OnceLock<usize> = OnceLock::new();
+    *MAIN_THREAD.get_or_init(|| unloved_objc::objc_alloc_instance(cls.cast()) as usize) as Id
 }
 
 /// `+[NSNull null]` — shared singleton representing a null message-codec value.
@@ -715,7 +734,10 @@ pub fn register_extended_foundation_classes() {
         Some("NSObject"),
         obj_sz,
         &[("isMainThread", ns_thread_is_main_thread as *const () as usize)],
-        &[("isMainThread", ns_thread_is_main_thread as *const () as usize)],
+        &[
+            ("isMainThread", ns_thread_is_main_thread as *const () as usize),
+            ("currentThread", ns_thread_current as *const () as usize),
+        ],
     );
 
     // Augment CF-backed bridge classes with commonly used methods.

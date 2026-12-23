@@ -112,6 +112,7 @@ fn execute_internal(
     }
 
     set_guest_executable_path(executable_path);
+    unloved_linker::install_guest_dl_hooks();
 
     let mut c_args = Vec::with_capacity(1 + args.len());
     c_args.push(CString::new(executable_path).map_err(|_| ExecutionError::InvalidArgument)?);

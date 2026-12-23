@@ -25,7 +25,7 @@ pub use errno::{
     darwin_error_ptr, linux_errno_to_darwin, set_darwin_errno, sync_darwin_errno_from_host,
 };
 pub use fs::darwin_open_flags_to_linux;
-pub use sys::set_guest_executable_path;
+pub use sys::{guest_executable_path, set_guest_executable_path};
 pub use tlv::{darwin_tlv_get_addr, register_tlv_template, TlvDescriptor};
 
 /// Errors produced by Darwin compatibility operations.

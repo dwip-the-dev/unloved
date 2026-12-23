@@ -160,9 +160,6 @@ impl ApplicationHandler for DesktopApp {
                 managed.window.request_redraw();
             }
             WindowEvent::RedrawRequested => {
-                if self.presented_frames == 0 {
-                    info!("First RedrawRequested for '{}'", managed.spec.title);
-                }
                 let size = managed.window.inner_size();
                 let w = size.width.max(1);
                 let h = size.height.max(1);

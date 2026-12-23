@@ -5,6 +5,8 @@
 //! and `LC_DYLD_INFO*` rebases/bindings, initializes Mach-O thread-local
 //! variables (`__thread_vars`), and collects image initializers.
 
+#![allow(clippy::items_after_test_module)]
+
 mod compat_stubs;
 pub mod compatibility;
 pub mod exports;
@@ -413,7 +415,25 @@ impl DynamicLinker {
                 &unit.path,
                 idx == main_idx,
             );
+            // Publish this image's exports to `dlsym(RTLD_DEFAULT, ...)` so guest
+            // plugins can resolve AOT symbols (e.g. kDartVmSnapshotData).
+            for (name, target) in &unit.exports {
+                if let ExportTarget::Address {
+                    offset,
+                    is_absolute,
+                } = target
+                {
+                    let addr = if *is_absolute {
+                        *offset as usize
+                    } else {
+                        start_addr.wrapping_add(*offset as usize)
+                    };
+                    unloved_darwin::dyld::register_guest_global_symbol(name, addr);
+                }
+            }
         }
+
+        install_guest_dl_hooks();
 
         let images = units.into_iter().map(|u| u.mapped).collect();
         Ok(LinkedProgram {
@@ -1607,4 +1627,106 @@ mod tests {
             )
             .is_none());
     }
+}
+
+// ---- Guest Mach-O dlopen/dlsym hooks ----
+
+fn guest_dl_handle_registry() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, usize>> {
+    static REG: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>> =
+        std::sync::OnceLock::new();
+    REG.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+extern "C" fn guest_macho_dlopen(
+    path: *const std::ffi::c_char,
+    _mode: std::ffi::c_int,
+) -> *mut std::ffi::c_void {
+    if path.is_null() {
+        return std::ptr::null_mut();
+    }
+    let raw = unsafe { std::ffi::CStr::from_ptr(path) }.to_string_lossy();
+    let p = Path::new(raw.as_ref());
+    if !p.exists() {
+        return std::ptr::null_mut();
+    }
+    let Ok((image, bytes)) = read_x86_64_macho_file(p) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(mapped) = MappedImage::load(&image, &bytes) else {
+        return std::ptr::null_mut();
+    };
+    let Ok(exports) = extract_exports(&image, &bytes, mapped.slide()) else {
+        return std::ptr::null_mut();
+    };
+    let base = mapped.base_addr();
+    let end = base + mapped.mapped_len();
+    let header = image
+        .segments
+        .iter()
+        .find(|s| s.name == "__TEXT")
+        .and_then(|s| mapped.resolve_guest_va(s.vmaddr))
+        .map(|ptr| ptr as usize)
+        .unwrap_or(base);
+    let _ = mapped.finalize_protections();
+    register_guest_dyld_image(header, mapped.slide() as isize, base, end, raw.as_ref(), false);
+    for (name, target) in &exports {
+        if let ExportTarget::Address {
+            offset,
+            is_absolute,
+        } = target
+        {
+            let addr = if *is_absolute {
+                *offset as usize
+            } else {
+                base.wrapping_add(*offset as usize)
+            };
+            unloved_darwin::dyld::register_guest_global_symbol(name, addr);
+        }
+    }
+    info!("guest dlopen mapped '{}' ({} exports)", raw, exports.len());
+    let canonical = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+    let handle = canonical.to_string_lossy().len() | 0x0000_d200_0000_0000;
+    guest_dl_handle_registry()
+        .lock()
+        .unwrap()
+        .insert(canonical, handle);
+    std::mem::forget(mapped);
+    handle as *mut std::ffi::c_void
+}
+
+extern "C" fn guest_macho_dlsym(
+    _handle: *mut std::ffi::c_void,
+    symbol: *const std::ffi::c_char,
+) -> *mut std::ffi::c_void {
+    if symbol.is_null() {
+        return std::ptr::null_mut();
+    }
+    let name = unsafe { std::ffi::CStr::from_ptr(symbol) }.to_string_lossy();
+    unloved_darwin::dyld::lookup_guest_global_symbol(&name)
+        .map_or(std::ptr::null_mut(), |addr| addr as *mut std::ffi::c_void)
+}
+
+/// Installs the guest Mach-O `dlopen`/`dlsym` hooks for this process and
+/// preloads the bundle's `App.framework` AOT executable so Flutter can resolve
+/// `kDartVmSnapshotData` et al. via `dlsym(RTLD_DEFAULT, ...)`.
+pub fn install_guest_dl_hooks() {
+    if let Some(exe) = unloved_darwin::guest_executable_path() {
+        let macos_dir = Path::new(&exe)
+            .parent()
+            .map(Path::to_path_buf)
+            .unwrap_or_default();
+        let candidates = [
+            macos_dir.join("../Frameworks/App.framework/Versions/A/App"),
+            macos_dir.join("../Frameworks/App.framework/App"),
+            macos_dir.join("../Frameworks/App.framework"),
+        ];
+        for c in candidates {
+            if c.exists() {
+                let cstr = std::ffi::CString::new(c.to_string_lossy().as_bytes()).unwrap_or_default();
+                guest_macho_dlopen(cstr.as_ptr(), 0);
+                break;
+            }
+        }
+    }
+    unloved_darwin::math::set_guest_dl_hooks(guest_macho_dlopen, guest_macho_dlsym);
 }

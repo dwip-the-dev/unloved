@@ -16,6 +16,15 @@ pub fn set_guest_executable_path(path: impl Into<String>) {
     }
 }
 
+/// Returns the recorded guest Mach-O executable path, if any.
+#[must_use]
+pub fn guest_executable_path() -> Option<String> {
+    EXEC_PATH
+        .get()
+        .and_then(|m| m.lock().ok().map(|g| g.clone()))
+        .filter(|s| !s.is_empty())
+}
+
 /// Darwin `_NSGetExecutablePath(char *buf, uint32_t *bufsize)`.
 ///
 /// # Safety
