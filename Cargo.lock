@@ -2376,6 +2376,7 @@ dependencies = [
  "tracing",
  "unloved-corefoundation",
  "unloved-darwin",
+ "unloved-graphics",
  "unloved-objc",
 ]
 

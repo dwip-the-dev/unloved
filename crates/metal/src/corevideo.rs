@@ -276,7 +276,11 @@ pub extern "C" fn cv_display_link_start(dl_ptr: *mut c_void) -> i32 {
                 if tick <= 3 || tick % 300 == 0 {
                     tracing::debug!("CVDisplayLink tick {tick}");
                 }
-                thread::sleep(Duration::from_nanos(period));
+                // Pace the link to the window's real presentation cadence when
+                // a window is presenting; otherwise fall back to the nominal
+                // refresh period of the display link.
+                let expected = Duration::from_nanos(period);
+                let _ = unloved_graphics::vsync::wait_for_next_tick(expected);
             }
         })
         .ok();

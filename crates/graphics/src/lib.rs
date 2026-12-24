@@ -5,6 +5,7 @@
 //! for `CoreGraphics` (`CGContext`).
 
 pub mod gpu;
+pub mod vsync;
 
 use thiserror::Error;
 

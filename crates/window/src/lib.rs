@@ -222,6 +222,7 @@ impl ApplicationHandler for DesktopApp {
 
                 match presented {
                     Ok(()) => {
+                        unloved_graphics::vsync::notify_frame_presented();
                         self.presented_frames += 1;
                         if let Some(limit) = self.auto_close_after_frames {
                             if self.presented_frames >= limit {
