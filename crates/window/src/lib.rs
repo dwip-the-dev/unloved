@@ -6,7 +6,8 @@ use std::time::Duration;
 
 use softbuffer::{Context, Surface};
 use thiserror::Error;
-use tracing::{debug, info};
+use tracing::{debug, info, warn};
+use unloved_graphics::gpu::GpuPresenter;
 use unloved_graphics::Framebuffer;
 use winit::application::ApplicationHandler;
 use winit::dpi::LogicalSize;
@@ -60,8 +61,13 @@ pub type RenderCallback = Box<dyn FnMut(&mut Framebuffer)>;
 struct ManagedWindow {
     spec: WindowSpec,
     window: Arc<Window>,
-    surface: Surface<Arc<Window>, Arc<Window>>,
+    /// GPU presenter (wgpu) used when available.
+    gpu: Option<GpuPresenter>,
+    /// Software fallback surface.
+    surface: Option<Surface<Arc<Window>, Arc<Window>>>,
     framebuffer: Framebuffer,
+    /// Reusable RGBA8 upload buffer for the GPU path.
+    rgba: Vec<u8>,
     on_render: RenderCallback,
 }
 
@@ -100,40 +106,57 @@ impl ApplicationHandler for DesktopApp {
             }
         };
 
-        let context = match Context::new(Arc::clone(&window)) {
-            Ok(c) => c,
-            Err(err) => {
-                self.last_error = Some(WindowError::Surface(err.to_string()));
-                event_loop.exit();
-                return;
-            }
-        };
-        let surface = match Surface::new(&context, Arc::clone(&window)) {
-            Ok(s) => s,
-            Err(err) => {
-                self.last_error = Some(WindowError::Surface(err.to_string()));
-                event_loop.exit();
-                return;
-            }
-        };
-
         let phys = window.inner_size();
         let w = phys.width.max(1);
         let h = phys.height.max(1);
+
+        // Prefer the wgpu path; fall back to the CPU softbuffer presenter when
+        // no GPU adapter or surface is available.
+        let gpu = match GpuPresenter::new(Arc::clone(&window), w, h) {
+            Ok(presenter) => Some(presenter),
+            Err(err) => {
+                warn!("GPU presenter unavailable ({err}); falling back to software presentation");
+                None
+            }
+        };
+        let surface = if gpu.is_some() {
+            None
+        } else {
+            let context = match Context::new(Arc::clone(&window)) {
+                Ok(c) => c,
+                Err(err) => {
+                    self.last_error = Some(WindowError::Surface(err.to_string()));
+                    event_loop.exit();
+                    return;
+                }
+            };
+            match Surface::new(&context, Arc::clone(&window)) {
+                Ok(s) => Some(s),
+                Err(err) => {
+                    self.last_error = Some(WindowError::Surface(err.to_string()));
+                    event_loop.exit();
+                    return;
+                }
+            }
+        };
+
         info!(
-            "Opened Linux window '{}' ({}x{}, scale={})",
+            "Opened Linux window '{}' ({}x{}, scale={}, {})",
             spec.title,
             w,
             h,
-            window.scale_factor()
+            window.scale_factor(),
+            if gpu.is_some() { "wgpu" } else { "software" }
         );
         window.request_redraw();
 
         self.managed = Some(ManagedWindow {
             spec,
             window,
+            gpu,
             surface,
             framebuffer: Framebuffer::new(w as usize, h as usize),
+            rgba: Vec::new(),
             on_render,
         });
     }
@@ -157,6 +180,9 @@ impl ApplicationHandler for DesktopApp {
                 let w = new_size.width.max(1);
                 let h = new_size.height.max(1);
                 managed.framebuffer.resize(w as usize, h as usize);
+                if let Some(gpu) = managed.gpu.as_mut() {
+                    gpu.resize(w, h);
+                }
                 managed.window.request_redraw();
             }
             WindowEvent::RedrawRequested => {
@@ -166,35 +192,50 @@ impl ApplicationHandler for DesktopApp {
                 managed.framebuffer.resize(w as usize, h as usize);
                 (managed.on_render)(&mut managed.framebuffer);
 
-                if let (Some(nzw), Some(nzh)) = (NonZeroU32::new(w), NonZeroU32::new(h)) {
-                    if let Err(err) = managed.surface.resize(nzw, nzh) {
-                        self.last_error = Some(WindowError::Surface(err.to_string()));
-                        event_loop.exit();
-                        return;
+                let presented = if let Some(gpu) = managed.gpu.as_mut() {
+                    managed.framebuffer.copy_rgba8_into(&mut managed.rgba);
+                    match gpu.present_rgba(w, h, &managed.rgba) {
+                        Ok(()) => Ok(()),
+                        Err(err) => Err(err.to_string()),
                     }
-                    match managed.surface.buffer_mut() {
-                        Ok(mut buf) => {
-                            managed.framebuffer.copy_into_slice(&mut buf);
-                            if let Err(err) = buf.present() {
+                } else if let (Some(nzw), Some(nzh)) = (NonZeroU32::new(w), NonZeroU32::new(h)) {
+                    match managed.surface.as_mut() {
+                        Some(surface) => {
+                            if let Err(err) = surface.resize(nzw, nzh) {
                                 self.last_error = Some(WindowError::Surface(err.to_string()));
                                 event_loop.exit();
                                 return;
                             }
-                            self.presented_frames += 1;
-                            if let Some(limit) = self.auto_close_after_frames {
-                                if self.presented_frames >= limit {
-                                    event_loop.exit();
-                                    return;
+                            match surface.buffer_mut() {
+                                Ok(mut buf) => {
+                                    managed.framebuffer.copy_into_slice(&mut buf);
+                                    buf.present().map_err(|e| e.to_string())
                                 }
+                                Err(err) => Err(err.to_string()),
                             }
-                            // Keep repainting in interactive mode so guest frames
-                            // and animation reach the Linux surface.
-                            managed.window.request_redraw();
                         }
-                        Err(err) => {
-                            self.last_error = Some(WindowError::Surface(err.to_string()));
-                            event_loop.exit();
+                        None => Err("no window surface".to_string()),
+                    }
+                } else {
+                    Ok(())
+                };
+
+                match presented {
+                    Ok(()) => {
+                        self.presented_frames += 1;
+                        if let Some(limit) = self.auto_close_after_frames {
+                            if self.presented_frames >= limit {
+                                event_loop.exit();
+                                return;
+                            }
                         }
+                        // Keep repainting in interactive mode so guest frames
+                        // and animation reach the Linux surface.
+                        managed.window.request_redraw();
+                    }
+                    Err(err) => {
+                        self.last_error = Some(WindowError::Surface(err));
+                        event_loop.exit();
                     }
                 }
             }

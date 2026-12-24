@@ -4,6 +4,8 @@
 //! on Linux Wayland/X11 and provides clipped RGBA fill/stroke/blit primitives
 //! for `CoreGraphics` (`CGContext`).
 
+pub mod gpu;
+
 use thiserror::Error;
 
 /// Errors produced by the graphics subsystem.
@@ -167,6 +169,18 @@ impl Framebuffer {
     }
 
     /// Copies pixels into a `softbuffer` destination slice.
+    /// Converts the XRGB pixels into tightly packed RGBA8 bytes for GPU upload.
+    pub fn copy_rgba8_into(&self, dst: &mut Vec<u8>) {
+        dst.clear();
+        dst.reserve(self.pixels.len() * 4);
+        for px in &self.pixels {
+            dst.push(((px >> 16) & 0xff) as u8);
+            dst.push(((px >> 8) & 0xff) as u8);
+            dst.push((px & 0xff) as u8);
+            dst.push(0xff);
+        }
+    }
+
     pub fn copy_into_slice(&self, dst: &mut [u32]) {
         let len = dst.len().min(self.pixels.len());
         dst[..len].copy_from_slice(&self.pixels[..len]);
