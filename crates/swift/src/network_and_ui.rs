@@ -353,6 +353,137 @@ extern "C" fn swift_task_create(
     swift_alloc_object(MD_INT.metadata_ptr(), 64, 15)
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SwiftDataPair {
+    word0: u64,
+    word1: u64,
+}
+
+extern "C" fn swift_data_bridge_from_objc(ns_data: Id) -> SwiftDataPair {
+    if !ns_data.is_null() {
+        let _ = unloved_objc::objc_retain(ns_data);
+    }
+    SwiftDataPair {
+        word0: ns_data as u64,
+        word1: 0,
+    }
+}
+
+extern "C" fn swift_data_bridge_to_objc(data: SwiftDataPair) -> Id {
+    if data.word0 == 0 {
+        return ptr::null_mut();
+    }
+    let ptr_addr = data.word0 as usize;
+    if ptr_addr >= 0x0000_0001_0000_0000 && ptr_addr < 0x0000_8000_0000_0000 && (ptr_addr & 7) == 0
+    {
+        return unloved_objc::objc_retain(data.word0 as Id);
+    }
+    ptr::null_mut()
+}
+
+extern "C" fn swift_data_storage_bytes(storage: Id) -> *const u8 {
+    if storage.is_null() {
+        return ptr::null();
+    }
+    unloved_corefoundation::cf_data_get_byte_ptr(storage.cast())
+}
+
+extern "C" fn swift_data_storage_length(storage: Id) -> isize {
+    if storage.is_null() {
+        return 0;
+    }
+    unloved_corefoundation::cf_data_get_length(storage.cast())
+}
+
+extern "C" fn swift_data_storage_offset(_storage: Id) -> isize {
+    0
+}
+
+pub extern "C" fn swift_array_bridge_to_objc(storage: *const c_void) -> Id {
+    if storage.is_null()
+        || storage == (&raw const crate::overlays::SWIFT_EMPTY_ARRAY_STORAGE).cast()
+    {
+        return unsafe {
+            unloved_corefoundation::cf_array_create(ptr::null(), ptr::null(), 0, ptr::null())
+        }
+        .cast_mut()
+        .cast();
+    }
+    if unsafe { unloved_corefoundation::cf_payload_ref(storage) }.is_some() {
+        return unloved_objc::objc_retain(storage.cast_mut().cast());
+    }
+    let addr = storage as usize;
+    if addr < 0x0000_0001_0000_0000 || addr >= 0x0000_8000_0000_0000 || (addr & 7) != 0 {
+        return unsafe {
+            unloved_corefoundation::cf_array_create(ptr::null(), ptr::null(), 0, ptr::null())
+        }
+        .cast_mut()
+        .cast();
+    }
+    let words = storage.cast::<usize>();
+    let count = unsafe { *words.add(2) };
+    if count == 0 || count > 100_000 {
+        return unsafe {
+            unloved_corefoundation::cf_array_create(ptr::null(), ptr::null(), 0, ptr::null())
+        }
+        .cast_mut()
+        .cast();
+    }
+    // Heuristic for Swift `_ContiguousArrayStorage<Any?>` (32-byte existential slots)
+    // vs `_ContiguousArrayStorage<AnyObject/Id>` (8-byte object slots).
+    let slot0_md = unsafe { *words.add(7) };
+    let is_existential_array = slot0_md >= 0x0000_0001_0000_0000
+        && slot0_md < 0x0000_8000_0000_0000
+        && (slot0_md & 7) == 0;
+    static LOG_CNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+    if LOG_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
+        let w4 = unsafe { *words.add(4) };
+        let w5 = unsafe { *words.add(5) };
+        tracing::info!(
+            "swift_array_bridge_to_objc storage={storage:?} count={count} exist={is_existential_array} w4={w4:#x} w5={w5:#x} md={slot0_md:#x}"
+        );
+    }
+    let mut items: Vec<*const c_void> = Vec::with_capacity(count);
+    for i in 0..count {
+        if is_existential_array {
+            let elem_ptr = unsafe { words.add(4 + i * 4) };
+            let md = unsafe { *elem_ptr.add(3) };
+            let bridged = if md == 0 {
+                unloved_corefoundation::cf_null_singleton() as *const c_void
+            } else {
+                crate::stdlib_extra::swift_bridge_anything_to_objc(
+                    elem_ptr.cast(),
+                    md as *const c_void,
+                )
+                .cast()
+            };
+            items.push(if bridged.is_null() {
+                unloved_corefoundation::cf_null_singleton() as *const c_void
+            } else {
+                bridged
+            });
+        } else {
+            let val = unsafe { *words.add(4 + i) };
+            items.push(if val == 0 {
+                unloved_corefoundation::cf_null_singleton() as *const c_void
+            } else {
+                val as *const c_void
+            });
+        }
+    }
+    unsafe {
+        unloved_corefoundation::cf_array_create(
+            ptr::null(),
+            items.as_ptr(),
+            items.len() as isize,
+            ptr::null(),
+        )
+    }
+    .cast_mut()
+    .cast()
+}
+
 extern "C" fn swift_store_new_obj() -> *mut c_void {
     swift_alloc_object(MD_INT.metadata_ptr(), 48, 7)
 }
@@ -360,6 +491,139 @@ extern "C" fn swift_store_new_obj() -> *mut c_void {
 extern "C" fn swift_fatal_set_hashable(md: *const c_void) -> ! {
     tracing::error!("Swift collection key/element violates Hashable requirements: {md:?}");
     std::process::abort();
+}
+
+fn alloc_set_storage(min_cap: usize, element_md: *const c_void) -> *mut c_void {
+    let mut scale: u8 = 1;
+    while (1usize << scale) < min_cap.saturating_mul(2).max(4) {
+        scale += 1;
+    }
+    let bucket_count = 1usize << scale;
+    let elem_stride = if (element_md as usize) >= 0x0000_0001_0000_0000 {
+        let vwt_ptr = unsafe { *element_md.cast::<usize>().offset(-1) };
+        if vwt_ptr >= 0x0000_0001_0000_0000 && vwt_ptr < 0x0000_8000_0000_0000 && (vwt_ptr & 7) == 0
+        {
+            let stride = unsafe { *(vwt_ptr as *const usize).add(9) }; // ValueWitnessTable::stride
+            stride.clamp(8, 64)
+        } else {
+            16
+        }
+    } else {
+        16
+    };
+    let bitset_words = (bucket_count + 63) / 64;
+    let header_bytes = 0x38 + bitset_words * 8;
+    let elems_offset = (header_bytes + 15) & !15;
+    let total_bytes = elems_offset + bucket_count * elem_stride;
+    let storage = swift_alloc_object(
+        crate::overlays::MD_SET.metadata_ptr(),
+        total_bytes,
+        7,
+    );
+    if storage.is_null() {
+        return (&raw const crate::overlays::SWIFT_EMPTY_SET_SINGLETON) as *mut c_void;
+    }
+    let base = storage.cast::<u8>();
+    unsafe {
+        ptr::write_bytes(base.add(0x10), 0, total_bytes - 0x10);
+        let words = base.cast::<usize>();
+        *words.add(2) = 0; // +0x10: count
+        *words.add(3) = (bucket_count * 3) / 4; // +0x18: load capacity
+        *base.add(0x20) = scale; // +0x20: scale
+        *words.add(5) = 0; // +0x28: seed
+        *words.add(6) = base.add(elems_offset) as usize; // +0x30: rawElements
+    }
+    storage
+}
+
+extern "C" fn swift_set_init_min_capacity(
+    min_cap: usize,
+    element_md: *const c_void,
+    _hashable_wt: *const c_void,
+) -> *mut c_void {
+    alloc_set_storage(min_cap, element_md)
+}
+
+extern "C" fn swift_set_storage_resize(
+    original: *const c_void,
+    capacity: usize,
+    _move_elems: bool,
+    element_md: *const c_void,
+) -> *mut c_void {
+    let orig_cap = if !original.is_null() {
+        unsafe { *original.cast::<usize>().add(3) }
+    } else {
+        0
+    };
+    let target = capacity.max(orig_cap.saturating_mul(2)).max(4);
+    alloc_set_storage(target, element_md)
+}
+
+extern "C" fn swift_set_storage_copy(
+    original: *const c_void,
+    element_md: *const c_void,
+) -> *mut c_void {
+    let orig_cap = if !original.is_null() {
+        unsafe { *original.cast::<usize>().add(3) }
+    } else {
+        0
+    };
+    alloc_set_storage(orig_cap.max(4), element_md)
+}
+
+fn alloc_dict_storage(min_cap: usize) -> *mut c_void {
+    let mut scale: u8 = 1;
+    while (1usize << scale) < min_cap.saturating_mul(2).max(4) {
+        scale += 1;
+    }
+    let bucket_count = 1usize << scale;
+    let bitset_words = (bucket_count + 63) / 64;
+    let header_bytes = 0x40 + bitset_words * 8;
+    let keys_offset = (header_bytes + 15) & !15;
+    let vals_offset = keys_offset + bucket_count * 16;
+    let total_bytes = vals_offset + bucket_count * 32;
+    let storage = swift_alloc_object(
+        crate::overlays::MD_DICTIONARY.metadata_ptr(),
+        total_bytes,
+        7,
+    );
+    if storage.is_null() {
+        return (&raw const crate::overlays::SWIFT_EMPTY_DICTIONARY_SINGLETON) as *mut c_void;
+    }
+    let base = storage.cast::<u8>();
+    unsafe {
+        ptr::write_bytes(base.add(0x10), 0, total_bytes - 0x10);
+        let words = base.cast::<usize>();
+        *words.add(2) = 0; // +0x10: count
+        *words.add(3) = (bucket_count * 3) / 4; // +0x18: load capacity
+        *base.add(0x20) = scale; // +0x20: scale
+        *words.add(5) = 0; // +0x28: seed
+        *words.add(6) = base.add(keys_offset) as usize; // +0x30: rawKeys
+        *words.add(7) = base.add(vals_offset) as usize; // +0x38: rawValues
+    }
+    storage
+}
+
+extern "C" fn swift_dict_storage_resize(
+    original: *const c_void,
+    capacity: usize,
+    _move_elems: bool,
+) -> *mut c_void {
+    let orig_cap = if !original.is_null() {
+        unsafe { *original.cast::<usize>().add(3) }
+    } else {
+        0
+    };
+    alloc_dict_storage(capacity.max(orig_cap.saturating_mul(2)).max(4))
+}
+
+extern "C" fn swift_dict_storage_copy(original: *const c_void) -> *mut c_void {
+    let orig_cap = if !original.is_null() {
+        unsafe { *original.cast::<usize>().add(3) }
+    } else {
+        0
+    };
+    alloc_dict_storage(orig_cap.max(4))
 }
 
 extern "C" fn swift_nslog(a: u64, b: u64, _args: *const c_void) {
@@ -438,11 +702,23 @@ pub fn resolve_network_and_ui_symbol(normalized: &str) -> Option<usize> {
         | "$ss53KEY_TYPE_OF_DICTIONARY_VIOLATES_HASHABLE_REQUIREMENTSys5NeverOypXpF" => {
             swift_fatal_set_hashable as *const () as usize
         }
+        "$sSh15minimumCapacityShyxGSi_tcfC" => swift_set_init_min_capacity as *const () as usize,
+        "$ss11_SetStorageC4copy8originalAByxGs05__RawaB0C_tFZ" => {
+            swift_set_storage_copy as *const () as usize
+        }
+        "$ss11_SetStorageC6resize8original8capacity4moveAByxGs05__RawaB0C_SiSbtFZ" => {
+            swift_set_storage_resize as *const () as usize
+        }
+        "$ss18_DictionaryStorageC4copy8originalAByxq_Gs05__RawaB0C_tFZ" => {
+            swift_dict_storage_copy as *const () as usize
+        }
+        "$ss18_DictionaryStorageC6resize8original8capacity4moveAByxq_Gs05__RawaB0C_SiSbtFZ" => {
+            swift_dict_storage_resize as *const () as usize
+        }
         "$sSH13_rawHashValue4seedS2i_tFTj"
         | "$sSR5start5countSRyxGSPyxGSg_SitcfC"
         | "$sSS10describingSSx_tclufC"
         | "$sSa28_allocateBufferUninitialized15minimumCapacitys06_ArrayB0VyxGSi_tFZ"
-        | "$sSh15minimumCapacityShyxGSi_tcfC"
         | "$sSzsE11descriptionSSvg"
         | "$ss10_HashTableV12previousHole6beforeAB6BucketVAF_tF"
         | "$ss10debugPrint_9separator10terminatoryypd_S2StF"
@@ -450,8 +726,6 @@ pub fn resolve_network_and_ui_symbol(normalized: &str) -> Option<usize> {
         | "$ss11AnyHashableV2eeoiySbAB_ABtFZ"
         | "$ss11AnyHashableV4hash4intoys6HasherVz_tF"
         | "$ss11AnyHashableV9hashValueSivg"
-        | "$ss11_SetStorageC4copy8originalAByxGs05__RawaB0C_tFZ"
-        | "$ss11_SetStorageC6resize8original8capacity4moveAByxGs05__RawaB0C_SiSbtFZ"
         | "$ss11_StringGutsV16_foreignCopyUTF84intoSiSgSrys5UInt8VG_tF"
         | "$ss11_StringGutsV16_slowWithCStringyxxSPys4Int8VGKXEKlF"
         | "$ss12_ArrayBufferV19firstElementAddressSpyxGvg"
@@ -460,8 +734,6 @@ pub fn resolve_network_and_ui_symbol(normalized: &str) -> Option<usize> {
         | "$ss15ContiguousArrayVyAByxGqd__c7ElementQyd__RszSTRd__lufC"
         | "$ss15_print_unlockedyyx_q_zts16TextOutputStreamR_r0_lF"
         | "$ss17_bridgeCocoaArrayySayxGyXllF"
-        | "$ss18_DictionaryStorageC4copy8originalAByxq_Gs05__RawaB0C_tFZ"
-        | "$ss18_DictionaryStorageC6resize8original8capacity4moveAByxq_Gs05__RawaB0C_SiSbtFZ"
         | "$ss19_HasContiguousBytesP010withUnsafeC0yqd__qd__SWKXEKlFTj"
         | "$ss19_HasContiguousBytesP09_providesbC6NoCopySbvgTj"
         | "$ss22_ContiguousArrayBufferV19firstElementAddressSpyxGvg"
@@ -504,11 +776,27 @@ pub fn resolve_network_and_ui_symbol(normalized: &str) -> Option<usize> {
         "$s10Foundation11JSONDecoderCACycfc"
         | "$s10Foundation11JSONEncoderCACycfc"
         | "$s10Foundation15AffineTransformVACycfC" => swift_store_new_obj as *const () as usize,
+        "$s10Foundation4DataV36_unconditionallyBridgeFromObjectiveCyACSo6NSDataCSgFZ" => {
+            swift_data_bridge_from_objc as *const () as usize
+        }
+        "$s10Foundation4DataV19_bridgeToObjectiveCSo6NSDataCyF" => {
+            swift_data_bridge_to_objc as *const () as usize
+        }
+        "$s10Foundation13__DataStorageC6_bytesSvSgvg" => {
+            swift_data_storage_bytes as *const () as usize
+        }
+        "$s10Foundation13__DataStorageC7_lengthSivg" => {
+            swift_data_storage_length as *const () as usize
+        }
+        "$s10Foundation13__DataStorageC7_offsetSivg" => {
+            swift_data_storage_offset as *const () as usize
+        }
+        "$sSa10FoundationE19_bridgeToObjectiveCSo7NSArrayCyF" => {
+            swift_array_bridge_to_objc as *const () as usize
+        }
         "$s10Foundation3URLV36_unconditionallyBridgeFromObjectiveCyACSo5NSURLCSgFZ"
-        | "$s10Foundation4DataV36_unconditionallyBridgeFromObjectiveCyACSo6NSDataCSgFZ"
         | "$s10Foundation4DateV19_bridgeToObjectiveCSo6NSDateCyF"
         | "$s10Foundation6LocaleV19_bridgeToObjectiveCSo8NSLocaleCyF"
-        | "$sSa10FoundationE19_bridgeToObjectiveCSo7NSArrayCyF"
         | "$sSa10FoundationE36_unconditionallyBridgeFromObjectiveCySayxGSo7NSArrayCSgFZ"
         | "$sSh10FoundationE19_bridgeToObjectiveCSo5NSSetCyF"
         | "$sSi10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF" => {
@@ -517,9 +805,6 @@ pub fn resolve_network_and_ui_symbol(normalized: &str) -> Option<usize> {
         "$s10Foundation11JSONDecoderC6decode_4fromxxm_AA4DataVtKSeRzlFTj"
         | "$s10Foundation11JSONEncoderC6encodeyAA4DataVxKSERzlFTj"
         | "$s10Foundation12NotificationV36_unconditionallyBridgeFromObjectiveCyACSo14NSNotificationCSgFZ"
-        | "$s10Foundation13__DataStorageC6_bytesSvSgvg"
-        | "$s10Foundation13__DataStorageC7_lengthSivg"
-        | "$s10Foundation13__DataStorageC7_offsetSivg"
         | "$s10Foundation15AffineTransformV19_bridgeToObjectiveCSo08NSAffineC0CyF"
         | "$s10Foundation15AffineTransformV6rotate9byRadiansy12CoreGraphics7CGFloatV_tF"
         | "$s10Foundation15AffineTransformV9translate1x1yy12CoreGraphics7CGFloatV_AItF"
@@ -536,7 +821,6 @@ pub fn resolve_network_and_ui_symbol(normalized: &str) -> Option<usize> {
         | "$s10Foundation3URLV6stringACSgSSh_tcfC"
         | "$s10Foundation4DataV13_copyContents12initializingAC8IteratorV_SitSrys5UInt8VG_tF"
         | "$s10Foundation4DataV13base64Encoded7optionsACSgSSh_So27NSDataBase64DecodingOptionsVtcfC"
-        | "$s10Foundation4DataV19_bridgeToObjectiveCSo6NSDataCyF"
         | "$s10Foundation4UUIDV10uuidStringACSgSSh_tcfC"
         | "$s12CoreGraphics7CGFloatV10FoundationE10truncatingACSo8NSNumberCh_tcfC"
         | "$sSD10FoundationE26_forceBridgeFromObjectiveC_6resultySo12NSDictionaryC_SDyxq_GSgztFZ"

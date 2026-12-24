@@ -132,9 +132,101 @@ pub unsafe extern "C" fn darwin_read(fd: c_int, buf: *mut c_void, count: usize) 
     rc
 }
 
+const SYSTEM_VERSION_PLIST: &[u8] = br#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<key>ProductBuildVersion</key>
+	<string>23F79</string>
+	<key>ProductCopyright</key>
+	<string>1983-2024 Apple Inc.</string>
+	<key>ProductName</key>
+	<string>macOS</string>
+	<key>ProductUserVisibleVersion</key>
+	<string>14.5</string>
+	<key>ProductVersion</key>
+	<string>14.5</string>
+	<key>iOSSupportVersion</key>
+	<string>17.5</string>
+</dict>
+</plist>
+"#;
+
+fn virtual_file_bytes(path: *const c_char) -> Option<&'static [u8]> {
+    if path.is_null() {
+        return None;
+    }
+    // SAFETY: Caller passes a valid NUL-terminated C string.
+    let s = unsafe { std::ffi::CStr::from_ptr(path) }.to_string_lossy();
+    if s == "/System/Library/CoreServices/SystemVersion.plist"
+        || s == "/System/Library/CoreServices/ServerVersion.plist"
+    {
+        return Some(SYSTEM_VERSION_PLIST);
+    }
+    None
+}
+
+fn open_virtual_memfd(bytes: &[u8]) -> c_int {
+    // SAFETY: Linux memfd_create with static NUL-terminated name.
+    let fd = unsafe { libc::memfd_create(c"unloved_virtual_plist".as_ptr(), libc::MFD_CLOEXEC) };
+    if fd < 0 {
+        return -1;
+    }
+    let mut written = 0usize;
+    while written < bytes.len() {
+        let rc = unsafe {
+            libc::write(
+                fd,
+                bytes[written..].as_ptr().cast(),
+                bytes.len() - written,
+            )
+        };
+        if rc <= 0 {
+            unsafe { libc::close(fd) };
+            return -1;
+        }
+        written += rc as usize;
+    }
+    unsafe { libc::lseek(fd, 0, libc::SEEK_SET) };
+    fd
+}
+
+/// Opens a virtual macOS system file (e.g. `SystemVersion.plist`) or delegates to host `fopen`.
+///
+/// # Safety
+/// `path` and `mode` must be valid NUL-terminated C strings.
+pub unsafe extern "C" fn darwin_fopen(
+    path: *const c_char,
+    mode: *const c_char,
+) -> *mut libc::FILE {
+    if let Some(bytes) = virtual_file_bytes(path) {
+        let fd = open_virtual_memfd(bytes);
+        if fd >= 0 {
+            let file = unsafe { libc::fdopen(fd, mode) };
+            if !file.is_null() {
+                return file;
+            }
+            unsafe { libc::close(fd) };
+        }
+    }
+    let file = unsafe { libc::fopen(path, mode) };
+    if file.is_null() {
+        sync_darwin_errno_from_host();
+    }
+    file
+}
+
 /// # Safety
 /// `path` must be a valid NUL-terminated C string.
 pub unsafe extern "C" fn darwin_open(path: *const c_char, flags: c_int, mode: c_uint) -> c_int {
+    if let Some(bytes) = virtual_file_bytes(path) {
+        if (flags & 0x3) == 0 {
+            let fd = open_virtual_memfd(bytes);
+            if fd >= 0 {
+                return fd;
+            }
+        }
+    }
     let linux_flags = darwin_open_flags_to_linux(flags);
     // SAFETY: Caller provides valid `path`.
     let fd = unsafe { libc::open(path, linux_flags, mode as libc::mode_t) };
@@ -224,6 +316,16 @@ pub extern "C" fn darwin_fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
 pub unsafe extern "C" fn darwin_stat(path: *const c_char, buf: *mut DarwinStat) -> c_int {
     if buf.is_null() {
         return -1;
+    }
+    if let Some(bytes) = virtual_file_bytes(path) {
+        let mut st: DarwinStat = unsafe { std::mem::zeroed() };
+        st.st_mode = 0o100444;
+        st.st_nlink = 1;
+        st.st_size = bytes.len() as i64;
+        st.st_blksize = 4096;
+        st.st_blocks = ((bytes.len() + 511) / 512) as i64;
+        unsafe { *buf = st };
+        return 0;
     }
     // SAFETY: Zeroed stack `libc::stat`.
     let mut st: libc::stat = unsafe { std::mem::zeroed() };
@@ -323,6 +425,13 @@ pub unsafe extern "C" fn darwin_rename(old: *const c_char, new: *const c_char) -
 /// # Safety
 /// `path` must be a valid C string.
 pub unsafe extern "C" fn darwin_access(path: *const c_char, mode: c_int) -> c_int {
+    if virtual_file_bytes(path).is_some() {
+        return if (mode & libc::W_OK) != 0 || (mode & libc::X_OK) != 0 {
+            -1
+        } else {
+            0
+        };
+    }
     // SAFETY: Caller passes valid string.
     let rc = unsafe { libc::access(path, mode) };
     if rc < 0 {
@@ -522,8 +631,18 @@ pub unsafe extern "C" fn darwin_openat(
     flags: c_int,
     mode: c_uint,
 ) -> c_int {
+    if let Some(bytes) = virtual_file_bytes(path) {
+        if (flags & 0x3) == 0 {
+            let fd = open_virtual_memfd(bytes);
+            if fd >= 0 {
+                return fd;
+            }
+        }
+    }
+    // Darwin AT_FDCWD is -2; Linux AT_FDCWD is -100.
+    let linux_dirfd = if dirfd == -2 { libc::AT_FDCWD } else { dirfd };
     let linux_flags = darwin_open_flags_to_linux(flags);
-    let rc = unsafe { libc::openat(dirfd, path, linux_flags, mode) };
+    let rc = unsafe { libc::openat(linux_dirfd, path, linux_flags, mode) };
     if rc < 0 {
         sync_darwin_errno_from_host();
     }

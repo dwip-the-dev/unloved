@@ -113,20 +113,41 @@ struct ErrorInfo {
 static ERROR_INFO: OnceLock<Mutex<HashMap<usize, ErrorInfo>>> = OnceLock::new();
 static PTHREAD_LOCK_STORE: OnceLock<Mutex<HashMap<usize, Box<std::mem::MaybeUninit<libc::pthread_mutex_t>>>>> = OnceLock::new();
 static USER_DEFAULTS_MAP: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
-static MAP_TABLES: OnceLock<Mutex<HashMap<usize, HashMap<usize, usize>>>> = OnceLock::new();
+struct MapTableState {
+    entries: HashMap<usize, (usize, usize)>,
+    strong_keys: bool,
+    strong_values: bool,
+}
 
-fn map_tables() -> &'static Mutex<HashMap<usize, HashMap<usize, usize>>> {
+static MAP_TABLES: OnceLock<Mutex<HashMap<usize, MapTableState>>> = OnceLock::new();
+
+fn map_tables() -> &'static Mutex<HashMap<usize, MapTableState>> {
     MAP_TABLES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn new_map_table(cls: Id, strong_keys: bool, strong_values: bool) -> Id {
+    let obj = unloved_objc::objc_alloc_instance(cls.cast());
+    if !obj.is_null() {
+        map_tables().lock().unwrap().insert(
+            obj as usize,
+            MapTableState {
+                entries: HashMap::new(),
+                strong_keys,
+                strong_values,
+            },
+        );
+    }
+    obj
+}
+
 extern "C" fn nsmaptable_weak_to_weak(cls: Id, _cmd: Sel) -> Id {
-    unloved_objc::objc_alloc_instance(cls.cast())
+    new_map_table(cls, false, false)
 }
 extern "C" fn nsmaptable_weak_to_strong(cls: Id, _cmd: Sel) -> Id {
-    unloved_objc::objc_alloc_instance(cls.cast())
+    new_map_table(cls, false, true)
 }
 extern "C" fn nsmaptable_strong_to_strong(cls: Id, _cmd: Sel) -> Id {
-    unloved_objc::objc_alloc_instance(cls.cast())
+    new_map_table(cls, true, true)
 }
 /// Canonicalizes `NSNumber` keys (`@0`, `@1`, ...) by value rather than object
 /// identity so `NSMapTable` lookups with freshly boxed NSNumbers succeed.
@@ -142,13 +163,46 @@ fn map_table_key(key: Id) -> usize {
 }
 
 extern "C" fn nsmaptable_set_object_for_key(this: Id, _cmd: Sel, obj: Id, key: Id) {
-    if !key.is_null() {
-        map_tables()
-            .lock()
-            .unwrap()
-            .entry(this as usize)
-            .or_default()
-            .insert(map_table_key(key), obj as usize);
+    if key.is_null() {
+        return;
+    }
+    if obj.is_null() {
+        nsmaptable_remove_object_for_key(this, _cmd, key);
+        return;
+    }
+    let mut to_release: Vec<Id> = Vec::new();
+    let mut to_retain: Vec<Id> = Vec::new();
+    {
+        let mut tables = map_tables().lock().unwrap();
+        let table = tables.entry(this as usize).or_insert_with(|| MapTableState {
+            entries: HashMap::new(),
+            strong_keys: false,
+            strong_values: true,
+        });
+        let canon = map_table_key(key);
+        let old = table.entries.insert(canon, (key as usize, obj as usize));
+        let (old_key, old_val) = match old {
+            Some((ok, ov)) => (ok, ov),
+            None => (0, 0),
+        };
+        if table.strong_values && old_val != obj as usize {
+            to_retain.push(obj);
+            if old_val != 0 {
+                to_release.push(old_val as Id);
+            }
+        }
+        if table.strong_keys && old_key != key as usize {
+            to_retain.push(key);
+            if old_key != 0 {
+                to_release.push(old_key as Id);
+            }
+        }
+    }
+    for o in to_retain {
+        unloved_objc::objc_retain(o);
+    }
+    for o in to_release {
+        unloved_objc::objc_release(o);
     }
 }
 extern "C" fn nsmaptable_object_for_key(this: Id, _cmd: Sel, key: Id) -> Id {
@@ -156,17 +210,92 @@ extern "C" fn nsmaptable_object_for_key(this: Id, _cmd: Sel, key: Id) -> Id {
         .lock()
         .unwrap()
         .get(&(this as usize))
-        .and_then(|m| m.get(&map_table_key(key)).copied())
+        .and_then(|t| t.entries.get(&map_table_key(key)).map(|&(_, v)| v))
         .unwrap_or(0) as Id
 }
 extern "C" fn nsmaptable_remove_object_for_key(this: Id, _cmd: Sel, key: Id) {
-    if let Some(m) = map_tables().lock().unwrap().get_mut(&(this as usize)) {
-        m.remove(&(key as usize));
+    let mut to_release: Vec<Id> = Vec::new();
+    if let Some(t) = map_tables().lock().unwrap().get_mut(&(this as usize)) {
+        if let Some((k, v)) = t.entries.remove(&map_table_key(key)) {
+            if t.strong_values {
+                to_release.push(v as Id);
+            }
+            if t.strong_keys {
+                to_release.push(k as Id);
+            }
+        }
+    }
+    for o in to_release {
+        unloved_objc::objc_release(o);
     }
 }
+struct EnumeratorState {
+    items: Vec<usize>,
+    cursor: usize,
+}
+
+fn enumerators() -> &'static Mutex<HashMap<usize, EnumeratorState>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, EnumeratorState>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+extern "C" fn nsenumerator_next_object(this: Id, _cmd: Sel) -> Id {
+    let mut g = enumerators().lock().unwrap();
+    let Some(st) = g.get_mut(&(this as usize)) else {
+        return ptr::null_mut();
+    };
+    if st.cursor >= st.items.len() {
+        return ptr::null_mut();
+    }
+    let val = st.items[st.cursor];
+    st.cursor += 1;
+    val as Id
+}
+
+fn make_enumerator(items: Vec<usize>) -> Id {
+    let cls = unsafe { unloved_objc::objc_get_class(c"NSEnumerator".as_ptr()) };
+    let obj = unloved_objc::objc_alloc_instance(cls);
+    enumerators()
+        .lock()
+        .unwrap()
+        .insert(obj as usize, EnumeratorState { items, cursor: 0 });
+    obj
+}
+
+extern "C" fn nsmaptable_key_enumerator(this: Id, _cmd: Sel) -> Id {
+    let keys = map_tables()
+        .lock()
+        .unwrap()
+        .get(&(this as usize))
+        .map(|t| t.entries.values().map(|&(k, _)| k).collect())
+        .unwrap_or_default();
+    make_enumerator(keys)
+}
+
+extern "C" fn nsmaptable_object_enumerator(this: Id, _cmd: Sel) -> Id {
+    let vals = map_tables()
+        .lock()
+        .unwrap()
+        .get(&(this as usize))
+        .map(|t| t.entries.values().map(|&(_, v)| v).collect())
+        .unwrap_or_default();
+    make_enumerator(vals)
+}
+
 extern "C" fn nsmaptable_remove_all_objects(this: Id, _cmd: Sel) {
-    if let Some(m) = map_tables().lock().unwrap().get_mut(&(this as usize)) {
-        m.clear();
+    let mut to_release: Vec<Id> = Vec::new();
+    if let Some(t) = map_tables().lock().unwrap().get_mut(&(this as usize)) {
+        for (_, (k, v)) in t.entries.drain() {
+            if t.strong_values {
+                to_release.push(v as Id);
+            }
+            if t.strong_keys {
+                to_release.push(k as Id);
+            }
+        }
+    }
+    for o in to_release {
+        unloved_objc::objc_release(o);
     }
 }
 extern "C" fn nsmaptable_count(this: Id, _cmd: Sel) -> usize {
@@ -174,18 +303,7 @@ extern "C" fn nsmaptable_count(this: Id, _cmd: Sel) -> usize {
         .lock()
         .unwrap()
         .get(&(this as usize))
-        .map_or(0, HashMap::len)
-}
-extern "C" fn nsmaptable_object_enumerator(this: Id, _cmd: Sel) -> Id {
-    let values: Vec<*const c_void> = map_tables()
-        .lock()
-        .unwrap()
-        .get(&(this as usize))
-        .map(|m| m.values().map(|&v| v as *const c_void).collect())
-        .unwrap_or_default();
-    unsafe { unloved_corefoundation::cf_array_create(ptr::null(), values.as_ptr(), values.len() as isize, ptr::null()) }
-        .cast_mut()
-        .cast()
+        .map_or(0, |t| t.entries.len())
 }
 
 fn errors() -> &'static Mutex<HashMap<usize, ErrorInfo>> {
@@ -204,6 +322,10 @@ extern "C" fn nsdate_now(_cls: Id, _cmd: Sel) -> Id {
 
 extern "C" fn nsdate_time_interval_since_ref(this: Id, _cmd: Sel) -> f64 {
     cf_date_get_absolute_time(this.cast())
+}
+
+extern "C" fn nsdate_time_interval_since_1970(this: Id, _cmd: Sel) -> f64 {
+    cf_date_get_absolute_time(this.cast()) + 978_307_200.0
 }
 
 extern "C" fn nserror_with_domain(
@@ -284,6 +406,10 @@ extern "C" fn ns_shared_user_defaults(cls: Id, _cmd: Sel) -> Id {
     *UD.get_or_init(|| unloved_objc::objc_alloc_instance(cls_addr as _) as usize) as Id
 }
 
+extern "C" fn ns_user_defaults_init_with_suite(this: Id, _cmd: Sel, _suite: Id) -> Id {
+    this
+}
+
 extern "C" fn ns_user_defaults_object_for_key(_this: Id, _cmd: Sel, key: Id) -> Id {
     let k = cfstring_to_rust(key.cast()).unwrap_or_default();
     user_defaults()
@@ -295,13 +421,82 @@ extern "C" fn ns_user_defaults_object_for_key(_this: Id, _cmd: Sel, key: Id) -> 
 
 extern "C" fn ns_user_defaults_set_object(_this: Id, _cmd: Sel, val: Id, key: Id) {
     let k = cfstring_to_rust(key.cast()).unwrap_or_default();
-    if let Ok(mut m) = user_defaults().lock() {
+    if !val.is_null() {
+        unloved_objc::objc_retain(val);
+    }
+    let old = user_defaults().lock().ok().and_then(|mut m| {
         if val.is_null() {
-            m.remove(&k);
+            m.remove(&k)
         } else {
-            m.insert(k, val as usize);
+            m.insert(k, val as usize)
+        }
+    });
+    if let Some(old_val) = old {
+        if old_val != 0 && old_val != val as usize {
+            unloved_objc::objc_release(old_val as Id);
         }
     }
+}
+
+extern "C" fn ns_user_defaults_remove_object_for_key(this: Id, cmd: Sel, key: Id) {
+    ns_user_defaults_set_object(this, cmd, ptr::null_mut(), key);
+}
+
+extern "C" fn ns_user_defaults_dictionary_rep(_this: Id, _cmd: Sel) -> Id {
+    let dict = cf_dictionary_create_mutable(ptr::null(), 0, ptr::null(), ptr::null());
+    if let Ok(m) = user_defaults().lock() {
+        for (k, &v) in m.iter() {
+            let kref = cfstring_from_str(k);
+            unloved_corefoundation::cf_dictionary_set_value(dict, kref.cast(), v as *const c_void);
+        }
+    }
+    dict.cast()
+}
+
+extern "C" fn ns_user_defaults_persistent_domain(this: Id, cmd: Sel, _name: Id) -> Id {
+    ns_user_defaults_dictionary_rep(this, cmd)
+}
+
+extern "C" fn ns_user_defaults_bool_for_key(this: Id, cmd: Sel, key: Id) -> bool {
+    let obj = ns_user_defaults_object_for_key(this, cmd, key);
+    if obj.is_null() {
+        return false;
+    }
+    match unsafe { cf_payload_ref(obj.cast()) } {
+        Some(CfPayload::Boolean(b)) => *b,
+        Some(CfPayload::NumberI64(n)) => *n != 0,
+        _ => false,
+    }
+}
+
+extern "C" fn ns_user_defaults_integer_for_key(this: Id, cmd: Sel, key: Id) -> isize {
+    let obj = ns_user_defaults_object_for_key(this, cmd, key);
+    if obj.is_null() {
+        return 0;
+    }
+    match unsafe { cf_payload_ref(obj.cast()) } {
+        Some(CfPayload::NumberI64(n)) => *n as isize,
+        Some(CfPayload::NumberF64(f)) => *f as isize,
+        Some(CfPayload::Boolean(b)) => isize::from(*b),
+        _ => 0,
+    }
+}
+
+extern "C" fn ns_user_defaults_double_for_key(this: Id, cmd: Sel, key: Id) -> f64 {
+    let obj = ns_user_defaults_object_for_key(this, cmd, key);
+    if obj.is_null() {
+        return 0.0;
+    }
+    match unsafe { cf_payload_ref(obj.cast()) } {
+        Some(CfPayload::NumberF64(f)) => *f,
+        Some(CfPayload::NumberI64(n)) => *n as f64,
+        Some(CfPayload::Boolean(b)) => f64::from(u8::from(*b)),
+        _ => 0.0,
+    }
+}
+
+extern "C" fn ns_user_defaults_synchronize(_this: Id, _cmd: Sel) -> bool {
+    true
 }
 
 extern "C" fn ns_noop_void(_this: Id, _cmd: Sel) {}
@@ -585,6 +780,277 @@ extern "C" fn ns_assertion_current_handler(cls: Id, _cmd: Sel) -> Id {
     *HANDLER.get_or_init(|| unloved_objc::objc_alloc_instance(cls.cast()) as usize) as Id
 }
 
+struct JsonParser<'a> {
+    bytes: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn skip_ws(&mut self) {
+        while self.pos < self.bytes.len()
+            && matches!(self.bytes[self.pos], b' ' | b'\t' | b'\r' | b'\n')
+        {
+            self.pos += 1;
+        }
+    }
+
+    fn peek(&self) -> Option<u8> {
+        self.bytes.get(self.pos).copied()
+    }
+
+    fn parse_value(&mut self, depth: usize) -> Option<Id> {
+        if depth > 64 {
+            return None;
+        }
+        self.skip_ws();
+        match self.peek()? {
+            b'"' => self
+                .parse_string()
+                .map(|s| cfstring_from_str(&s).cast_mut().cast()),
+            b'{' => self.parse_object(depth + 1),
+            b'[' => self.parse_array(depth + 1),
+            b't' if self.bytes[self.pos..].starts_with(b"true") => {
+                self.pos += 4;
+                Some(unloved_corefoundation::bool_singleton(true).cast_mut().cast())
+            }
+            b'f' if self.bytes[self.pos..].starts_with(b"false") => {
+                self.pos += 5;
+                Some(unloved_corefoundation::bool_singleton(false).cast_mut().cast())
+            }
+            b'n' if self.bytes[self.pos..].starts_with(b"null") => {
+                self.pos += 4;
+                Some(unloved_corefoundation::cf_null_singleton() as Id)
+            }
+            b'-' | b'0'..=b'9' => self.parse_number(),
+            _ => None,
+        }
+    }
+
+    fn parse_string(&mut self) -> Option<String> {
+        if self.peek()? != b'"' {
+            return None;
+        }
+        self.pos += 1;
+        let mut out = String::new();
+        while self.pos < self.bytes.len() {
+            let b = self.bytes[self.pos];
+            self.pos += 1;
+            match b {
+                b'"' => return Some(out),
+                b'\\' => {
+                    let esc = *self.bytes.get(self.pos)?;
+                    self.pos += 1;
+                    match esc {
+                        b'"' => out.push('"'),
+                        b'\\' => out.push('\\'),
+                        b'/' => out.push('/'),
+                        b'b' => out.push('\u{0008}'),
+                        b'f' => out.push('\u{000c}'),
+                        b'n' => out.push('\n'),
+                        b'r' => out.push('\r'),
+                        b't' => out.push('\t'),
+                        b'u' => {
+                            let hex = std::str::from_utf8(self.bytes.get(self.pos..self.pos + 4)?).ok()?;
+                            let code = u32::from_str_radix(hex, 16).ok()?;
+                            self.pos += 4;
+                            if (0xD800..=0xDBFF).contains(&code)
+                                && self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u")
+                            {
+                                let low_hex = std::str::from_utf8(self.bytes.get(self.pos + 2..self.pos + 6)?).ok()?;
+                                let low = u32::from_str_radix(low_hex, 16).ok()?;
+                                self.pos += 6;
+                                let combined = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
+                                out.push(char::from_u32(combined)?);
+                            } else {
+                                out.push(char::from_u32(code).unwrap_or('\u{FFFD}'));
+                            }
+                        }
+                        _ => return None,
+                    }
+                }
+                _ => {
+                    // Decode UTF-8 sequence starting at `self.pos - 1`.
+                    let start = self.pos - 1;
+                    let ch_len = match b {
+                        0..=0x7F => 1,
+                        0xC0..=0xDF => 2,
+                        0xE0..=0xEF => 3,
+                        0xF0..=0xF7 => 4,
+                        _ => return None,
+                    };
+                    let end = start + ch_len;
+                    let s = std::str::from_utf8(self.bytes.get(start..end)?).ok()?;
+                    out.push_str(s);
+                    self.pos = end;
+                }
+            }
+        }
+        None
+    }
+
+    fn parse_number(&mut self) -> Option<Id> {
+        let start = self.pos;
+        let mut is_float = false;
+        if self.peek() == Some(b'-') {
+            self.pos += 1;
+        }
+        while matches!(self.peek(), Some(b'0'..=b'9')) {
+            self.pos += 1;
+        }
+        if self.peek() == Some(b'.') {
+            is_float = true;
+            self.pos += 1;
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        if matches!(self.peek(), Some(b'e' | b'E')) {
+            is_float = true;
+            self.pos += 1;
+            if matches!(self.peek(), Some(b'+' | b'-')) {
+                self.pos += 1;
+            }
+            while matches!(self.peek(), Some(b'0'..=b'9')) {
+                self.pos += 1;
+            }
+        }
+        let s = std::str::from_utf8(&self.bytes[start..self.pos]).ok()?;
+        if is_float {
+            let v: f64 = s.parse().ok()?;
+            Some(
+                unsafe { unloved_corefoundation::cf_number_create(ptr::null(), 13, (&raw const v).cast()) }
+                    .cast_mut()
+                    .cast(),
+            )
+        } else if let Ok(v) = s.parse::<i64>() {
+            Some(
+                unsafe { unloved_corefoundation::cf_number_create(ptr::null(), 4, (&raw const v).cast()) }
+                    .cast_mut()
+                    .cast(),
+            )
+        } else {
+            let v: f64 = s.parse().ok()?;
+            Some(
+                unsafe { unloved_corefoundation::cf_number_create(ptr::null(), 13, (&raw const v).cast()) }
+                    .cast_mut()
+                    .cast(),
+            )
+        }
+    }
+
+    fn parse_array(&mut self, depth: usize) -> Option<Id> {
+        self.pos += 1; // '['
+        let mut items: Vec<*const c_void> = Vec::new();
+        self.skip_ws();
+        if self.peek() == Some(b']') {
+            self.pos += 1;
+            return Some(
+                unsafe { cf_array_create(ptr::null(), ptr::null(), 0, ptr::null()) }
+                    .cast_mut()
+                    .cast(),
+            );
+        }
+        loop {
+            let val = self.parse_value(depth)?;
+            items.push(val.cast());
+            self.skip_ws();
+            match self.peek()? {
+                b',' => self.pos += 1,
+                b']' => {
+                    self.pos += 1;
+                    return Some(
+                        unsafe {
+                            cf_array_create(
+                                ptr::null(),
+                                items.as_ptr(),
+                                items.len() as isize,
+                                ptr::null(),
+                            )
+                        }
+                        .cast_mut()
+                        .cast(),
+                    );
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn parse_object(&mut self, depth: usize) -> Option<Id> {
+        self.pos += 1; // '{'
+        let dict = cf_dictionary_create_mutable(ptr::null(), 0, ptr::null(), ptr::null());
+        self.skip_ws();
+        if self.peek() == Some(b'}') {
+            self.pos += 1;
+            return Some(dict.cast());
+        }
+        loop {
+            self.skip_ws();
+            let key = self.parse_string()?;
+            self.skip_ws();
+            if self.peek()? != b':' {
+                return None;
+            }
+            self.pos += 1;
+            let val = self.parse_value(depth)?;
+            let kref = cfstring_from_str(&key);
+            unloved_corefoundation::cf_dictionary_set_value(dict, kref.cast(), val.cast());
+            self.skip_ws();
+            match self.peek()? {
+                b',' => self.pos += 1,
+                b'}' => {
+                    self.pos += 1;
+                    return Some(dict.cast());
+                }
+                _ => return None,
+            }
+        }
+    }
+}
+
+extern "C" fn ns_json_object_with_data(
+    _cls: Id,
+    _cmd: Sel,
+    data: Id,
+    _options: usize,
+    error: *mut Id,
+) -> Id {
+    if !error.is_null() {
+        unsafe { *error = ptr::null_mut() };
+    }
+    if data.is_null() {
+        return ptr::null_mut();
+    }
+    let ptr = cf_data_get_byte_ptr(data.cast());
+    let len = cf_data_get_length(data.cast());
+    if ptr.is_null() || len <= 0 {
+        return ptr::null_mut();
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+    let mut parser = JsonParser { bytes, pos: 0 };
+    if let Some(val) = parser.parse_value(0) {
+        parser.skip_ws();
+        if parser.pos == parser.bytes.len() {
+            return val;
+        }
+    }
+    ptr::null_mut()
+}
+
+extern "C" fn nsassertion_handle_failure_fn(
+    _this: Id,
+    _cmd: Sel,
+    func: Id,
+    file: Id,
+    line: usize,
+    description: Id,
+) {
+    let func = cfstring_to_rust(func.cast()).unwrap_or_default();
+    let file = cfstring_to_rust(file.cast()).unwrap_or_default();
+    let desc = cfstring_to_rust(description.cast()).unwrap_or_default();
+    tracing::error!("NSAssertionHandler failure in {func} at {file}:{line}: {desc}");
+}
+
 extern "C" fn nsassertion_handle_failure(
     _this: Id,
     _cmd: Sel,
@@ -647,10 +1113,16 @@ pub fn register_extended_foundation_classes() {
         "NSDate",
         Some("NSObject"),
         obj_sz,
-        &[(
-            "timeIntervalSinceReferenceDate",
-            nsdate_time_interval_since_ref as *const () as usize,
-        )],
+        &[
+            (
+                "timeIntervalSinceReferenceDate",
+                nsdate_time_interval_since_ref as *const () as usize,
+            ),
+            (
+                "timeIntervalSince1970",
+                nsdate_time_interval_since_1970 as *const () as usize,
+            ),
+        ],
         &[("date", nsdate_now as *const () as usize)],
     );
     register_native_class(
@@ -704,6 +1176,10 @@ pub fn register_extended_foundation_classes() {
         obj_sz,
         &[
             (
+                "initWithSuiteName:",
+                ns_user_defaults_init_with_suite as *const () as usize,
+            ),
+            (
                 "objectForKey:",
                 ns_user_defaults_object_for_key as *const () as usize,
             ),
@@ -712,10 +1188,46 @@ pub fn register_extended_foundation_classes() {
                 ns_user_defaults_object_for_key as *const () as usize,
             ),
             (
+                "arrayForKey:",
+                ns_user_defaults_object_for_key as *const () as usize,
+            ),
+            (
+                "dataForKey:",
+                ns_user_defaults_object_for_key as *const () as usize,
+            ),
+            (
+                "stringArrayForKey:",
+                ns_user_defaults_object_for_key as *const () as usize,
+            ),
+            (
+                "boolForKey:",
+                ns_user_defaults_bool_for_key as *const () as usize,
+            ),
+            (
+                "integerForKey:",
+                ns_user_defaults_integer_for_key as *const () as usize,
+            ),
+            (
+                "doubleForKey:",
+                ns_user_defaults_double_for_key as *const () as usize,
+            ),
+            (
                 "setObject:forKey:",
                 ns_user_defaults_set_object as *const () as usize,
             ),
-            ("synchronize", ns_noop_void as *const () as usize),
+            (
+                "removeObjectForKey:",
+                ns_user_defaults_remove_object_for_key as *const () as usize,
+            ),
+            (
+                "dictionaryRepresentation",
+                ns_user_defaults_dictionary_rep as *const () as usize,
+            ),
+            (
+                "persistentDomainForName:",
+                ns_user_defaults_persistent_domain as *const () as usize,
+            ),
+            ("synchronize", ns_user_defaults_synchronize as *const () as usize),
         ],
         &[(
             "standardUserDefaults",
@@ -766,10 +1278,16 @@ pub fn register_extended_foundation_classes() {
         Some("NSObject"),
         obj_sz,
         &[],
-        &[(
-            "dataWithJSONObject:options:error:",
-            ns_json_data_with_json_object as *const () as usize,
-        )],
+        &[
+            (
+                "dataWithJSONObject:options:error:",
+                ns_json_data_with_json_object as *const () as usize,
+            ),
+            (
+                "JSONObjectWithData:options:error:",
+                ns_json_object_with_data as *const () as usize,
+            ),
+        ],
     );
     register_native_class(
         "NSLocale",
@@ -802,10 +1320,16 @@ pub fn register_extended_foundation_classes() {
         "NSAssertionHandler",
         Some("NSObject"),
         obj_sz,
-        &[(
-            "handleFailureInMethod:object:file:lineNumber:description:",
-            nsassertion_handle_failure as *const () as usize,
-        )],
+        &[
+            (
+                "handleFailureInMethod:object:file:lineNumber:description:",
+                nsassertion_handle_failure as *const () as usize,
+            ),
+            (
+                "handleFailureInFunction:file:lineNumber:description:",
+                nsassertion_handle_failure_fn as *const () as usize,
+            ),
+        ],
         &[(
             "currentHandler",
             ns_assertion_current_handler as *const () as usize,
@@ -852,6 +1376,13 @@ pub fn register_extended_foundation_classes() {
         &[("null", ns_null_singleton as *const () as usize)],
     );
     register_native_class(
+        "NSEnumerator",
+        Some("NSObject"),
+        obj_sz,
+        &[("nextObject", nsenumerator_next_object as *const () as usize)],
+        &[],
+    );
+    register_native_class(
         "NSMapTable",
         Some("NSObject"),
         obj_sz,
@@ -860,6 +1391,8 @@ pub fn register_extended_foundation_classes() {
             ("objectForKey:", nsmaptable_object_for_key as *const () as usize),
             ("removeObjectForKey:", nsmaptable_remove_object_for_key as *const () as usize),
             ("removeAllObjects", nsmaptable_remove_all_objects as *const () as usize),
+            ("keyEnumerator", nsmaptable_key_enumerator as *const () as usize),
+            ("objectEnumerator", nsmaptable_object_enumerator as *const () as usize),
             ("count", nsmaptable_count as *const () as usize),
             ("objectEnumerator", nsmaptable_object_enumerator as *const () as usize),
         ],

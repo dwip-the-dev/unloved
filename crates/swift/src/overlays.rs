@@ -189,18 +189,18 @@ pub fn swift_string_to_rust(s: SwiftString) -> String {
         return String::from_utf8_lossy(&buf[..len.min(15)]).into_owned();
     }
     let len = (s.count_and_flags & 0x0000_FFFF_FFFF_FFFF) as usize;
-    if len == 0 || s.object == 0 {
+    if len == 0 || len > 16 * 1024 * 1024 || s.object == 0 {
         return String::new();
     }
-    // High bit clear or immortal pointer (`0x8000...` bridge bit masking)
-    let ptr_addr = (s.object & 0x00FF_FFFF_FFFF_FFFF) as *const u8;
-    if ptr_addr.is_null() {
+    let ptr_addr = s.object & 0x00FF_FFFF_FFFF_FFFF;
+    if ptr_addr < 0x0000_0001_0000_0000 || ptr_addr >= 0x0000_8000_0000_0000 {
         return String::new();
     }
+    let ptr_raw = ptr_addr as *const u8;
     let bytes = if (s.count_and_flags & 0x8000_0000_0000_0000) != 0 {
-        unsafe { std::slice::from_raw_parts(ptr_addr.add(32), len) }
+        unsafe { std::slice::from_raw_parts(ptr_raw.add(32), len) }
     } else {
-        unsafe { std::slice::from_raw_parts(ptr_addr, len) }
+        unsafe { std::slice::from_raw_parts(ptr_raw, len) }
     };
     String::from_utf8_lossy(bytes).into_owned()
 }
@@ -454,8 +454,26 @@ pub extern "C" fn swift_array_append(
     tracing::debug!("swift_array_append invoked");
 }
 
-pub extern "C" fn swift_indexing_iterator_make(out_iter: *mut c_void, _collection: *const c_void) {
-    if !out_iter.is_null() {
+#[unsafe(naked)]
+pub extern "C" fn swift_indexing_iterator_make() {
+    // Swift `swiftcc`: indirect return in `rax`, `self` in `r13`, `Self` metadata in `rdi`, witness in `rsi`.
+    std::arch::naked_asm!(
+        "mov rdx, rdi",
+        "mov rcx, rsi",
+        "mov rdi, rax",
+        "mov rsi, r13",
+        "jmp {impl_fn}",
+        impl_fn = sym swift_indexing_iterator_make_impl,
+    );
+}
+
+extern "C" fn swift_indexing_iterator_make_impl(
+    out_iter: *mut c_void,
+    _collection: *const c_void,
+    _self_md: *const c_void,
+    _witness: *const c_void,
+) {
+    if !out_iter.is_null() && (out_iter as usize) >= 0x10000 {
         unsafe {
             let words = out_iter.cast::<usize>();
             *words = 0;
@@ -464,13 +482,48 @@ pub extern "C" fn swift_indexing_iterator_make(out_iter: *mut c_void, _collectio
     }
 }
 
-pub extern "C" fn swift_indexing_iterator_next(
+#[unsafe(naked)]
+pub extern "C" fn swift_indexing_iterator_next() {
+    // Swift `swiftcc`: indirect return `Optional<Element>*` in `rax`, `inout self` in `r13`, `Self` metadata in `rdi`.
+    std::arch::naked_asm!(
+        "mov rdx, rdi",
+        "mov rdi, rax",
+        "mov rsi, r13",
+        "jmp {impl_fn}",
+        impl_fn = sym swift_indexing_iterator_next_impl,
+    );
+}
+
+extern "C" fn swift_indexing_iterator_next_impl(
     out_opt: *mut c_void,
     _iter: *mut c_void,
-    _element_md: *const c_void,
+    element_md: *const c_void,
 ) {
-    if !out_opt.is_null() {
-        unsafe { *out_opt.cast::<usize>() = 0 };
+    if out_opt.is_null() || (out_opt as usize) < 0x10000 {
+        return;
+    }
+    // Zero the payload first so callers that treat `0` as empty stay safe.
+    unsafe {
+        *out_opt.cast::<usize>() = 0;
+    }
+    // Properly encode `.none` using the element's ValueWitnessTable when available.
+    if !element_md.is_null() && (element_md as usize) >= 0x10000 {
+        let vwt_ptr = unsafe { *(element_md.cast::<usize>().sub(1)) };
+        if vwt_ptr >= 0x10000 {
+            let vwt = vwt_ptr as *const usize;
+            let store_tag_fn = unsafe { *vwt.add(7) }; // storeEnumTagSinglePayload at offset +0x38? Wait: index 7 is flags? No:
+            // Standard Swift 5 VWT layout (12 words = 96 bytes):
+            // 0: initializeBufferWithCopyOfBuffer, 1: destroy, 2: initializeWithCopy,
+            // 3: assignWithCopy, 4: initializeWithTake, 5: assignWithTake,
+            // 6: getEnumTagSinglePayload, 7: storeEnumTagSinglePayload,
+            // 8: size, 9: stride, 10: flags, 11: extraInhabitantCount.
+            let _ = store_tag_fn;
+            if store_tag_fn >= 0x10000 {
+                let f: extern "C" fn(*mut c_void, u32, u32, *const c_void) =
+                    unsafe { std::mem::transmute(store_tag_fn) };
+                f(out_opt, 1, 1, element_md);
+            }
+        }
     }
 }
 

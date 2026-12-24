@@ -676,6 +676,7 @@ pub unsafe extern "C" fn darwin_pthread_setname_np(name: *const std::ffi::c_char
     // Linux limits thread names to 15 chars + NUL.
     let mut buf = [0u8; 16];
     let cstr = unsafe { std::ffi::CStr::from_ptr(name) }.to_bytes();
+    tracing::info!("pthread_setname_np({:?})", String::from_utf8_lossy(cstr));
     let take = cstr.len().min(15);
     buf[..take].copy_from_slice(&cstr[..take]);
     unsafe { libc::pthread_setname_np(libc::pthread_self(), buf.as_ptr().cast()) }

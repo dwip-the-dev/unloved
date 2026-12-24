@@ -1968,7 +1968,6 @@ dependencies = [
  "tracing",
  "unloved-corefoundation",
  "unloved-darwin",
- "unloved-graphics",
  "unloved-objc",
 ]
 
@@ -1996,6 +1995,7 @@ version = "0.1.0"
 dependencies = [
  "thiserror 2.0.21",
  "tracing",
+ "unloved-appkit",
  "unloved-corefoundation",
  "unloved-execution",
  "unloved-linker",

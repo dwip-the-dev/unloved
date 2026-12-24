@@ -241,7 +241,7 @@ pub fn resolve_libsystem_symbol(symbol_name: &str) -> Option<usize> {
         // File descriptors, stat, FS, memory mapping
         "write" => fs::darwin_write as *const () as usize,
         "read" => fs::darwin_read as *const () as usize,
-        "open" => fs::darwin_open as *const () as usize,
+        "open" | "open$NOCANCEL" => fs::darwin_open as *const () as usize,
         "close" | "close$NOCANCEL" => fs::darwin_close as *const () as usize,
         "lseek" => fs::darwin_lseek as *const () as usize,
         "isatty" => fs::darwin_isatty as *const () as usize,
@@ -258,7 +258,7 @@ pub fn resolve_libsystem_symbol(symbol_name: &str) -> Option<usize> {
         "rename" => fs::darwin_rename as *const () as usize,
         "access" => fs::darwin_access as *const () as usize,
         "faccessat" => libc::faccessat as *const () as usize,
-        "openat" => fs::darwin_openat as *const () as usize,
+        "openat" | "openat$NOCANCEL" => fs::darwin_openat as *const () as usize,
         "mkdirat" => libc::mkdirat as *const () as usize,
         "renameat" => libc::renameat as *const () as usize,
         "unlinkat" => libc::unlinkat as *const () as usize,

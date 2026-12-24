@@ -332,6 +332,25 @@ extern "C" fn nsrunningapp_localized_name(_this: Id, _cmd: Sel) -> Id {
     cfstring_from_str("Application").cast_mut().cast()
 }
 
+extern "C" fn nsfilepromisereceiver_readable_dragged_types(_cls: Id, _cmd: Sel) -> Id {
+    let types = [
+        cfstring_from_str("NSFilenamesPboardType"),
+        cfstring_from_str("public.file-url"),
+        cfstring_from_str("com.apple.pasteboard.promised-file-url"),
+    ];
+    let ptrs: Vec<*const std::ffi::c_void> = types.iter().map(|&s| s as *const std::ffi::c_void).collect();
+    unsafe {
+        unloved_corefoundation::cf_array_create(
+            ptr::null(),
+            ptrs.as_ptr(),
+            ptrs.len() as isize,
+            ptr::null(),
+        )
+    }
+    .cast_mut()
+    .cast()
+}
+
 static CALAYER_CONTENTS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<usize, usize>>,
 > = std::sync::OnceLock::new();
@@ -472,6 +491,17 @@ pub fn register_quartzcore_and_extended_appkit() {
     );
 
     register_native_class(
+        "NSFilePromiseReceiver",
+        Some("NSObject"),
+        obj_sz,
+        &[("description", objc_noop_id as *const () as usize)],
+        &[(
+            "readableDraggedTypes",
+            nsfilepromisereceiver_readable_dragged_types as *const () as usize,
+        )],
+    );
+
+    register_native_class(
         "NSTrackingArea",
         Some("NSObject"),
         obj_sz,
@@ -512,13 +542,112 @@ pub fn register_quartzcore_and_extended_appkit() {
         &[("layer", calayer_class_layer as *const () as usize)],
     );
 
+extern "C" fn nsfont_system_font(cls: Id, _cmd: Sel, _size: f64) -> Id {
+    let cls_ptr = if cls.is_null() {
+        unsafe { unloved_objc::objc_get_class(c"NSFont".as_ptr()) }
+    } else {
+        cls.cast()
+    };
+    unloved_objc::objc_alloc_instance(cls_ptr)
+}
+
+extern "C" fn nsfont_system_font_weight(cls: Id, cmd: Sel, size: f64, _weight: f64) -> Id {
+    nsfont_system_font(cls, cmd, size)
+}
+
+extern "C" fn nsfont_with_name_size(cls: Id, cmd: Sel, _name: Id, size: f64) -> Id {
+    nsfont_system_font(cls, cmd, size)
+}
+
+extern "C" fn nsfont_family_name(_this: Id, _cmd: Sel) -> Id {
+    unloved_corefoundation::cfstring_from_str(".AppleSystemUIFont")
+        .cast_mut()
+        .cast()
+}
+
+extern "C" fn nsfont_font_name(_this: Id, _cmd: Sel) -> Id {
+    unloved_corefoundation::cfstring_from_str(".SFNS-Regular")
+        .cast_mut()
+        .cast()
+}
+
+extern "C" fn nsfont_point_size(_this: Id, _cmd: Sel) -> f64 {
+    13.0
+}
+
+extern "C" fn nsfont_ascender(_this: Id, _cmd: Sel) -> f64 {
+    11.0
+}
+
+extern "C" fn nsfont_descender(_this: Id, _cmd: Sel) -> f64 {
+    -3.0
+}
+
+extern "C" fn nsfont_leading(_this: Id, _cmd: Sel) -> f64 {
+    2.0
+}
+
+extern "C" fn nstextview_init_with_frame(
+    this: Id,
+    _cmd: Sel,
+    _frame: unloved_coregraphics::CGRect,
+) -> Id {
+    this
+}
+
+extern "C" fn nstextinput_init_with_client(this: Id, _cmd: Sel, _client: Id) -> Id {
+    this
+}
+
+extern "C" fn ns_noop_bool_arg(_this: Id, _cmd: Sel, _val: bool) {}
+
+    register_native_class(
+        "NSFont",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            ("familyName", nsfont_family_name as *const () as usize),
+            ("fontName", nsfont_font_name as *const () as usize),
+            ("displayName", nsfont_family_name as *const () as usize),
+            ("pointSize", nsfont_point_size as *const () as usize),
+            ("ascender", nsfont_ascender as *const () as usize),
+            ("descender", nsfont_descender as *const () as usize),
+            ("leading", nsfont_leading as *const () as usize),
+            ("capHeight", nsfont_ascender as *const () as usize),
+            ("xHeight", nsfont_ascender as *const () as usize),
+            ("description", nsfont_font_name as *const () as usize),
+        ],
+        &[
+            ("systemFontOfSize:", nsfont_system_font as *const () as usize),
+            (
+                "systemFontOfSize:weight:",
+                nsfont_system_font_weight as *const () as usize,
+            ),
+            (
+                "boldSystemFontOfSize:",
+                nsfont_system_font as *const () as usize,
+            ),
+            (
+                "userFontOfSize:",
+                nsfont_system_font as *const () as usize,
+            ),
+            (
+                "fontWithName:size:",
+                nsfont_with_name_size as *const () as usize,
+            ),
+            (
+                "fontWithDescriptor:size:",
+                nsfont_with_name_size as *const () as usize,
+            ),
+        ],
+    );
+
     for cls in [
         "CAShapeLayer",
         "CATextLayer",
         "CATransaction",
         "NSAccessibilityElement",
         "NSCursor",
-        "NSFont",
         "NSGraphicsContext",
         "NSImage",
         "NSImageView",
@@ -540,6 +669,9 @@ pub fn register_quartzcore_and_extended_appkit() {
             Some("NSObject"),
             obj_sz,
             &[
+                ("initWithFrame:", nstextview_init_with_frame as *const () as usize),
+                ("initWithClient:", nstextinput_init_with_client as *const () as usize),
+                ("setClipsToBounds:", ns_noop_bool_arg as *const () as usize),
                 ("setNeedsDisplay:", objc_noop_void as *const () as usize),
                 ("setBackgroundColor:", objc_noop_void as *const () as usize),
                 ("description", objc_noop_id as *const () as usize),

@@ -265,6 +265,23 @@ impl Default for DynamicLinker {
 impl DynamicLinker {
     #[must_use]
     pub fn new() -> Self {
+        static INIT_BLOCKS: std::sync::OnceLock<()> = std::sync::OnceLock::new();
+        INIT_BLOCKS.get_or_init(|| {
+            extern "C" fn retain_void(p: *mut std::ffi::c_void) -> *mut std::ffi::c_void {
+                unloved_objc::objc_retain(p.cast()).cast()
+            }
+            extern "C" fn release_void(p: *mut std::ffi::c_void) {
+                unloved_objc::objc_release(p.cast());
+            }
+            unloved_darwin::dispatch::set_objc_rc_hooks(retain_void, release_void);
+            unloved_objc::register_block_runtime(
+                (&raw const unloved_darwin::dispatch::NS_CONCRETE_GLOBAL_BLOCK) as usize,
+                (&raw const unloved_darwin::dispatch::NS_CONCRETE_STACK_BLOCK) as usize,
+                (&raw const unloved_darwin::dispatch::NS_CONCRETE_MALLOC_BLOCK) as usize,
+                unloved_darwin::dispatch::darwin_block_copy,
+                unloved_darwin::dispatch::darwin_block_release,
+            );
+        });
         Self {
             resolver: SymbolResolver::new(),
         }
@@ -415,6 +432,16 @@ impl DynamicLinker {
                 &unit.path,
                 idx == main_idx,
             );
+            {
+                let p = Path::new(&unit.path);
+                let canonical = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
+                let handle = (canonical.to_string_lossy().len() | 0x0000_d200_0000_0000)
+                    .wrapping_add(idx << 16);
+                guest_dl_handle_registry()
+                    .lock()
+                    .unwrap()
+                    .insert(canonical, handle);
+            }
             // Publish this image's exports to `dlsym(RTLD_DEFAULT, ...)` so guest
             // plugins can resolve AOT symbols (e.g. kDartVmSnapshotData).
             for (name, target) in &unit.exports {
@@ -1658,11 +1685,44 @@ extern "C" fn guest_macho_dlopen(
             .insert(PathBuf::from(raw.as_ref()), handle);
         return handle as *mut std::ffi::c_void;
     }
-    let p = Path::new(raw.as_ref());
+    let mut p = PathBuf::from(raw.as_ref());
     if !p.exists() {
+        if let Some(exe) = unloved_darwin::guest_executable_path() {
+            if let Some(macos_dir) = Path::new(&exe).parent() {
+                let fw_dir = macos_dir.join("../Frameworks");
+                let direct = fw_dir.join(raw.as_ref());
+                if direct.exists() {
+                    p = direct;
+                } else if let Some(file_name) = Path::new(raw.as_ref()).file_name() {
+                    let fname = file_name.to_string_lossy();
+                    let fw_ver = fw_dir
+                        .join(format!("{fname}.framework"))
+                        .join("Versions/A")
+                        .join(file_name);
+                    if fw_ver.exists() {
+                        p = fw_ver;
+                    }
+                }
+            }
+        }
+    }
+    if !p.exists() {
+        // Check if an already-loaded image matches by filename stem (e.g. `rust_lib_localsend_app`).
+        if let Some(file_name) = Path::new(raw.as_ref()).file_name() {
+            let guard = guest_dl_handle_registry().lock().unwrap();
+            for (loaded_path, &h) in guard.iter() {
+                if loaded_path.file_name() == Some(file_name) {
+                    return h as *mut std::ffi::c_void;
+                }
+            }
+        }
         return std::ptr::null_mut();
     }
-    let Ok((image, bytes)) = read_x86_64_macho_file(p) else {
+    let canonical = p.canonicalize().unwrap_or_else(|_| p.clone());
+    if let Some(&existing) = guest_dl_handle_registry().lock().unwrap().get(&canonical) {
+        return existing as *mut std::ffi::c_void;
+    }
+    let Ok((image, bytes)) = read_x86_64_macho_file(&p) else {
         return std::ptr::null_mut();
     };
     let Ok(mapped) = MappedImage::load(&image, &bytes) else {
@@ -1697,7 +1757,6 @@ extern "C" fn guest_macho_dlopen(
         }
     }
     info!("guest dlopen mapped '{}' ({} exports)", raw, exports.len());
-    let canonical = p.canonicalize().unwrap_or_else(|_| p.to_path_buf());
     let handle = canonical.to_string_lossy().len() | 0x0000_d200_0000_0000;
     guest_dl_handle_registry()
         .lock()

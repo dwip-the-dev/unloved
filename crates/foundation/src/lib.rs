@@ -323,13 +323,45 @@ extern "C" fn nsarray_count_by_enumerating(
     n
 }
 
+extern "C" fn nsarray_init(_this: Id, _cmd: Sel) -> Id {
+    cf_array_create_mutable(ptr::null(), 0, ptr::null()).cast()
+}
+
+extern "C" fn nsarray_set_object_at_indexed_subscript(
+    this: Id,
+    _cmd: Sel,
+    obj: Id,
+    idx: usize,
+) {
+    if this.is_null() {
+        return;
+    }
+    if let Some(unloved_corefoundation::CfPayload::Array(v)) =
+        unsafe { unloved_corefoundation::cf_payload_mut(this.cast()) }
+    {
+        if idx < v.len() {
+            v[idx] = obj as usize;
+        } else if idx == v.len() {
+            v.push(obj as usize);
+        } else {
+            v.resize(idx, 0);
+            v.push(obj as usize);
+        }
+    }
+}
+
 extern "C" fn nsarray_init_with_capacity(_this: Id, _cmd: Sel, _cap: usize) -> Id {
     cf_array_create_mutable(ptr::null(), 0, ptr::null()).cast()
 }
 
 fn register_nsarray() {
     let inst: &[(&str, usize)] = &[
+        ("init", nsarray_init as *const () as usize),
         ("initWithCapacity:", nsarray_init_with_capacity as *const () as usize),
+        (
+            "setObject:atIndexedSubscript:",
+            nsarray_set_object_at_indexed_subscript as *const () as usize,
+        ),
         (
             "countByEnumeratingWithState:objects:count:",
             nsarray_count_by_enumerating as *const () as usize,
@@ -379,6 +411,35 @@ fn register_nsarray() {
 
 extern "C" fn nsdict_mutable(_cls: Id, _cmd: Sel) -> Id {
     cf_dictionary_create_mutable(ptr::null(), 0, ptr::null(), ptr::null()).cast()
+}
+
+extern "C" fn nsdict_init(_this: Id, _cmd: Sel) -> Id {
+    cf_dictionary_create_mutable(ptr::null(), 0, ptr::null(), ptr::null()).cast()
+}
+
+extern "C" fn nsdict_init_with_capacity(_this: Id, _cmd: Sel, cap: usize) -> Id {
+    cf_dictionary_create_mutable(ptr::null(), cap as isize, ptr::null(), ptr::null()).cast()
+}
+
+extern "C" fn nsdict_init_with_dictionary(_this: Id, _cmd: Sel, other: Id) -> Id {
+    let dict = cf_dictionary_create_mutable(ptr::null(), 0, ptr::null(), ptr::null());
+    if !other.is_null() {
+        let entries: Vec<(String, usize)> = match unsafe { unloved_corefoundation::cf_payload_ref(other.cast()) } {
+            Some(unloved_corefoundation::CfPayload::Dictionary(map)) => {
+                map.iter().map(|(k, &v)| (k.clone(), v)).collect()
+            }
+            _ => Vec::new(),
+        };
+        for (k, v) in entries {
+            let kref = cfstring_from_str(&k);
+            cf_dictionary_set_value(dict, kref.cast(), v as *const c_void);
+        }
+    }
+    dict.cast()
+}
+
+extern "C" fn nsdict_with_dictionary(cls: Id, _cmd: Sel, other: Id) -> Id {
+    nsdict_init_with_dictionary(cls, ptr::null(), other)
 }
 
 extern "C" fn nsdict_count(this: Id, _cmd: Sel) -> usize {
@@ -506,8 +567,44 @@ extern "C" fn nsarray_subarray_with_range(
         .cast()
 }
 
+extern "C" fn nsdict_file_modification_date(this: Id, _cmd: Sel) -> Id {
+    nsdict_object_for_key(
+        this,
+        ptr::null(),
+        cfstring_from_str("NSFileModificationDate").cast_mut().cast(),
+    )
+}
+
+extern "C" fn nsdict_file_creation_date(this: Id, _cmd: Sel) -> Id {
+    nsdict_object_for_key(
+        this,
+        ptr::null(),
+        cfstring_from_str("NSFileCreationDate").cast_mut().cast(),
+    )
+}
+
+extern "C" fn nsdict_file_size(this: Id, _cmd: Sel) -> u64 {
+    let n = nsdict_object_for_key(
+        this,
+        ptr::null(),
+        cfstring_from_str("NSFileSize").cast_mut().cast(),
+    );
+    if n.is_null() {
+        return 0;
+    }
+    let mut out: i64 = 0;
+    unsafe { unloved_corefoundation::cf_number_get_value(n.cast(), 4, (&raw mut out).cast()) };
+    out.max(0) as u64
+}
+
 fn register_nsdictionary() {
     let inst: &[(&str, usize)] = &[
+        ("init", nsdict_init as *const () as usize),
+        ("initWithCapacity:", nsdict_init_with_capacity as *const () as usize),
+        ("initWithDictionary:", nsdict_init_with_dictionary as *const () as usize),
+        ("fileModificationDate", nsdict_file_modification_date as *const () as usize),
+        ("fileCreationDate", nsdict_file_creation_date as *const () as usize),
+        ("fileSize", nsdict_file_size as *const () as usize),
         ("count", nsdict_count as *const () as usize),
         ("objectForKey:", nsdict_object_for_key as *const () as usize),
         (
@@ -541,6 +638,10 @@ fn register_nsdictionary() {
     let cls: &[(&str, usize)] = &[
         ("dictionary", nsdict_mutable as *const () as usize),
         (
+            "dictionaryWithDictionary:",
+            nsdict_with_dictionary as *const () as usize,
+        ),
+        (
             "dictionaryWithObjects:forKeys:count:",
             nsdict_with_objects_for_keys_count as *const () as usize,
         ),
@@ -564,6 +665,32 @@ extern "C" fn nsdata_with_bytes(_cls: Id, _cmd: Sel, bytes: *const u8, len: usiz
         .cast()
 }
 
+extern "C" fn nsdata_with_bytes_no_copy_free(
+    _cls: Id,
+    _cmd: Sel,
+    bytes: *mut u8,
+    len: usize,
+    free_when_done: bool,
+) -> Id {
+    let data = unsafe { cf_data_create(ptr::null(), bytes, len as isize) }
+        .cast_mut()
+        .cast();
+    if free_when_done && !bytes.is_null() {
+        // SAFETY: Data was copied into `CFData`; caller transferred ownership of `bytes`.
+        unsafe { libc::free(bytes.cast()) };
+    }
+    data
+}
+
+extern "C" fn nsdata_with_bytes_no_copy(
+    _cls: Id,
+    _cmd: Sel,
+    bytes: *mut u8,
+    len: usize,
+) -> Id {
+    nsdata_with_bytes_no_copy_free(ptr::null_mut(), ptr::null(), bytes, len, true)
+}
+
 extern "C" fn nsdata_length(this: Id, _cmd: Sel) -> usize {
     cf_data_get_length(this.cast()).max(0) as usize
 }
@@ -572,17 +699,162 @@ extern "C" fn nsdata_bytes(this: Id, _cmd: Sel) -> *const u8 {
     cf_data_get_byte_ptr(this.cast())
 }
 
+extern "C" fn nsdata_init(_this: Id, _cmd: Sel) -> Id {
+    unloved_corefoundation::cf_data_create_mutable(ptr::null(), 0).cast()
+}
+
+extern "C" fn nsdata_with_capacity(_cls: Id, _cmd: Sel, capacity: usize) -> Id {
+    unloved_corefoundation::cf_data_create_mutable(ptr::null(), capacity as isize).cast()
+}
+
+extern "C" fn nsdata_with_length(_cls: Id, _cmd: Sel, length: usize) -> Id {
+    let buf = vec![0u8; length];
+    unsafe { cf_data_create(ptr::null(), buf.as_ptr(), length as isize) }
+        .cast_mut()
+        .cast()
+}
+
+extern "C" fn nsdata_init_with_capacity(_this: Id, _cmd: Sel, capacity: usize) -> Id {
+    unloved_corefoundation::cf_data_create_mutable(ptr::null(), capacity as isize).cast()
+}
+
+extern "C" fn nsdata_init_with_length(_this: Id, _cmd: Sel, length: usize) -> Id {
+    nsdata_with_length(ptr::null_mut(), ptr::null(), length)
+}
+
+extern "C" fn nsdata_init_with_bytes(_this: Id, _cmd: Sel, bytes: *const u8, len: usize) -> Id {
+    nsdata_with_bytes(ptr::null_mut(), ptr::null(), bytes, len)
+}
+
+extern "C" fn nsdata_get_bytes_length(this: Id, _cmd: Sel, buffer: *mut u8, length: usize) {
+    if buffer.is_null() || length == 0 {
+        return;
+    }
+    let src = cf_data_get_byte_ptr(this.cast());
+    let avail = cf_data_get_length(this.cast()).max(0) as usize;
+    let n = avail.min(length);
+    if !src.is_null() && n > 0 {
+        unsafe { ptr::copy_nonoverlapping(src, buffer, n) };
+    }
+}
+
+extern "C" fn nsdata_get_bytes_range(
+    this: Id,
+    _cmd: Sel,
+    buffer: *mut u8,
+    location: usize,
+    length: usize,
+) {
+    if buffer.is_null() || length == 0 {
+        return;
+    }
+    let src = cf_data_get_byte_ptr(this.cast());
+    let avail = cf_data_get_length(this.cast()).max(0) as usize;
+    if src.is_null() || location >= avail {
+        return;
+    }
+    let n = (avail - location).min(length);
+    unsafe { ptr::copy_nonoverlapping(src.add(location), buffer, n) };
+}
+
+extern "C" fn nsdata_append_bytes(this: Id, _cmd: Sel, bytes: *const u8, length: usize) {
+    unsafe { unloved_corefoundation::cf_data_append_bytes(this.cast(), bytes, length as isize) };
+}
+
+extern "C" fn nsdata_append_data(this: Id, _cmd: Sel, other: Id) {
+    if other.is_null() {
+        return;
+    }
+    let ptr = cf_data_get_byte_ptr(other.cast());
+    let len = cf_data_get_length(other.cast());
+    if !ptr.is_null() && len > 0 {
+        unsafe { unloved_corefoundation::cf_data_append_bytes(this.cast(), ptr, len) };
+    }
+}
+
+extern "C" fn nsdata_mutable_bytes(this: Id, _cmd: Sel) -> *mut u8 {
+    if let Some(unloved_corefoundation::CfPayload::Data(vec)) =
+        unsafe { unloved_corefoundation::cf_payload_mut(this.cast()) }
+    {
+        return vec.as_mut_ptr();
+    }
+    ptr::null_mut()
+}
+
+extern "C" fn nsdata_set_length(this: Id, _cmd: Sel, length: usize) {
+    if let Some(unloved_corefoundation::CfPayload::Data(vec)) =
+        unsafe { unloved_corefoundation::cf_payload_mut(this.cast()) }
+    {
+        vec.resize(length, 0);
+    }
+}
+
+extern "C" fn nsdata_increase_length_by(this: Id, _cmd: Sel, extra: usize) {
+    if let Some(unloved_corefoundation::CfPayload::Data(vec)) =
+        unsafe { unloved_corefoundation::cf_payload_mut(this.cast()) }
+    {
+        vec.resize(vec.len().saturating_add(extra), 0);
+    }
+}
+
+extern "C" fn nsdata_subdata_with_range(this: Id, _cmd: Sel, location: usize, length: usize) -> Id {
+    let src = cf_data_get_byte_ptr(this.cast());
+    let avail = cf_data_get_length(this.cast()).max(0) as usize;
+    if src.is_null() || location >= avail || length == 0 {
+        return unsafe { cf_data_create(ptr::null(), ptr::null(), 0) }
+            .cast_mut()
+            .cast();
+    }
+    let n = (avail - location).min(length);
+    unsafe { cf_data_create(ptr::null(), src.add(location), n as isize) }
+        .cast_mut()
+        .cast()
+}
+
 fn register_nsdata() {
     let inst: &[(&str, usize)] = &[
+        ("init", nsdata_init as *const () as usize),
+        ("initWithCapacity:", nsdata_init_with_capacity as *const () as usize),
+        ("initWithLength:", nsdata_init_with_length as *const () as usize),
+        ("initWithBytes:length:", nsdata_init_with_bytes as *const () as usize),
+        (
+            "initWithBytesNoCopy:length:",
+            nsdata_with_bytes_no_copy as *const () as usize,
+        ),
+        (
+            "initWithBytesNoCopy:length:freeWhenDone:",
+            nsdata_with_bytes_no_copy_free as *const () as usize,
+        ),
         ("length", nsdata_length as *const () as usize),
         ("bytes", nsdata_bytes as *const () as usize),
+        ("mutableBytes", nsdata_mutable_bytes as *const () as usize),
+        ("getBytes:length:", nsdata_get_bytes_length as *const () as usize),
+        ("getBytes:range:", nsdata_get_bytes_range as *const () as usize),
+        ("appendBytes:length:", nsdata_append_bytes as *const () as usize),
+        ("appendData:", nsdata_append_data as *const () as usize),
+        ("setLength:", nsdata_set_length as *const () as usize),
+        ("increaseLengthBy:", nsdata_increase_length_by as *const () as usize),
+        ("subdataWithRange:", nsdata_subdata_with_range as *const () as usize),
         ("retain", cf_retain_imp as *const () as usize),
         ("release", cf_release_imp as *const () as usize),
     ];
-    let cls: &[(&str, usize)] = &[(
-        "dataWithBytes:length:",
-        nsdata_with_bytes as *const () as usize,
-    )];
+    let cls: &[(&str, usize)] = &[
+        ("data", nsdata_init as *const () as usize),
+        ("dataWithCapacity:", nsdata_with_capacity as *const () as usize),
+        ("dataWithLength:", nsdata_with_length as *const () as usize),
+        (
+            "dataWithBytes:length:",
+            nsdata_with_bytes as *const () as usize,
+        ),
+        (
+            "dataWithBytesNoCopy:length:",
+            nsdata_with_bytes_no_copy as *const () as usize,
+        ),
+        (
+            "dataWithBytesNoCopy:length:freeWhenDone:",
+            nsdata_with_bytes_no_copy_free as *const () as usize,
+        ),
+    ];
     register_native_class("NSData", Some("NSObject"), 64, inst, cls);
     register_native_class("NSMutableData", Some("NSData"), 64, inst, cls);
     register_native_class("__NSCFData", Some("NSMutableData"), 64, inst, cls);
@@ -617,10 +889,86 @@ extern "C" fn nsnumber_with_bool(_cls: Id, _cmd: Sel, v: bool) -> Id {
     unloved_corefoundation::bool_singleton(v).cast_mut().cast()
 }
 
+extern "C" fn nsnumber_with_float(_cls: Id, _cmd: Sel, v: f32) -> Id {
+    let d = f64::from(v);
+    unsafe { unloved_corefoundation::cf_number_create(ptr::null(), 13, (&raw const d).cast()) }
+        .cast_mut()
+        .cast()
+}
+
 extern "C" fn nsnumber_with_double(_cls: Id, _cmd: Sel, v: f64) -> Id {
     unsafe { unloved_corefoundation::cf_number_create(ptr::null(), 13, (&raw const v).cast()) }
         .cast_mut()
         .cast()
+}
+
+extern "C" fn nsnumber_double_value(this: Id, _cmd: Sel) -> f64 {
+    let mut out: f64 = 0.0;
+    unsafe {
+        unloved_corefoundation::cf_number_get_value(this.cast(), 13, (&raw mut out).cast());
+    }
+    out
+}
+
+extern "C" fn nsnumber_float_value(this: Id, _cmd: Sel) -> f32 {
+    nsnumber_double_value(this, ptr::null()) as f32
+}
+
+extern "C" fn nsnumber_char_value(this: Id, _cmd: Sel) -> i8 {
+    nsnumber_int_value(this, ptr::null()) as i8
+}
+
+extern "C" fn nsnumber_string_value(this: Id, _cmd: Sel) -> Id {
+    let text = match unsafe { unloved_corefoundation::cf_payload_ref(this.cast()) } {
+        Some(unloved_corefoundation::CfPayload::Boolean(b)) => {
+            if *b {
+                "1".to_string()
+            } else {
+                "0".to_string()
+            }
+        }
+        Some(unloved_corefoundation::CfPayload::NumberI64(v)) => v.to_string(),
+        Some(unloved_corefoundation::CfPayload::NumberF64(v)) => v.to_string(),
+        _ => "0".to_string(),
+    };
+    cfstring_from_str(&text).cast_mut().cast()
+}
+
+extern "C" fn nsnumber_objc_type(this: Id, _cmd: Sel) -> *const std::ffi::c_char {
+    match unsafe { unloved_corefoundation::cf_payload_ref(this.cast()) } {
+        Some(unloved_corefoundation::CfPayload::Boolean(_)) => c"c".as_ptr(),
+        Some(unloved_corefoundation::CfPayload::NumberF64(_)) => c"d".as_ptr(),
+        _ => c"q".as_ptr(),
+    }
+}
+
+extern "C" fn nsnumber_is_equal_to_number(this: Id, _cmd: Sel, other: Id) -> bool {
+    if this == other {
+        return true;
+    }
+    if other.is_null() {
+        return false;
+    }
+    match unsafe {
+        (
+            unloved_corefoundation::cf_payload_ref(this.cast()),
+            unloved_corefoundation::cf_payload_ref(other.cast()),
+        )
+    } {
+        (
+            Some(unloved_corefoundation::CfPayload::Boolean(a)),
+            Some(unloved_corefoundation::CfPayload::Boolean(b)),
+        ) => a == b,
+        (
+            Some(unloved_corefoundation::CfPayload::NumberI64(a)),
+            Some(unloved_corefoundation::CfPayload::NumberI64(b)),
+        ) => a == b,
+        (
+            Some(unloved_corefoundation::CfPayload::NumberF64(a)),
+            Some(unloved_corefoundation::CfPayload::NumberF64(b)),
+        ) => a == b,
+        _ => nsnumber_double_value(this, ptr::null()) == nsnumber_double_value(other, ptr::null()),
+    }
 }
 
 extern "C" fn nsnumber_bool_value(this: Id, _cmd: Sel) -> i32 {
@@ -662,6 +1010,15 @@ fn register_nsnumber() {
         ),
         ("longValue", nsnumber_integer_value as *const () as usize),
         ("boolValue", nsnumber_bool_value as *const () as usize),
+        ("doubleValue", nsnumber_double_value as *const () as usize),
+        ("floatValue", nsnumber_float_value as *const () as usize),
+        ("charValue", nsnumber_char_value as *const () as usize),
+        ("stringValue", nsnumber_string_value as *const () as usize),
+        ("objCType", nsnumber_objc_type as *const () as usize),
+        (
+            "isEqualToNumber:",
+            nsnumber_is_equal_to_number as *const () as usize,
+        ),
         ("retain", cf_retain_imp as *const () as usize),
         ("release", cf_release_imp as *const () as usize),
     ];
@@ -693,7 +1050,7 @@ fn register_nsnumber() {
         ),
         (
             "numberWithFloat:",
-            nsnumber_with_double as *const () as usize,
+            nsnumber_with_float as *const () as usize,
         ),
         (
             "numberWithInteger:",
@@ -723,6 +1080,7 @@ fn register_nsnumber() {
     ];
     register_native_class("NSNumber", Some("NSObject"), 64, inst, cls);
     register_native_class("__NSCFNumber", Some("NSNumber"), 64, inst, cls);
+    register_native_class("__NSCFBoolean", Some("NSNumber"), 64, inst, cls);
 }
 
 // ---- NSURL, NSBundle, NSProcessInfo, NSFileManager, NSAutoreleasePool, NSRunLoop ----
@@ -1005,6 +1363,31 @@ extern "C" fn nsprocessinfo_arguments(_this: Id, _cmd: Sel) -> Id {
     }) as Id
 }
 
+#[repr(C)]
+struct NSOperatingSystemVersion {
+    major: isize,
+    minor: isize,
+    patch: isize,
+}
+
+extern "C" fn nsprocessinfo_is_os_at_least(
+    _this: Id,
+    _cmd: Sel,
+    ver: NSOperatingSystemVersion,
+) -> bool {
+    (14, 5, 0) >= (ver.major, ver.minor, ver.patch)
+}
+
+extern "C" fn nsprocessinfo_environment(_this: Id, _cmd: Sel) -> Id {
+    let dict = cf_dictionary_create_mutable(ptr::null(), 0, ptr::null(), ptr::null());
+    for (k, v) in std::env::vars() {
+        let kr = cfstring_from_str(&k);
+        let vr = cfstring_from_str(&v);
+        cf_dictionary_set_value(dict, kr.cast(), vr.cast());
+    }
+    dict.cast()
+}
+
 fn register_nsprocessinfo() {
     register_native_class(
         "NSProcessInfo",
@@ -1023,6 +1406,11 @@ fn register_nsprocessinfo() {
                 "operatingSystemVersionString",
                 nsprocessinfo_os_ver as *const () as usize,
             ),
+            (
+                "isOperatingSystemAtLeastVersion:",
+                nsprocessinfo_is_os_at_least as *const () as usize,
+            ),
+            ("environment", nsprocessinfo_environment as *const () as usize),
             ("arguments", nsprocessinfo_arguments as *const () as usize),
         ],
         &[(
@@ -1121,6 +1509,46 @@ extern "C" fn nsfm_enumerator_at_url(
         .cast()
 }
 
+extern "C" fn nsfm_attributes_of_item(
+    _this: Id,
+    _cmd: Sel,
+    path: Id,
+    error: *mut Id,
+) -> Id {
+    if !error.is_null() {
+        unsafe { *error = ptr::null_mut() };
+    }
+    let Some(p) = cfstring_to_rust(path.cast()) else {
+        return ptr::null_mut();
+    };
+    let Ok(meta) = std::fs::metadata(&p) else {
+        return ptr::null_mut();
+    };
+    let dict = cf_dictionary_create_mutable(ptr::null(), 4, ptr::null(), ptr::null());
+    let size = meta.len() as i64;
+    let size_num = unsafe {
+        unloved_corefoundation::cf_number_create(ptr::null(), 4, (&raw const size).cast())
+    };
+    cf_dictionary_set_value(dict, cfstring_from_str("NSFileSize").cast(), size_num.cast());
+    if let Ok(mtime) = meta.modified() {
+        if let Ok(secs) = mtime.duration_since(std::time::UNIX_EPOCH) {
+            let cf_t = secs.as_secs_f64() - 978_307_200.0;
+            let d = unloved_corefoundation::cf_date_create(ptr::null(), cf_t);
+            cf_dictionary_set_value(
+                dict,
+                cfstring_from_str("NSFileModificationDate").cast(),
+                d.cast(),
+            );
+            cf_dictionary_set_value(
+                dict,
+                cfstring_from_str("NSFileCreationDate").cast(),
+                d.cast(),
+            );
+        }
+    }
+    dict.cast()
+}
+
 fn register_nsfilemanager() {
     register_native_class(
         "NSFileManager",
@@ -1134,6 +1562,10 @@ fn register_nsfilemanager() {
             (
                 "fileExistsAtPath:isDirectory:",
                 nsfm_file_exists_at_path_is_dir as *const () as usize,
+            ),
+            (
+                "attributesOfItemAtPath:error:",
+                nsfm_attributes_of_item as *const () as usize,
             ),
             (
                 "URLsForDirectory:inDomains:",

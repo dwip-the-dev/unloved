@@ -7,6 +7,7 @@
 
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+pub mod flutter_runloop;
 pub mod nib_loader;
 pub mod quartzcore;
 
@@ -51,9 +52,11 @@ struct WindowState {
 #[derive(Clone)]
 struct ViewState {
     frame: CGRect,
+    bounds: Option<CGRect>,
     subviews: Vec<usize>,
     layer: usize,
     wants_layer: bool,
+    autoresizing_mask: usize,
 }
 
 #[derive(Clone, Copy)]
@@ -148,7 +151,22 @@ extern "C" fn nsapp_set_activation_policy(_this: Id, _cmd: Sel, _policy: isize) 
 extern "C" fn nsapp_activate(_this: Id, _cmd: Sel, _flag: bool) {}
 
 extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
-    let (delegate_ptr, spec, content_view, auto_close) = {
+    // Notify delegate `applicationWillFinishLaunching:` & `applicationDidFinishLaunching:`
+    // before snapshotting the active window and content view.
+    let delegate_ptr = state()
+        .lock()
+        .map(|st| st.delegate as Id)
+        .unwrap_or(ptr::null_mut());
+    if !delegate_ptr.is_null() {
+        let send1: extern "C" fn(Id, Sel, Id) =
+            unsafe { std::mem::transmute(unloved_objc_msgSend as *const () as usize) };
+        let will_sel = sel_register_name(c"applicationWillFinishLaunching:".as_ptr());
+        let did_sel = sel_register_name(c"applicationDidFinishLaunching:".as_ptr());
+        send1(delegate_ptr, will_sel, this);
+        send1(delegate_ptr, did_sel, this);
+    }
+
+    let (spec, content_view, auto_close) = {
         let st = state().lock().unwrap();
         let win_id = st
             .windows
@@ -180,7 +198,6 @@ extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
             });
 
         (
-            st.delegate as Id,
             spec,
             content_view,
             st.auto_close_frames.or_else(|| {
@@ -190,16 +207,6 @@ extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
             }),
         )
     };
-
-    // Notify delegate `applicationWillFinishLaunching:` & `applicationDidFinishLaunching:`
-    if !delegate_ptr.is_null() {
-        let send1: extern "C" fn(Id, Sel, Id) =
-            unsafe { std::mem::transmute(unloved_objc_msgSend as *const () as usize) };
-        let will_sel = sel_register_name(c"applicationWillFinishLaunching:".as_ptr());
-        let did_sel = sel_register_name(c"applicationDidFinishLaunching:".as_ptr());
-        send1(delegate_ptr, will_sel, this);
-        send1(delegate_ptr, did_sel, this);
-    }
 
     if detect_display_backend().is_none() {
         warn!("No Wayland or X11 display detected ($WAYLAND_DISPLAY / $DISPLAY unset); skipping GUI event loop");
@@ -211,21 +218,33 @@ extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
         unsafe { std::mem::transmute(unloved_objc_msgSend as *const () as usize) };
 
     let dump_frame_path = std::env::var_os("UNLOVED_DUMP_FRAME").map(std::path::PathBuf::from);
-    let mut dumped_frame = false;
+    let mut dumped_blank = false;
+    let mut dumped_metal = false;
+    let mut logged_metal_frame = false;
+    let mut last_frame: Option<unloved_metal::image::PresentedFrame> = None;
 
     info!("Starting AppKit/winit event loop for '{}'", spec.title);
     let res = run_window(
         spec,
         auto_close,
         Box::new(move |fb| {
+            flutter_runloop::flush_pending_tasks();
             unloved_corefoundation::runloop::pump_main_runloop();
-            fb.clear(RgbaColor {
-                r: 245,
-                g: 246,
-                b: 250,
-                a: 255,
-            });
+            let mut got_new_metal = false;
             if let Some(frame) = unloved_metal::layer::take_presented_frame() {
+                if !logged_metal_frame {
+                    info!(
+                        "Received presented Metal frame {}x{} ({} bytes)",
+                        frame.width,
+                        frame.height,
+                        frame.rgba.len()
+                    );
+                    logged_metal_frame = true;
+                }
+                last_frame = Some(frame);
+                got_new_metal = true;
+            }
+            if let Some(ref frame) = last_frame {
                 let w = fb.width().min(frame.width);
                 let h = fb.height().min(frame.height);
                 let fb_width = fb.width();
@@ -242,6 +261,13 @@ extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
                         dst[y * fb_width + x] = color.to_xrgb8888();
                     }
                 }
+            } else {
+                fb.clear(RgbaColor {
+                    r: 245,
+                    g: 246,
+                    b: 250,
+                    a: 255,
+                });
             }
             if content_view != 0 {
                 let mut cg_ctx = CGContext::from_borrowed_framebuffer(fb);
@@ -258,14 +284,18 @@ extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
                 tracing::debug!("guest drawRect: returned");
                 set_current_cg_context(ptr::null_mut());
             }
-            if !dumped_frame {
-                if let Some(ref p) = dump_frame_path {
+            if let Some(ref p) = dump_frame_path {
+                if (!dumped_blank && last_frame.is_none()) || (got_new_metal && !dumped_metal) {
                     if let Err(err) = fb.write_ppm(p) {
                         warn!("Failed to dump framebuffer to {}: {err}", p.display());
                     } else {
                         info!("Dumped framebuffer snapshot to {}", p.display());
                     }
-                    dumped_frame = true;
+                    if last_frame.is_some() {
+                        dumped_metal = true;
+                    } else {
+                        dumped_blank = true;
+                    }
                 }
             }
         }),
@@ -352,13 +382,122 @@ extern "C" fn nswindow_set_title(this: Id, _cmd: Sel, title: Id) {
     }
 }
 
+fn default_view_state(frame: CGRect) -> ViewState {
+    ViewState {
+        frame,
+        bounds: None,
+        subviews: Vec::new(),
+        layer: 0,
+        wants_layer: false,
+        autoresizing_mask: 0,
+    }
+}
+
+fn sync_layer_frame(layer: usize, size: CGSize) {
+    if layer == 0 || size.width <= 0.0 || size.height <= 0.0 {
+        return;
+    }
+    let set_frame: extern "C" fn(Id, Sel, CGRect) =
+        unsafe { std::mem::transmute(unloved_objc_msgSend as *const () as usize) };
+    let rect = CGRect {
+        origin: CGPoint { x: 0.0, y: 0.0 },
+        size,
+    };
+    set_frame(layer as Id, sel_register_name(c"setFrame:".as_ptr()), rect);
+    set_frame(layer as Id, sel_register_name(c"setBounds:".as_ptr()), rect);
+}
+
+fn propagate_view_frame(view_id: usize, new_frame: CGRect, is_root: bool) {
+    if view_id == 0 {
+        return;
+    }
+    let (layer_to_sync, children) = {
+        let Ok(mut st) = state().lock() else {
+            return;
+        };
+        let (layer_id, subviews, child_rect) = {
+            let entry = st
+                .view_data
+                .entry(view_id)
+                .or_insert_with(|| default_view_state(new_frame));
+            let prev_size = entry.frame.size;
+            let was_empty = prev_size.width <= 0.0 || prev_size.height <= 0.0;
+            let updated_frame = if is_root || was_empty {
+                new_frame
+            } else {
+                let mut f = entry.frame;
+                if (entry.autoresizing_mask & 2) != 0 {
+                    f.size.width = new_frame.size.width;
+                }
+                if (entry.autoresizing_mask & 16) != 0 {
+                    f.size.height = new_frame.size.height;
+                }
+                f
+            };
+            entry.frame = updated_frame;
+            if let Some(ref mut b) = entry.bounds {
+                b.size = updated_frame.size;
+            }
+            let child_rect = CGRect {
+                origin: CGPoint { x: 0.0, y: 0.0 },
+                size: updated_frame.size,
+            };
+            (entry.layer, entry.subviews.clone(), child_rect)
+        };
+        let children: Vec<(usize, bool)> = subviews
+            .into_iter()
+            .filter_map(|sub| {
+                if sub == 0 {
+                    return None;
+                }
+                let sub_st = st.view_data.get(&sub);
+                let empty = sub_st
+                    .map(|v| v.frame.size.width <= 0.0 || v.frame.size.height <= 0.0)
+                    .unwrap_or(true);
+                let resizable = sub_st
+                    .map(|v| (v.autoresizing_mask & (2 | 16)) != 0)
+                    .unwrap_or(false);
+                if empty || resizable {
+                    Some((sub, empty))
+                } else {
+                    None
+                }
+            })
+            .collect();
+        ((layer_id, child_rect.size), (child_rect, children))
+    };
+    sync_layer_frame(layer_to_sync.0, layer_to_sync.1);
+    for (sub, empty) in children.1 {
+        propagate_view_frame(sub, children.0, empty);
+    }
+}
+
 extern "C" fn nswindow_set_content_view(this: Id, _cmd: Sel, view: Id) {
     if !view.is_null() {
         let _ = unloved_objc::objc_retain(view);
     }
-    if let Ok(mut st) = state().lock() {
+    let win_frame = if let Ok(mut st) = state().lock() {
         if let Some(w) = st.window_data.get_mut(&(this as usize)) {
             w.content_view = view as usize;
+            Some(w.frame)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if !view.is_null() {
+        if let Some(f) = win_frame {
+            if f.size.width > 0.0 && f.size.height > 0.0 {
+                propagate_view_frame(
+                    view as usize,
+                    CGRect {
+                        origin: CGPoint { x: 0.0, y: 0.0 },
+                        size: f.size,
+                    },
+                    true,
+                );
+            }
         }
     }
 }
@@ -394,10 +533,25 @@ extern "C" fn nswindow_frame(this: Id, _cmd: Sel) -> CGRect {
 }
 
 extern "C" fn nswindow_set_frame_display(this: Id, _cmd: Sel, frame: CGRect, _display: bool) {
-    if let Ok(mut st) = state().lock() {
+    let content_view = if let Ok(mut st) = state().lock() {
         if let Some(w) = st.window_data.get_mut(&(this as usize)) {
             w.frame = frame;
+            w.content_view
+        } else {
+            0
         }
+    } else {
+        0
+    };
+    if content_view != 0 && frame.size.width > 0.0 && frame.size.height > 0.0 {
+        propagate_view_frame(
+            content_view,
+            CGRect {
+                origin: CGPoint { x: 0.0, y: 0.0 },
+                size: frame.size,
+            },
+            true,
+        );
     }
 }
 
@@ -449,7 +603,44 @@ extern "C" fn nswindow_screen(_this: Id, _cmd: Sel) -> Id {
     nsscreen_main(cls.cast(), ptr::null())
 }
 
+extern "C" fn nswindow_false(_this: Id, _cmd: Sel) -> bool {
+    false
+}
+extern "C" fn nswindow_true(_this: Id, _cmd: Sel) -> bool {
+    true
+}
+extern "C" fn nswindow_true_id(_this: Id, _cmd: Sel, _arg: Id) -> bool {
+    true
+}
+extern "C" fn nswindow_noop(_this: Id, _cmd: Sel) {}
+extern "C" fn nswindow_noop_id(_this: Id, _cmd: Sel, _arg: Id) {}
+extern "C" fn nswindow_noop_bool(_this: Id, _cmd: Sel, _arg: bool) {}
+extern "C" fn nspasteboard_general(cls: Id, _cmd: Sel) -> Id {
+    static PB: OnceLock<usize> = OnceLock::new();
+    *PB.get_or_init(|| objc_alloc_instance(cls.cast()) as usize) as Id
+}
+extern "C" fn nspasteboard_nil_id(_this: Id, _cmd: Sel, _arg: Id) -> Id {
+    ptr::null_mut()
+}
+extern "C" fn nspasteboard_clear(_this: Id, _cmd: Sel) -> isize {
+    0
+}
+extern "C" fn nspasteboard_set_str(_this: Id, _cmd: Sel, _s: Id, _t: Id) -> bool {
+    true
+}
+
 fn register_nswindow() {
+    register_native_class(
+        "NSPasteboard",
+        Some("NSObject"),
+        std::mem::size_of::<ObjcObject>(),
+        &[
+            ("stringForType:", nspasteboard_nil_id as *const () as usize),
+            ("clearContents", nspasteboard_clear as *const () as usize),
+            ("setString:forType:", nspasteboard_set_str as *const () as usize),
+        ],
+        &[("generalPasteboard", nspasteboard_general as *const () as usize)],
+    );
     register_native_class(
         "NSWindow",
         Some("NSObject"),
@@ -459,6 +650,8 @@ fn register_nswindow() {
                 "initWithContentRect:styleMask:backing:defer:",
                 nswindow_init as *const () as usize,
             ),
+            ("awakeFromNib", nswindow_noop as *const () as usize),
+            ("setDelegate:", nswindow_noop_id as *const () as usize),
             ("setTitle:", nswindow_set_title as *const () as usize),
             (
                 "setContentView:",
@@ -481,6 +674,11 @@ fn register_nswindow() {
                 "makeKeyAndOrderFront:",
                 nswindow_make_key_and_order_front as *const () as usize,
             ),
+            ("makeFirstResponder:", nswindow_true_id as *const () as usize),
+            ("isMiniaturized", nswindow_false as *const () as usize),
+            ("isKeyWindow", nswindow_true as *const () as usize),
+            ("isVisible", nswindow_true as *const () as usize),
+            ("setIsVisible:", nswindow_noop_bool as *const () as usize),
             ("center", nswindow_center as *const () as usize),
             ("frame", nswindow_frame as *const () as usize),
             ("screen", nswindow_screen as *const () as usize),
@@ -497,20 +695,13 @@ fn register_nswindow() {
 
 extern "C" fn nsview_init_with_frame(this: Id, _cmd: Sel, frame: CGRect) -> Id {
     if let Ok(mut st) = state().lock() {
-        st.view_data.insert(
-            this as usize,
-            ViewState {
-                frame,
-                subviews: Vec::new(),
-                layer: 0,
-                wants_layer: false,
-            },
-        );
+        st.view_data
+            .insert(this as usize, default_view_state(frame));
     }
     this
 }
 
-extern "C" fn nsview_bounds_or_frame(this: Id, _cmd: Sel) -> CGRect {
+extern "C" fn nsview_frame(this: Id, _cmd: Sel) -> CGRect {
     state()
         .lock()
         .ok()
@@ -518,29 +709,146 @@ extern "C" fn nsview_bounds_or_frame(this: Id, _cmd: Sel) -> CGRect {
         .unwrap_or(unloved_coregraphics::CG_RECT_ZERO)
 }
 
+extern "C" fn nsview_bounds(this: Id, _cmd: Sel) -> CGRect {
+    state()
+        .lock()
+        .ok()
+        .and_then(|st| {
+            st.view_data.get(&(this as usize)).map(|v| {
+                v.bounds.unwrap_or(CGRect {
+                    origin: CGPoint { x: 0.0, y: 0.0 },
+                    size: v.frame.size,
+                })
+            })
+        })
+        .unwrap_or(unloved_coregraphics::CG_RECT_ZERO)
+}
+
+extern "C" fn nsview_set_frame(this: Id, _cmd: Sel, frame: CGRect) {
+    propagate_view_frame(this as usize, frame, true);
+}
+
+extern "C" fn nsview_set_frame_size(this: Id, _cmd: Sel, size: CGSize) {
+    let origin = state()
+        .lock()
+        .ok()
+        .and_then(|st| st.view_data.get(&(this as usize)).map(|v| v.frame.origin))
+        .unwrap_or(CGPoint { x: 0.0, y: 0.0 });
+    propagate_view_frame(this as usize, CGRect { origin, size }, true);
+}
+
+extern "C" fn nsview_set_frame_origin(this: Id, _cmd: Sel, origin: CGPoint) {
+    if let Ok(mut st) = state().lock() {
+        let entry = st
+            .view_data
+            .entry(this as usize)
+            .or_insert_with(|| default_view_state(unloved_coregraphics::CG_RECT_ZERO));
+        entry.frame.origin = origin;
+    }
+}
+
+extern "C" fn nsview_set_bounds(this: Id, _cmd: Sel, bounds: CGRect) {
+    if let Ok(mut st) = state().lock() {
+        let entry = st
+            .view_data
+            .entry(this as usize)
+            .or_insert_with(|| default_view_state(unloved_coregraphics::CG_RECT_ZERO));
+        entry.bounds = Some(bounds);
+    }
+}
+
+extern "C" fn nsview_set_autoresizing_mask(this: Id, _cmd: Sel, mask: usize) {
+    if let Ok(mut st) = state().lock() {
+        let entry = st
+            .view_data
+            .entry(this as usize)
+            .or_insert_with(|| default_view_state(unloved_coregraphics::CG_RECT_ZERO));
+        entry.autoresizing_mask = mask;
+    }
+}
+
+extern "C" fn nsview_autoresizing_mask(this: Id, _cmd: Sel) -> usize {
+    state()
+        .lock()
+        .ok()
+        .and_then(|st| {
+            st.view_data
+                .get(&(this as usize))
+                .map(|v| v.autoresizing_mask)
+        })
+        .unwrap_or(0)
+}
+
+extern "C" fn nsview_subviews(this: Id, _cmd: Sel) -> Id {
+    let subs: Vec<*const std::ffi::c_void> = state()
+        .lock()
+        .ok()
+        .and_then(|st| {
+            st.view_data
+                .get(&(this as usize))
+                .map(|v| v.subviews.iter().map(|&p| p as *const std::ffi::c_void).collect())
+        })
+        .unwrap_or_default();
+    unsafe {
+        unloved_corefoundation::cf_array_create(
+            ptr::null(),
+            subs.as_ptr(),
+            subs.len() as isize,
+            ptr::null(),
+        )
+    }
+    .cast_mut()
+    .cast()
+}
+
 extern "C" fn nsview_add_subview(this: Id, _cmd: Sel, subview: Id) {
     if !subview.is_null() {
         let _ = unloved_objc::objc_retain(subview);
     }
-    if let Ok(mut st) = state().lock() {
-        let entry = st.view_data.entry(this as usize).or_insert(ViewState {
-            frame: unloved_coregraphics::CG_RECT_ZERO,
-            subviews: Vec::new(),
-            layer: 0,
-            wants_layer: false,
-        });
-        entry.subviews.push(subview as usize);
+    let parent_size = if let Ok(mut st) = state().lock() {
+        let entry = st
+            .view_data
+            .entry(this as usize)
+            .or_insert_with(|| default_view_state(unloved_coregraphics::CG_RECT_ZERO));
+        if !subview.is_null() && !entry.subviews.contains(&(subview as usize)) {
+            entry.subviews.push(subview as usize);
+        }
+        entry.frame.size
+    } else {
+        CGSize {
+            width: 0.0,
+            height: 0.0,
+        }
+    };
+    if !subview.is_null() && parent_size.width > 0.0 && parent_size.height > 0.0 {
+        let sub_empty = state()
+            .lock()
+            .ok()
+            .and_then(|st| {
+                st.view_data
+                    .get(&(subview as usize))
+                    .map(|v| v.frame.size.width <= 0.0 || v.frame.size.height <= 0.0)
+            })
+            .unwrap_or(true);
+        if sub_empty {
+            propagate_view_frame(
+                subview as usize,
+                CGRect {
+                    origin: CGPoint { x: 0.0, y: 0.0 },
+                    size: parent_size,
+                },
+                true,
+            );
+        }
     }
 }
 
 extern "C" fn nsview_set_wants_layer(this: Id, _cmd: Sel, flag: bool) {
     if let Ok(mut st) = state().lock() {
-        let entry = st.view_data.entry(this as usize).or_insert(ViewState {
-            frame: unloved_coregraphics::CG_RECT_ZERO,
-            subviews: Vec::new(),
-            layer: 0,
-            wants_layer: false,
-        });
+        let entry = st
+            .view_data
+            .entry(this as usize)
+            .or_insert_with(|| default_view_state(unloved_coregraphics::CG_RECT_ZERO));
         entry.wants_layer = flag;
     }
 }
@@ -557,15 +865,21 @@ extern "C" fn nsview_set_layer(this: Id, _cmd: Sel, layer: Id) {
     if !layer.is_null() {
         let _ = unloved_objc::objc_retain(layer);
     }
-    if let Ok(mut st) = state().lock() {
-        let entry = st.view_data.entry(this as usize).or_insert(ViewState {
-            frame: unloved_coregraphics::CG_RECT_ZERO,
-            subviews: Vec::new(),
-            layer: 0,
-            wants_layer: true,
-        });
+    let size = if let Ok(mut st) = state().lock() {
+        let entry = st
+            .view_data
+            .entry(this as usize)
+            .or_insert_with(|| default_view_state(unloved_coregraphics::CG_RECT_ZERO));
+        entry.wants_layer = true;
         entry.layer = layer as usize;
-    }
+        entry.frame.size
+    } else {
+        CGSize {
+            width: 0.0,
+            height: 0.0,
+        }
+    };
+    sync_layer_frame(layer as usize, size);
 }
 
 extern "C" fn nsview_make_backing_layer(_this: Id, _cmd: Sel) -> Id {
@@ -631,8 +945,19 @@ fn register_nsview() {
                 "initWithFrame:",
                 nsview_init_with_frame as *const () as usize,
             ),
-            ("frame", nsview_bounds_or_frame as *const () as usize),
-            ("bounds", nsview_bounds_or_frame as *const () as usize),
+            ("frame", nsview_frame as *const () as usize),
+            ("setFrame:", nsview_set_frame as *const () as usize),
+            (
+                "setFrameSize:",
+                nsview_set_frame_size as *const () as usize,
+            ),
+            (
+                "setFrameOrigin:",
+                nsview_set_frame_origin as *const () as usize,
+            ),
+            ("bounds", nsview_bounds as *const () as usize),
+            ("setBounds:", nsview_set_bounds as *const () as usize),
+            ("subviews", nsview_subviews as *const () as usize),
             (
                 "convertRectToBacking:",
                 nsview_convert_rect_to_backing as *const () as usize,
@@ -669,10 +994,19 @@ fn register_nsview() {
             ),
             (
                 "setAutoresizingMask:",
-                nsview_noop_arg as *const () as usize,
+                nsview_set_autoresizing_mask as *const () as usize,
+            ),
+            (
+                "autoresizingMask",
+                nsview_autoresizing_mask as *const () as usize,
             ),
             ("addTrackingArea:", nsview_noop_arg as *const () as usize),
             ("removeTrackingArea:", nsview_noop_arg as *const () as usize),
+            (
+                "registerForDraggedTypes:",
+                nsview_noop_arg as *const () as usize,
+            ),
+            ("unregisterDraggedTypes", nsview_noop_arg as *const () as usize),
         ],
         &[],
     );
@@ -734,7 +1068,88 @@ extern "C" fn nscolor_cgcolor(this: Id, _cmd: Sel) -> *mut std::ffi::c_void {
     ptr::null_mut()
 }
 
+extern "C" fn nscolor_control_accent(cls: Id, _cmd: Sel) -> Id {
+    nscolor_rgba(cls, ptr::null(), 0.0, 0.478, 1.0, 1.0)
+}
+
+extern "C" fn nscolor_clear(cls: Id, _cmd: Sel) -> Id {
+    nscolor_rgba(cls, ptr::null(), 0.0, 0.0, 0.0, 0.0)
+}
+
+extern "C" fn nscolor_window_bg(cls: Id, _cmd: Sel) -> Id {
+    nscolor_rgba(cls, ptr::null(), 0.96, 0.96, 0.98, 1.0)
+}
+
+extern "C" fn nscolor_using_color_space(this: Id, _cmd: Sel, _space: Id) -> Id {
+    this
+}
+
+fn nscolor_components(this: Id) -> (f64, f64, f64, f64) {
+    state()
+        .lock()
+        .ok()
+        .and_then(|st| {
+            st.color_data
+                .get(&(this as usize))
+                .map(|c| (c.r, c.g, c.b, c.a))
+        })
+        .unwrap_or((0.0, 0.478, 1.0, 1.0))
+}
+
+extern "C" fn nscolor_red_component(this: Id, _cmd: Sel) -> f64 {
+    nscolor_components(this).0
+}
+extern "C" fn nscolor_green_component(this: Id, _cmd: Sel) -> f64 {
+    nscolor_components(this).1
+}
+extern "C" fn nscolor_blue_component(this: Id, _cmd: Sel) -> f64 {
+    nscolor_components(this).2
+}
+extern "C" fn nscolor_alpha_component(this: Id, _cmd: Sel) -> f64 {
+    nscolor_components(this).3
+}
+extern "C" fn nscolor_get_rgba(
+    this: Id,
+    _cmd: Sel,
+    r: *mut f64,
+    g: *mut f64,
+    b: *mut f64,
+    a: *mut f64,
+) {
+    let (cr, cg, cb, ca) = nscolor_components(this);
+    unsafe {
+        if !r.is_null() {
+            *r = cr;
+        }
+        if !g.is_null() {
+            *g = cg;
+        }
+        if !b.is_null() {
+            *b = cb;
+        }
+        if !a.is_null() {
+            *a = ca;
+        }
+    }
+}
+
+extern "C" fn nscolorspace_srgb(cls: Id, _cmd: Sel) -> Id {
+    static SRGB: OnceLock<usize> = OnceLock::new();
+    *SRGB.get_or_init(|| objc_alloc_instance(cls.cast()) as usize) as Id
+}
+
 fn register_nscolor() {
+    register_native_class(
+        "NSColorSpace",
+        Some("NSObject"),
+        std::mem::size_of::<ObjcObject>(),
+        &[],
+        &[
+            ("sRGBColorSpace", nscolorspace_srgb as *const () as usize),
+            ("deviceRGBColorSpace", nscolorspace_srgb as *const () as usize),
+            ("genericRGBColorSpace", nscolorspace_srgb as *const () as usize),
+        ],
+    );
     register_native_class(
         "NSColor",
         Some("NSObject"),
@@ -743,10 +1158,40 @@ fn register_nscolor() {
             ("setFill", nscolor_set_fill as *const () as usize),
             ("set", nscolor_set_fill as *const () as usize),
             ("CGColor", nscolor_cgcolor as *const () as usize),
+            (
+                "colorUsingColorSpace:",
+                nscolor_using_color_space as *const () as usize,
+            ),
+            (
+                "colorUsingColorSpaceName:",
+                nscolor_using_color_space as *const () as usize,
+            ),
+            (
+                "getRed:green:blue:alpha:",
+                nscolor_get_rgba as *const () as usize,
+            ),
+            ("redComponent", nscolor_red_component as *const () as usize),
+            (
+                "greenComponent",
+                nscolor_green_component as *const () as usize,
+            ),
+            ("blueComponent", nscolor_blue_component as *const () as usize),
+            (
+                "alphaComponent",
+                nscolor_alpha_component as *const () as usize,
+            ),
         ],
         &[
             (
                 "colorWithRed:green:blue:alpha:",
+                nscolor_rgba as *const () as usize,
+            ),
+            (
+                "colorWithSRGBRed:green:blue:alpha:",
+                nscolor_rgba as *const () as usize,
+            ),
+            (
+                "colorWithCalibratedRed:green:blue:alpha:",
                 nscolor_rgba as *const () as usize,
             ),
             ("redColor", nscolor_red as *const () as usize),
@@ -754,6 +1199,18 @@ fn register_nscolor() {
             ("blueColor", nscolor_blue as *const () as usize),
             ("whiteColor", nscolor_white as *const () as usize),
             ("blackColor", nscolor_black as *const () as usize),
+            ("clearColor", nscolor_clear as *const () as usize),
+            (
+                "controlAccentColor",
+                nscolor_control_accent as *const () as usize,
+            ),
+            ("systemBlueColor", nscolor_control_accent as *const () as usize),
+            ("labelColor", nscolor_black as *const () as usize),
+            ("secondaryLabelColor", nscolor_black as *const () as usize),
+            (
+                "windowBackgroundColor",
+                nscolor_window_bg as *const () as usize,
+            ),
         ],
     );
 }
@@ -775,8 +1232,16 @@ fn register_nsbezierpath() {
     );
 }
 
+/// `NSScreen` must have a stable identity: Flutter's `_FlutterDisplayLink`
+/// compares the window's screen against the screen it attached its
+/// `CVDisplayLink` to.  Allocating a fresh object per call makes every
+/// comparison fail and tears the display link down, leaving the app with no
+/// vsync source (a permanently blank window).
+static NSS_CREEN_SINGLETON: OnceLock<usize> = OnceLock::new();
+
 extern "C" fn nsscreen_main(cls: Id, _cmd: Sel) -> Id {
-    objc_alloc_instance(cls.cast())
+    let ptr = *NSS_CREEN_SINGLETON.get_or_init(|| objc_alloc_instance(cls.cast()) as usize);
+    ptr as Id
 }
 
 extern "C" fn nsscreen_frame(_this: Id, _cmd: Sel) -> CGRect {
@@ -801,8 +1266,26 @@ extern "C" fn nsscreen_screens(cls: Id, _cmd: Sel) -> Id {
 }
 
 extern "C" fn nsscreen_device_description(_this: Id, _cmd: Sel) -> Id {
-    unloved_corefoundation::cf_dictionary_create_mutable(ptr::null(), 0, ptr::null(), ptr::null())
-        .cast()
+    // AppKit exposes the CoreGraphics display id as `NSScreenNumber` in the
+    // device description dictionary. Frameworks (Flutter's display link,
+    // Metal layer sizing) read it to bind to a CGDirectDisplayID.
+    let dict = unloved_corefoundation::cf_dictionary_create_mutable(
+        ptr::null(),
+        1,
+        ptr::null(),
+        ptr::null(),
+    );
+    let key = unloved_corefoundation::cfstring_from_str("NSScreenNumber");
+    let mut display_id: i32 = 1; // kCGDirectMainDisplay
+    let value = unsafe {
+        unloved_corefoundation::cf_number_create(
+            ptr::null(),
+            3, // kCFNumberSInt32Type
+            (&raw mut display_id).cast::<std::ffi::c_void>(),
+        )
+    };
+    unloved_corefoundation::cf_dictionary_set_value(dict, key, value);
+    dict.cast()
 }
 
 fn register_nsscreen() {

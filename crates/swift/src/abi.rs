@@ -215,15 +215,27 @@ struct SwiftRuntimeState {
 
 #[inline]
 unsafe fn metadata_vwt(md: *const c_void) -> Option<&'static ValueWitnessTable> {
-    if md.is_null() {
+    let md_addr = md as usize;
+    if md_addr < 0x0000_0001_0000_0000 || md_addr >= 0x0000_8000_0000_0000 || (md_addr & 7) != 0 {
         return None;
     }
     let vwt_ptr = unsafe { *md.cast::<*const ValueWitnessTable>().offset(-1) };
-    if vwt_ptr.is_null() {
-        None
-    } else {
-        Some(unsafe { &*vwt_ptr })
+    let vwt_addr = vwt_ptr as usize;
+    if vwt_addr < 0x0000_0001_0000_0000 || vwt_addr >= 0x0000_8000_0000_0000 || (vwt_addr & 7) != 0
+    {
+        return None;
     }
+    let vwt = unsafe { &*vwt_ptr };
+    let copy_fn = vwt.initialize_with_copy as usize;
+    let destroy_fn = vwt.destroy as usize;
+    if copy_fn < 0x0000_0001_0000_0000
+        || copy_fn >= 0x0000_8000_0000_0000
+        || destroy_fn < 0x0000_0001_0000_0000
+        || destroy_fn >= 0x0000_8000_0000_0000
+    {
+        return None;
+    }
+    Some(vwt)
 }
 
 unsafe extern "C" fn pod_init_buf_with_copy_of_buf(
@@ -389,7 +401,7 @@ unsafe extern "C" fn bridge_assign_copy(
     dest
 }
 
-unsafe extern "C" fn any_destroy(object: *mut c_void, _md: *const c_void) {
+unsafe extern "C" fn any_destroy(object: *mut c_void, md: *const c_void) {
     if object.is_null() {
         return;
     }
@@ -402,7 +414,7 @@ unsafe extern "C" fn any_destroy(object: *mut c_void, _md: *const c_void) {
         if vwt.flags & VWF_IS_NON_INLINE != 0 {
             let box_ptr = unsafe { *words } as *mut c_void;
             swift_release(box_ptr);
-        } else {
+        } else if payload_md != md && vwt.destroy as usize != any_destroy as *const () as usize {
             unsafe { (vwt.destroy)(object, payload_md) };
         }
     }
@@ -411,7 +423,7 @@ unsafe extern "C" fn any_destroy(object: *mut c_void, _md: *const c_void) {
 unsafe extern "C" fn any_init_copy(
     dest: *mut c_void,
     src: *mut c_void,
-    _md: *const c_void,
+    md: *const c_void,
 ) -> *mut c_void {
     if dest.is_null() || src.is_null() {
         return dest;
@@ -420,14 +432,16 @@ unsafe extern "C" fn any_init_copy(
     let dst_words = dest.cast::<usize>();
     let payload_md = unsafe { *src_words.add(3) } as *const c_void;
     unsafe { *dst_words.add(3) = payload_md as usize };
-    if (payload_md as usize) >= 0x10000 && (payload_md as usize & 7) == 0 {
+    if payload_md != md && (payload_md as usize) >= 0x10000 && (payload_md as usize & 7) == 0 {
         if let Some(vwt) = unsafe { metadata_vwt(payload_md) } {
             if vwt.flags & VWF_IS_NON_INLINE != 0 {
                 let box_ptr = unsafe { *src_words } as *mut c_void;
                 swift_retain(box_ptr);
                 unsafe { *dst_words = box_ptr as usize };
-            } else {
+            } else if vwt.initialize_with_copy as usize != any_init_copy as *const () as usize {
                 unsafe { (vwt.initialize_with_copy)(dest, src, payload_md) };
+            } else {
+                unsafe { ptr::copy_nonoverlapping(src_words, dst_words, 4) };
             }
             return dest;
         }
@@ -669,7 +683,7 @@ pub extern "C" fn swift_init_stack_object(
     object
 }
 
-fn is_valid_heap_object(ptr_in: *mut c_void) -> bool {
+pub(crate) fn is_valid_heap_object(ptr_in: *mut c_void) -> bool {
     if ptr_in.is_null() || (ptr_in as usize) < 0x10000 || (ptr_in as usize & HEAP_OBJ_TAG_BIT) != 0
     {
         return false;
@@ -759,15 +773,19 @@ pub unsafe extern "C" fn swift_dealloc_partial_class_instance(
 #[inline]
 fn decode_bridge_object(object: *mut c_void) -> Option<*mut c_void> {
     let raw = object as usize;
-    if raw == 0 || (raw & HEAP_OBJ_TAG_BIT) != 0 {
+    // Reject null, Swift small-string/immortal tag bits (bits 63 and 61).
+    if raw == 0 || (raw & (HEAP_OBJ_TAG_BIT | 0x2000_0000_0000_0000)) != 0 {
         return None;
     }
     let cleaned = raw & !(BRIDGE_OBJC_BIT | 0x07);
-    if cleaned < 0x10000 {
-        None
-    } else {
-        Some(cleaned as *mut c_void)
+    if cleaned < 0x0000_0001_0000_0000 || cleaned >= 0x0000_8000_0000_0000 {
+        return None;
     }
+    // Guard against unaligned inline text/garbage masquerading as a bridge object.
+    if (raw & BRIDGE_OBJC_BIT) == 0 && (raw & 0x07) != 0 && !is_valid_heap_object(cleaned as *mut c_void) {
+        return None;
+    }
+    Some(cleaned as *mut c_void)
 }
 
 pub extern "C" fn swift_bridge_object_retain(object: *mut c_void) -> *mut c_void {
@@ -994,6 +1012,15 @@ static MD_FALLBACK_PROTO_EXISTENTIAL: FullTypeMetadata = FullTypeMetadata {
     tail: SAFE_MD_TAIL,
 };
 
+static MD_ARRAY_OF_STRING: FullTypeMetadata = FullTypeMetadata {
+    vwt: &VWT_BRIDGE_OBJECT,
+    kind: METADATA_KIND_STRUCT,
+    descriptor: ptr::null(),
+    extra0: 0,
+    extra1: 0,
+    tail: SAFE_MD_TAIL,
+};
+
 pub extern "C" fn swift_get_type_by_mangled_name_in_context(
     type_name_start: *const c_char,
     type_name_length: usize,
@@ -1003,10 +1030,19 @@ pub extern "C" fn swift_get_type_by_mangled_name_in_context(
     if !type_name_start.is_null() && type_name_length > 0 {
         let bytes =
             unsafe { std::slice::from_raw_parts(type_name_start.cast::<u8>(), type_name_length) };
-        if bytes.windows(2).any(|w| w == b"_p") {
-            return MD_FALLBACK_PROTO_EXISTENTIAL.metadata_ptr();
+        if bytes.starts_with(b"SaySS") {
+            return MD_ARRAY_OF_STRING.metadata_ptr();
         }
-        if bytes.windows(2).any(|w| w == b"yp") {
+        if bytes.starts_with(b"Say") || bytes.starts_with(b"\x01") && bytes.windows(4).any(|w| w == b"ySSG") {
+            return crate::overlays::MD_ARRAY.metadata_ptr();
+        }
+        if bytes.starts_with(b"SDy") {
+            return crate::overlays::MD_DICTIONARY.metadata_ptr();
+        }
+        if bytes.starts_with(b"Shy") {
+            return crate::overlays::MD_SET.metadata_ptr();
+        }
+        if bytes.starts_with(b"yp") {
             return MD_FALLBACK_ANY.metadata_ptr();
         }
         if bytes.starts_with(b"SS") {
@@ -1017,6 +1053,12 @@ pub extern "C" fn swift_get_type_by_mangled_name_in_context(
         }
         if bytes.starts_with(b"So") || bytes.starts_with(b"yXl") {
             return MD_FALLBACK_OBJ.metadata_ptr();
+        }
+        if bytes.windows(2).any(|w| w == b"_p") {
+            return MD_FALLBACK_PROTO_EXISTENTIAL.metadata_ptr();
+        }
+        if bytes.windows(2).any(|w| w == b"yp") {
+            return MD_FALLBACK_ANY.metadata_ptr();
         }
     }
     crate::overlays::MD_INT.metadata_ptr()
@@ -1108,13 +1150,237 @@ pub extern "C" fn swift_init_class_metadata2(
 ) {
 }
 
+fn build_swift_string_array_from_cf(items: &[usize]) -> *mut c_void {
+    let size = 32 + items.len() * 16;
+    let storage = swift_alloc_object(crate::overlays::MD_ARRAY.metadata_ptr(), size, 7);
+    if storage.is_null() {
+        return ptr::null_mut();
+    }
+    unsafe {
+        let words = storage.cast::<usize>();
+        *words.add(2) = items.len(); // +0x10: count
+        *words.add(3) = items.len() << 1; // +0x18: capacityAndFlags
+        let elems = words.add(4).cast::<crate::overlays::SwiftString>();
+        for (i, &elem) in items.iter().enumerate() {
+            let s = unloved_corefoundation::cfstring_to_rust(elem as *const c_void)
+                .unwrap_or_default();
+            let ss = crate::overlays::swift_string_from_bytes(s.as_bytes(), s.is_ascii());
+            ptr::write_unaligned(elems.add(i), ss);
+        }
+    }
+    storage
+}
+
+fn build_swift_any_array_from_cf(items: &[usize]) -> *mut c_void {
+    let size = 32 + items.len() * 32;
+    let storage = swift_alloc_object(crate::overlays::MD_ARRAY.metadata_ptr(), size, 7);
+    if storage.is_null() {
+        return ptr::null_mut();
+    }
+    unsafe {
+        let words = storage.cast::<usize>();
+        *words.add(2) = items.len(); // +0x10: count
+        *words.add(3) = items.len() << 1; // +0x18: capacityAndFlags
+        for (i, &elem) in items.iter().enumerate() {
+            let slot = words.add(4 + i * 4);
+            let is_valid_ptr = elem >= 0x0000_0001_0000_0000
+                && elem < 0x0000_8000_0000_0000
+                && (elem & 7) == 0;
+            let md = if is_valid_ptr {
+                let _ = objc_retain(elem as Id);
+                object_get_class(elem as Id) as usize
+            } else {
+                0
+            };
+            *slot = elem;
+            *slot.add(1) = 0;
+            *slot.add(2) = 0;
+            *slot.add(3) = md;
+        }
+    }
+    storage
+}
+
+fn swift_type_descriptor_name(target_type: *const c_void) -> Option<&'static str> {
+    let addr = target_type as usize;
+    if addr < 0x0000_0001_0000_0000 || addr >= 0x0000_8000_0000_0000 || (addr & 7) != 0 {
+        return None;
+    }
+    let kind = unsafe { *target_type.cast::<usize>() };
+    // Struct (0x200), Enum (0x201), Optional (0x202)
+    if kind != METADATA_KIND_STRUCT && kind != METADATA_KIND_ENUM && kind != 0x202 {
+        return None;
+    }
+    let desc = unsafe { *target_type.cast::<usize>().add(1) };
+    if desc < 0x0000_0001_0000_0000 || desc >= 0x0000_8000_0000_0000 || (desc & 3) != 0 {
+        return None;
+    }
+    let flags = unsafe { *(desc as *const u32) };
+    let desc_kind = flags & 0x1F;
+    if desc_kind != 16 && desc_kind != 17 && desc_kind != 18 {
+        return None;
+    }
+    let name_field = desc + 8;
+    let rel = unsafe { *(name_field as *const i32) } as isize;
+    let name_addr = (name_field as isize).checked_add(rel)? as usize;
+    if name_addr < 0x0000_0001_0000_0000 || name_addr >= 0x0000_8000_0000_0000 {
+        return None;
+    }
+    let cstr = unsafe { std::ffi::CStr::from_ptr(name_addr as *const c_char) };
+    cstr.to_str().ok()
+}
+
 pub extern "C" fn swift_dynamic_cast(
-    _dest: *mut c_void,
-    _src: *mut c_void,
-    _src_type: *const c_void,
-    _target_type: *const c_void,
+    dest: *mut c_void,
+    src: *mut c_void,
+    src_type: *const c_void,
+    target_type: *const c_void,
     _flags: usize,
 ) -> bool {
+    if dest.is_null() || src.is_null() {
+        return false;
+    }
+    let src_words = src.cast::<usize>();
+    let src_kind = if !src_type.is_null() && (src_type as usize) >= 0x0000_0001_0000_0000 {
+        unsafe { *src_type.cast::<usize>() }
+    } else {
+        0
+    };
+    let (val, val_md) = if src_kind == METADATA_KIND_EXISTENTIAL {
+        unsafe { (*src_words, *src_words.add(3)) }
+    } else {
+        let first = unsafe { *src_words };
+        (first, src_type as usize)
+    };
+    let is_valid_obj = val >= 0x0000_0001_0000_0000
+        && val < 0x0000_8000_0000_0000
+        && (val & 7) == 0;
+    let target_name = swift_type_descriptor_name(target_type);
+    if target_type == crate::overlays::MD_STRING.metadata_ptr() || target_name == Some("String") {
+        if is_valid_obj {
+            if let Some(s) = unloved_corefoundation::cfstring_to_rust(val as *const c_void) {
+                let ss = crate::overlays::swift_string_from_bytes(s.as_bytes(), s.is_ascii());
+                unsafe {
+                    ptr::write_unaligned(dest.cast::<crate::overlays::SwiftString>(), ss);
+                }
+                return true;
+            }
+        }
+        return false;
+    }
+    if !target_type.is_null() && val_md != 0 && val_md == target_type as usize {
+        unsafe { *dest.cast::<usize>() = val };
+        return true;
+    }
+    if is_valid_obj {
+        if let Some(payload) = unsafe { unloved_corefoundation::cf_payload_ref(val as *const c_void) } {
+            match payload {
+                unloved_corefoundation::CfPayload::Array(items) => {
+                    if target_type == crate::overlays::MD_ARRAY.metadata_ptr()
+                        || target_type == MD_ARRAY_OF_STRING.metadata_ptr()
+                        || target_type == MD_FALLBACK_ANY.metadata_ptr()
+                        || target_name == Some("Array")
+                        || target_name == Some("_ContiguousArrayStorage")
+                    {
+                        let elem_md = if (target_type as usize) >= 0x0000_0001_0000_0000 {
+                            unsafe { *target_type.cast::<usize>().add(2) as *const c_void }
+                        } else {
+                            ptr::null()
+                        };
+                        let is_string_elem = target_type == MD_ARRAY_OF_STRING.metadata_ptr()
+                            || elem_md == crate::overlays::MD_STRING.metadata_ptr()
+                            || swift_type_descriptor_name(elem_md) == Some("String");
+                        let arr = if is_string_elem {
+                            build_swift_string_array_from_cf(items)
+                        } else {
+                            build_swift_any_array_from_cf(items)
+                        };
+                        if !arr.is_null() {
+                            unsafe { *dest.cast::<*mut c_void>() = arr };
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                unloved_corefoundation::CfPayload::Dictionary(_) => {
+                    if target_type == crate::overlays::MD_DICTIONARY.metadata_ptr()
+                        || target_name == Some("Dictionary")
+                        || target_name == Some("_NativeDictionary")
+                    {
+                        let d = crate::stdlib_extra::swift_dict_bridge_from_objc(val as Id);
+                        if !d.is_null() {
+                            unsafe { *dest.cast::<*mut c_void>() = d };
+                            return true;
+                        }
+                    }
+                    return false;
+                }
+                unloved_corefoundation::CfPayload::String(s) => {
+                    if target_type == crate::overlays::MD_STRING.metadata_ptr()
+                        || target_name == Some("String")
+                    {
+                        let ss =
+                            crate::overlays::swift_string_from_bytes(s.as_bytes(), s.is_ascii());
+                        unsafe {
+                            ptr::write_unaligned(dest.cast::<crate::overlays::SwiftString>(), ss);
+                        }
+                        return true;
+                    }
+                    return false;
+                }
+                unloved_corefoundation::CfPayload::NumberI64(n) => {
+                    if target_type == crate::overlays::MD_INT.metadata_ptr()
+                        || target_type == crate::overlays::MD_INT64.metadata_ptr()
+                        || target_type == crate::overlays::MD_UINT.metadata_ptr()
+                        || target_type == crate::overlays::MD_UINT64.metadata_ptr()
+                        || matches!(target_name, Some("Int" | "Int64" | "UInt" | "UInt64"))
+                    {
+                        unsafe { *dest.cast::<i64>() = *n };
+                        return true;
+                    }
+                    if target_type == crate::overlays::MD_INT32.metadata_ptr()
+                        || target_type == crate::overlays::MD_UINT32.metadata_ptr()
+                        || matches!(target_name, Some("Int32" | "UInt32"))
+                    {
+                        unsafe { *dest.cast::<i32>() = *n as i32 };
+                        return true;
+                    }
+                    return false;
+                }
+                unloved_corefoundation::CfPayload::NumberF64(f) => {
+                    if target_type == crate::overlays::MD_DOUBLE.metadata_ptr()
+                        || target_type == crate::overlays::MD_CGFLOAT.metadata_ptr()
+                        || matches!(target_name, Some("Double" | "CGFloat"))
+                    {
+                        unsafe { *dest.cast::<f64>() = *f };
+                        return true;
+                    }
+                    if target_type == crate::overlays::MD_FLOAT.metadata_ptr()
+                        || target_name == Some("Float")
+                    {
+                        unsafe { *dest.cast::<f32>() = *f as f32 };
+                        return true;
+                    }
+                    return false;
+                }
+                unloved_corefoundation::CfPayload::Boolean(b) => {
+                    if target_type == crate::overlays::MD_BOOL.metadata_ptr()
+                        || target_name == Some("Bool")
+                    {
+                        unsafe { *dest.cast::<u8>() = u8::from(*b) };
+                        return true;
+                    }
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        let objc_res = swift_dynamic_cast_objc_class(val as *mut c_void, target_type);
+        if !objc_res.is_null() {
+            unsafe { *dest.cast::<*mut c_void>() = objc_res };
+            return true;
+        }
+    }
     false
 }
 

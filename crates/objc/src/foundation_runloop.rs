@@ -100,8 +100,8 @@ extern "C" fn nsrunloop_perform_block(this: Id, _cmd: Sel, block: *mut c_void) {
     if block.is_null() {
         return;
     }
-    // Execute immediately unless we are on a different thread; here everything
-    // runs on the host main thread, so a direct call preserves ordering.
+    let copied = crate::runtime::copy_if_block(block.cast()).unwrap_or(block.cast());
+    // Execute on the next run-loop pump with a heap-copied block so stack frames can return safely.
     runloops()
         .lock()
         .unwrap()
@@ -111,7 +111,7 @@ extern "C" fn nsrunloop_perform_block(this: Id, _cmd: Sel, block: *mut c_void) {
             timers: Vec::new(),
         })
         .blocks
-        .push_back(block as usize);
+        .push_back(copied as usize);
 }
 
 extern "C" fn nsrunloop_add_timer(this: Id, _cmd: Sel, timer: Id, _mode: Id) {
@@ -137,13 +137,18 @@ extern "C" fn nstimer_timer_with_interval(
     repeats: bool,
     block: *mut c_void,
 ) -> Id {
+    let copied = if block.is_null() {
+        ptr::null_mut()
+    } else {
+        crate::runtime::copy_if_block(block.cast()).unwrap_or(block.cast())
+    };
     let timer = objc_alloc_instance(cls.cast());
     timers().lock().unwrap().insert(
         timer as usize,
         TimerState {
             interval: interval.max(0.0),
             repeats,
-            block: block as usize,
+            block: copied as usize,
             fire_at: Instant::now() + Duration::from_secs_f64(interval.max(0.0)),
             valid: true,
         },

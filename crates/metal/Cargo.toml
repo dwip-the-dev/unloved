@@ -15,5 +15,4 @@ thiserror.workspace = true
 tracing.workspace = true
 unloved-corefoundation.workspace = true
 unloved-darwin.workspace = true
-unloved-graphics.workspace = true
 unloved-objc.workspace = true

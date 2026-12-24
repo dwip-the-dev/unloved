@@ -643,14 +643,14 @@ pub fn resolve_math_and_runtime_symbol(normalized: &str) -> Option<usize> {
         "wcrtomb_l" => host_rtld_sym("wcrtomb")?,
         "wcsnrtombs_l" => host_rtld_sym("wcsnrtombs")?,
         "localeconv_l" => host_rtld_sym("localeconv")?,
-        "fopen$DARWIN_EXTSN" => host_rtld_sym("fopen")?,
+        "fopen" | "fopen$DARWIN_EXTSN" => crate::fs::darwin_fopen as *const () as usize,
         "asl_log" => darwin_os_signpost_emit as *const () as usize,
         "ldexp" | "frexp" | "modf" | "modff" | "nextafter" | "nextafterf" | "scalbn"
         | "scalbnf" | "nan" | "nanf" | "remainder" | "remainderf" | "remainderl" | "sinl"
         | "cosl" | "tanhf" | "ceill" | "floorl" | "roundl" | "llround" | "llroundf" | "truncl"
         | "rintl" | "expl" | "exp2l" | "logl" | "log2l" | "log10l" | "nearbyintl" | "erff"
         | "ilogbf" | "fmal" | "fmodl" | "asprintf" | "vasprintf" | "vfprintf" | "vsnprintf"
-        | "sscanf" | "fopen" | "fclose" | "fseek" | "fseeko" | "ftell" | "ftello" | "getc"
+        | "sscanf" | "fclose" | "fseek" | "fseeko" | "ftell" | "ftello" | "getc"
         | "getline" | "ungetc" | "getwc" | "ungetwc" | "flockfile" | "funlockfile" | "putc"
         | "rewind" | "memchr" | "nanosleep" | "sysconf" | "strerror_r" | "strtod" | "strtof"
         | "strtold" | "strtoll" | "strtoull" | "strtod_l" | "strtof_l" | "strtold_l"
@@ -748,6 +748,13 @@ pub unsafe extern "C" fn darwin_dlsym(
     // are not visible to host `libc::dlsym`.
     if let Some(addr) = crate::dyld::lookup_guest_global_symbol(&name) {
         return addr as *mut c_void;
+    }
+    // Never pass synthetic guest dlopen handles (0x0000_d200_... / 0x0000_d300_...)
+    // to glibc `dlsym`, which dereferences them as `struct link_map*`.
+    let raw_h = handle as usize;
+    if (0x0000_d000_0000_0000..0x0000_e000_0000_0000).contains(&raw_h) {
+        tracing::debug!("darwin_dlsym(guest_handle={handle:?}, sym='{name}') -> null");
+        return std::ptr::null_mut();
     }
     let res = unsafe { libc::dlsym(linux_handle, symbol) };
     if res.is_null() {

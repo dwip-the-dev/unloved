@@ -100,6 +100,10 @@ pub fn run_executable(path: &Path, args: &[String]) -> Result<i32, RuntimeError>
         }
     };
 
+    // Install host bridges for embedder code that depends on Swift runtime
+    // features still under construction (Flutter's Swift platform run loop).
+    unloved_appkit::flutter_runloop::install_flutter_runloop_overrides();
+
     let exec_str = path.to_string_lossy();
     let status = execute_linked_program(&program, &exec_str, args)?;
     Ok(status)

@@ -1,15 +1,62 @@
 //! Apple Blocks runtime (`_NSConcrete*Block`, `_Block_copy`) and
 //! Grand Central Dispatch (`libdispatch`) compatibility subset.
 
-use std::collections::VecDeque;
+use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_int, c_long, c_void, CStr};
 use std::ptr;
-use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicI64, AtomicU32, AtomicUsize, Ordering};
 use std::sync::{Condvar, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const BLOCK_IS_GLOBAL: c_int = 1 << 28;
 const BLOCK_HAS_COPY_DISPOSE: c_int = 1 << 25;
+const BLOCK_BYREF_HAS_COPY_DISPOSE: c_int = 1 << 25;
+
+const BLOCK_FIELD_IS_OBJECT: c_int = 3;
+const BLOCK_FIELD_IS_BLOCK: c_int = 7;
+const BLOCK_FIELD_IS_BYREF: c_int = 8;
+const BLOCK_BYREF_CALLER: c_int = 128;
+
+static BLOCK_OBJC_RETAIN: AtomicUsize = AtomicUsize::new(0);
+static BLOCK_OBJC_RELEASE: AtomicUsize = AtomicUsize::new(0);
+
+fn block_refcounts() -> &'static Mutex<HashMap<usize, usize>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn byref_refcounts() -> &'static Mutex<HashMap<usize, usize>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Installs Objective-C `objc_retain` / `objc_release` callbacks used by
+/// `_Block_object_assign` and `_Block_object_dispose` for captured objects.
+pub fn set_objc_rc_hooks(
+    retain: extern "C" fn(*mut c_void) -> *mut c_void,
+    release: extern "C" fn(*mut c_void),
+) {
+    BLOCK_OBJC_RETAIN.store(retain as *const () as usize, Ordering::Release);
+    BLOCK_OBJC_RELEASE.store(release as *const () as usize, Ordering::Release);
+}
+
+#[repr(C)]
+struct BlockByref {
+    isa: *mut c_void,
+    forwarding: *mut BlockByref,
+    flags: c_int,
+    size: u32,
+}
+
+#[repr(C)]
+struct BlockByrefCopyDispose {
+    isa: *mut c_void,
+    forwarding: *mut BlockByref,
+    flags: c_int,
+    size: u32,
+    byref_keep: Option<unsafe extern "C" fn(*mut c_void, *const c_void)>,
+    byref_destroy: Option<unsafe extern "C" fn(*mut c_void)>,
+}
 
 #[unsafe(no_mangle)]
 pub static mut NS_CONCRETE_GLOBAL_BLOCK: [usize; 8] = [0; 8];
@@ -49,7 +96,8 @@ pub struct BlockLiteral {
     pub descriptor: *const BlockDescriptor1,
 }
 
-/// Copies a stack block onto the heap (`_Block_copy`).
+/// Copies a stack block onto the heap (`_Block_copy`) or retains an existing
+/// heap block created by `darwin_block_copy`.
 ///
 /// # Safety
 /// `block_ptr` must be null or point to a valid Apple `Block_literal`.
@@ -60,6 +108,18 @@ pub unsafe extern "C" fn darwin_block_copy(block_ptr: *const c_void) -> *mut c_v
     // SAFETY: Caller passes valid `BlockLiteral`.
     let blk = unsafe { &*block_ptr.cast::<BlockLiteral>() };
     if (blk.flags & BLOCK_IS_GLOBAL) != 0 {
+        return block_ptr.cast_mut();
+    }
+    {
+        let mut counts = block_refcounts().lock().unwrap();
+        if let Some(rc) = counts.get_mut(&(block_ptr as usize)) {
+            *rc = rc.saturating_add(1);
+            return block_ptr.cast_mut();
+        }
+    }
+    let malloc_isa = (&raw mut NS_CONCRETE_MALLOC_BLOCK).cast::<c_void>();
+    if blk.isa == malloc_isa {
+        // Already a heap block whose lifecycle isn't tracked in our table.
         return block_ptr.cast_mut();
     }
     if blk.descriptor.is_null() {
@@ -73,16 +133,22 @@ pub unsafe extern "C" fn darwin_block_copy(block_ptr: *const c_void) -> *mut c_v
         return ptr::null_mut();
     }
     // SAFETY: `copy` has `size` bytes, `block_ptr` has `size` bytes.
-    unsafe {
+    let copy_helper = unsafe {
         ptr::copy_nonoverlapping(block_ptr.cast::<u8>(), copy.cast::<u8>(), size);
         let copy_lit = &mut *copy.cast::<BlockLiteral>();
-        copy_lit.isa = (&raw mut NS_CONCRETE_MALLOC_BLOCK).cast();
+        copy_lit.isa = malloc_isa;
         if (blk.flags & BLOCK_HAS_COPY_DISPOSE) != 0 {
             let desc2 = &*blk.descriptor.cast::<BlockDescriptor2>();
-            if let Some(copy_helper) = desc2.copy_helper {
-                copy_helper(copy, block_ptr);
-            }
+            desc2.copy_helper
+        } else {
+            None
         }
+    };
+    block_refcounts().lock().unwrap().insert(copy as usize, 1);
+    // Run `copy_helper` outside the lock so nested `_Block_copy` calls cannot deadlock.
+    if let Some(helper) = copy_helper {
+        // SAFETY: `copy` and `block_ptr` are valid `BlockLiteral` allocations of `size` bytes.
+        unsafe { helper(copy, block_ptr) };
     }
     copy
 }
@@ -100,8 +166,21 @@ pub unsafe extern "C" fn darwin_block_release(block_ptr: *mut c_void) {
     if (blk.flags & BLOCK_IS_GLOBAL) != 0 {
         return;
     }
-    let malloc_isa = (&raw mut NS_CONCRETE_MALLOC_BLOCK).cast::<c_void>();
-    if blk.isa == malloc_isa {
+    let should_free = {
+        let mut counts = block_refcounts().lock().unwrap();
+        match counts.get_mut(&(block_ptr as usize)) {
+            Some(rc) if *rc > 1 => {
+                *rc -= 1;
+                false
+            }
+            Some(_) => {
+                counts.remove(&(block_ptr as usize));
+                true
+            }
+            None => false,
+        }
+    };
+    if should_free {
         if (blk.flags & BLOCK_HAS_COPY_DISPOSE) != 0 && !blk.descriptor.is_null() {
             // SAFETY: Valid `BlockDescriptor2`.
             let desc2 = unsafe { &*blk.descriptor.cast::<BlockDescriptor2>() };
@@ -115,14 +194,155 @@ pub unsafe extern "C" fn darwin_block_release(block_ptr: *mut c_void) {
     }
 }
 
-pub extern "C" fn darwin_block_object_assign(
-    _dst: *mut c_void,
-    _src: *const c_void,
-    _flags: c_int,
+/// Assigns a captured object, block, or `__block` byref variable inside a
+/// block's compiler-generated copy helper (`_Block_object_assign`).
+///
+/// # Safety
+/// `dst` must point to a writable pointer slot inside the destination block
+/// or byref struct; `src` must match the kind specified by `flags`.
+pub unsafe extern "C" fn darwin_block_object_assign(
+    dst: *mut c_void,
+    src: *const c_void,
+    flags: c_int,
 ) {
+    if dst.is_null() {
+        return;
+    }
+    let slot = dst.cast::<*mut c_void>();
+    if src.is_null() {
+        // SAFETY: `dst` is non-null writable pointer slot.
+        unsafe { *slot = ptr::null_mut() };
+        return;
+    }
+    let byref_caller = (flags & BLOCK_BYREF_CALLER) != 0;
+    let kind = flags & (BLOCK_FIELD_IS_OBJECT | BLOCK_FIELD_IS_BLOCK | BLOCK_FIELD_IS_BYREF);
+    match kind {
+        BLOCK_FIELD_IS_OBJECT => {
+            if !byref_caller {
+                let retain_addr = BLOCK_OBJC_RETAIN.load(Ordering::Acquire);
+                if retain_addr != 0 {
+                    let retain: extern "C" fn(*mut c_void) -> *mut c_void =
+                        unsafe { std::mem::transmute(retain_addr) };
+                    retain(src.cast_mut());
+                }
+            }
+            unsafe { *slot = src.cast_mut() };
+        }
+        BLOCK_FIELD_IS_BLOCK => {
+            let val = if byref_caller {
+                src.cast_mut()
+            } else {
+                unsafe { darwin_block_copy(src) }
+            };
+            unsafe { *slot = val };
+        }
+        BLOCK_FIELD_IS_BYREF => {
+            let src_byref = src.cast_mut().cast::<BlockByref>();
+            let fwd = unsafe { (*src_byref).forwarding };
+            let target = if fwd.is_null() { src_byref } else { fwd };
+            let existing = {
+                let mut counts = byref_refcounts().lock().unwrap();
+                if let Some(rc) = counts.get_mut(&(target as usize)) {
+                    *rc = rc.saturating_add(1);
+                    true
+                } else {
+                    false
+                }
+            };
+            if existing {
+                unsafe {
+                    (*src_byref).forwarding = target;
+                    *slot = target.cast();
+                }
+                return;
+            }
+            let size = (unsafe { (*src_byref).size } as usize).max(std::mem::size_of::<BlockByref>());
+            let copy = unsafe { libc::malloc(size) }.cast::<BlockByref>();
+            if copy.is_null() {
+                unsafe { *slot = ptr::null_mut() };
+                return;
+            }
+            let keep_fn = unsafe {
+                ptr::copy_nonoverlapping(src_byref.cast::<u8>(), copy.cast::<u8>(), size);
+                (*copy).forwarding = copy;
+                (*src_byref).forwarding = copy;
+                if ((*copy).flags & BLOCK_BYREF_HAS_COPY_DISPOSE) != 0
+                    && size >= std::mem::size_of::<BlockByrefCopyDispose>()
+                {
+                    (*copy.cast::<BlockByrefCopyDispose>()).byref_keep
+                } else {
+                    None
+                }
+            };
+            byref_refcounts().lock().unwrap().insert(copy as usize, 1);
+            if let Some(keep) = keep_fn {
+                unsafe { keep(copy.cast(), src_byref.cast()) };
+            }
+            unsafe { *slot = copy.cast() };
+        }
+        _ => {
+            unsafe { *slot = src.cast_mut() };
+        }
+    }
 }
 
-pub extern "C" fn darwin_block_object_dispose(_obj: *const c_void, _flags: c_int) {}
+/// Releases a captured object, block, or `__block` byref variable inside a
+/// block's compiler-generated dispose helper (`_Block_object_dispose`).
+///
+/// # Safety
+/// `obj` must be null or match the kind specified by `flags`.
+pub unsafe extern "C" fn darwin_block_object_dispose(obj: *const c_void, flags: c_int) {
+    if obj.is_null() || (flags & BLOCK_BYREF_CALLER) != 0 {
+        return;
+    }
+    let kind = flags & (BLOCK_FIELD_IS_OBJECT | BLOCK_FIELD_IS_BLOCK | BLOCK_FIELD_IS_BYREF);
+    match kind {
+        BLOCK_FIELD_IS_OBJECT => {
+            let release_addr = BLOCK_OBJC_RELEASE.load(Ordering::Acquire);
+            if release_addr != 0 {
+                let release: extern "C" fn(*mut c_void) =
+                    unsafe { std::mem::transmute(release_addr) };
+                release(obj.cast_mut());
+            }
+        }
+        BLOCK_FIELD_IS_BLOCK => {
+            unsafe { darwin_block_release(obj.cast_mut()) };
+        }
+        BLOCK_FIELD_IS_BYREF => {
+            let src_byref = obj.cast_mut().cast::<BlockByref>();
+            let fwd = unsafe { (*src_byref).forwarding };
+            let target = if fwd.is_null() { src_byref } else { fwd };
+            let should_free = {
+                let mut counts = byref_refcounts().lock().unwrap();
+                match counts.get_mut(&(target as usize)) {
+                    Some(rc) if *rc > 1 => {
+                        *rc -= 1;
+                        false
+                    }
+                    Some(_) => {
+                        counts.remove(&(target as usize));
+                        true
+                    }
+                    None => false,
+                }
+            };
+            if should_free {
+                unsafe {
+                    if ((*target).flags & BLOCK_BYREF_HAS_COPY_DISPOSE) != 0
+                        && ((*target).size as usize) >= std::mem::size_of::<BlockByrefCopyDispose>()
+                    {
+                        if let Some(destroy) = (*target.cast::<BlockByrefCopyDispose>()).byref_destroy
+                        {
+                            destroy(target.cast());
+                        }
+                    }
+                    libc::free(target.cast());
+                }
+            }
+        }
+        _ => {}
+    }
+}
 
 // ---- libdispatch ----
 
@@ -256,6 +476,39 @@ pub unsafe extern "C" fn darwin_dispatch_sync(_queue: *mut DispatchQueue, block:
     }
 }
 
+/// `dispatch_once_f(predicate, context, function)`.
+///
+/// # Safety
+/// `predicate` must point to a zero-initialized `AtomicI64` and `function` must be valid.
+pub unsafe extern "C" fn darwin_dispatch_once_f(
+    predicate: *mut AtomicI64,
+    context: *mut c_void,
+    function: Option<unsafe extern "C" fn(*mut c_void)>,
+) {
+    if predicate.is_null() {
+        return;
+    }
+    let atom = unsafe { &*predicate };
+    loop {
+        let cur = atom.load(Ordering::Acquire);
+        if cur == -1 {
+            return;
+        }
+        if cur == 0
+            && atom
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            if let Some(f) = function {
+                unsafe { f(context) };
+            }
+            atom.store(-1, Ordering::Release);
+            return;
+        }
+        std::thread::yield_now();
+    }
+}
+
 /// `dispatch_once(predicate, block)`.
 ///
 /// # Safety
@@ -353,7 +606,15 @@ pub unsafe extern "C" fn darwin_dispatch_semaphore_wait(
         }
         return -1;
     }
-    let deadline = Instant::now() + Duration::from_millis(10);
+    let now_ns = monotonic_nanos();
+    let wait_ns = if timeout > now_ns {
+        timeout - now_ns
+    } else if timeout < 10_000_000_000 {
+        timeout
+    } else {
+        0
+    };
+    let deadline = Instant::now() + Duration::from_nanos(wait_ns);
     while *count <= 0 {
         let now = Instant::now();
         if now >= deadline {
@@ -441,8 +702,23 @@ pub extern "C" fn darwin_dispatch_resume(_obj: *mut c_void) {}
 pub extern "C" fn darwin_dispatch_assert_queue(_q: *mut c_void) {}
 pub extern "C" fn darwin_dispatch_queue_set_width(_q: *mut c_void, _width: c_long) {}
 
+fn monotonic_nanos() -> u64 {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    unsafe { libc::clock_gettime(libc::CLOCK_MONOTONIC, &raw mut ts) };
+    (ts.tv_sec as u64)
+        .saturating_mul(1_000_000_000)
+        .saturating_add(ts.tv_nsec as u64)
+}
+
 pub extern "C" fn darwin_dispatch_time(when: u64, delta: i64) -> u64 {
-    when.wrapping_add_signed(delta)
+    if when == u64::MAX {
+        return u64::MAX;
+    }
+    let base = if when == 0 { monotonic_nanos() } else { when };
+    base.wrapping_add_signed(delta)
 }
 
 pub extern "C" fn darwin_dispatch_queue_attr_make_with_qos_class(
@@ -559,7 +835,8 @@ pub fn resolve_dispatch_symbol(symbol_name: &str) -> Option<usize> {
         "dispatch_sync" => darwin_dispatch_sync as *const () as usize,
         "dispatch_after" => darwin_dispatch_after as *const () as usize,
         "dispatch_after_f" => darwin_dispatch_after_f as *const () as usize,
-        "dispatch_once" | "dispatch_once_f" => darwin_dispatch_once as *const () as usize,
+        "dispatch_once" => darwin_dispatch_once as *const () as usize,
+        "dispatch_once_f" => darwin_dispatch_once_f as *const () as usize,
         "dispatch_time" => darwin_dispatch_time as *const () as usize,
         "dispatch_semaphore_create" => darwin_dispatch_semaphore_create as *const () as usize,
         "dispatch_semaphore_signal" => darwin_dispatch_semaphore_signal as *const () as usize,

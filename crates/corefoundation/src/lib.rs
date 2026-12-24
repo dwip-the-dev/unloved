@@ -100,8 +100,24 @@ pub static K_CF_TYPE_DICTIONARY_VALUE_CALLBACKS: [usize; 5] = [0; 5];
 pub static K_CF_TYPE_SET_CALLBACKS: [usize; 5] = [0; 5];
 static K_CF_NULL_OBJ: OnceLock<usize> = OnceLock::new();
 
-fn cf_null_singleton() -> usize {
-    *K_CF_NULL_OBJ.get_or_init(|| alloc_cf(0, CF_TYPE_NULL, CfPayload::Boolean(false)) as usize)
+extern "C" fn nsnull_null(
+    _cls: unloved_objc::Id,
+    _cmd: unloved_objc::Sel,
+) -> unloved_objc::Id {
+    cf_null_singleton() as unloved_objc::Id
+}
+
+pub fn cf_null_singleton() -> usize {
+    *K_CF_NULL_OBJ.get_or_init(|| {
+        let null_cls = unloved_objc::register_native_class(
+            "NSNull",
+            Some("NSObject"),
+            64,
+            &[],
+            &[("null", nsnull_null as *const () as usize)],
+        ) as usize;
+        alloc_cf(null_cls, CF_TYPE_NULL, CfPayload::Boolean(false)) as usize
+    })
 }
 
 /// Internal representation of a heap-allocated CoreFoundation / Foundation object.
@@ -440,9 +456,8 @@ pub extern "C" fn cf_boolean_get_value(boolean: CFBooleanRef) -> u8 {
     if boolean.is_null() || is_constant_cfstring(boolean) {
         return 0;
     }
-    // SAFETY: Valid `CfBox`.
-    match unsafe { &(*boolean.cast::<CfBox>()).payload } {
-        CfPayload::Boolean(b) => u8::from(*b),
+    match unsafe { cf_payload_ref(boolean) } {
+        Some(CfPayload::Boolean(b)) => u8::from(*b),
         _ => 0,
     }
 }
@@ -490,6 +505,7 @@ pub unsafe extern "C" fn cf_number_get_value(
     let (ival, fval) = match *payload {
         CfPayload::NumberI64(v) => (v, v as f64),
         CfPayload::NumberF64(v) => (v as i64, v),
+        CfPayload::Boolean(b) => (i64::from(b), f64::from(u8::from(b))),
         _ => return 0,
     };
     unsafe {
@@ -917,6 +933,40 @@ pub unsafe extern "C" fn cf_string_create_with_bytes(
     cfstring_from_str(&String::from_utf8_lossy(slice))
 }
 
+/// `CFStringCreateFromExternalRepresentation(alloc, data, encoding)`.
+pub extern "C" fn cf_string_create_from_external_representation(
+    _alloc: CFAllocatorRef,
+    data: CFDataRef,
+    encoding: CFStringEncoding,
+) -> CFStringRef {
+    if data.is_null() {
+        return cfstring_from_str("");
+    }
+    let ptr = cf_data_get_byte_ptr(data);
+    let len = cf_data_get_length(data);
+    if ptr.is_null() || len <= 0 {
+        return cfstring_from_str("");
+    }
+    // SAFETY: `ptr` and `len` come from a live `CFData` buffer.
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+    // UTF-16LE (0x14000100) / UTF-16BE (0x10000100) vs UTF-8/ASCII.
+    if encoding == 0x1400_0100 && slice.len() % 2 == 0 {
+        let units: Vec<u16> = slice
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return cfstring_from_str(&String::from_utf16_lossy(&units));
+    }
+    if encoding == 0x1000_0100 && slice.len() % 2 == 0 {
+        let units: Vec<u16> = slice
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return cfstring_from_str(&String::from_utf16_lossy(&units));
+    }
+    cfstring_from_str(&String::from_utf8_lossy(slice))
+}
+
 /// # Safety
 /// `bytes` must be readable for `num_bytes` bytes.
 pub unsafe extern "C" fn cf_string_create_with_bytes_no_copy(
@@ -1341,13 +1391,17 @@ static K_CF_RUNLOOP_DEFAULT_MODE_PTR: OnceLock<usize> = OnceLock::new();
 static K_CF_RUNLOOP_COMMON_MODES_PTR: OnceLock<usize> = OnceLock::new();
 
 fn cf_default_mode_sym() -> usize {
-    *K_CF_RUNLOOP_DEFAULT_MODE_PTR
-        .get_or_init(|| cfstring_from_str("kCFRunLoopDefaultMode") as usize)
+    *K_CF_RUNLOOP_DEFAULT_MODE_PTR.get_or_init(|| {
+        let p = cfstring_from_str("kCFRunLoopDefaultMode") as usize;
+        Box::into_raw(Box::new(p)) as usize
+    })
 }
 
 fn cf_common_modes_sym() -> usize {
-    *K_CF_RUNLOOP_COMMON_MODES_PTR
-        .get_or_init(|| cfstring_from_str("kCFRunLoopCommonModes") as usize)
+    *K_CF_RUNLOOP_COMMON_MODES_PTR.get_or_init(|| {
+        let p = cfstring_from_str("kCFRunLoopCommonModes") as usize;
+        Box::into_raw(Box::new(p)) as usize
+    })
 }
 
 pub extern "C" fn cf_number_get_byte_size(_num: CFNumberRef) -> CFIndex {
@@ -1445,8 +1499,20 @@ pub fn resolve_corefoundation_symbol(symbol_name: &str) -> Option<usize> {
                 Box::into_raw(Box::new(p)) as usize
             })
         }
-        "kCFBooleanTrue" => bool_singleton(true) as usize,
-        "kCFBooleanFalse" => bool_singleton(false) as usize,
+        "kCFBooleanTrue" => {
+            static K_CF_TRUE_SLOT: OnceLock<usize> = OnceLock::new();
+            *K_CF_TRUE_SLOT.get_or_init(|| {
+                let p = bool_singleton(true);
+                Box::into_raw(Box::new(p)) as usize
+            })
+        }
+        "kCFBooleanFalse" => {
+            static K_CF_FALSE_SLOT: OnceLock<usize> = OnceLock::new();
+            *K_CF_FALSE_SLOT.get_or_init(|| {
+                let p = bool_singleton(false);
+                Box::into_raw(Box::new(p)) as usize
+            })
+        }
         "kCFRunLoopDefaultMode" => cf_default_mode_sym(),
         "kCFRunLoopCommonModes" => cf_common_modes_sym(),
         "CFAllocatorCreate" => cf_allocator_create as *const () as usize,
@@ -1467,8 +1533,9 @@ pub fn resolve_corefoundation_symbol(symbol_name: &str) -> Option<usize> {
         "CFStringCreateWithCStringNoCopy" => {
             cf_string_create_with_c_string_no_copy as *const () as usize
         }
-        "CFStringCreateWithBytes" | "CFStringCreateFromExternalRepresentation" => {
-            cf_string_create_with_bytes as *const () as usize
+        "CFStringCreateWithBytes" => cf_string_create_with_bytes as *const () as usize,
+        "CFStringCreateFromExternalRepresentation" => {
+            cf_string_create_from_external_representation as *const () as usize
         }
         "CFStringCreateWithBytesNoCopy" => {
             cf_string_create_with_bytes_no_copy as *const () as usize

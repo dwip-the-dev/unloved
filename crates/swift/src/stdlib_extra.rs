@@ -516,6 +516,330 @@ pub extern "C" fn swift_bool_bridge_to_objc(val: bool) -> Id {
     cf.cast_mut().cast()
 }
 
+#[unsafe(naked)]
+pub extern "C" fn swift_bridge_any_object_to_any() {
+    // Swift `swiftcc`: indirect return `Any*` (32 bytes) in `rax`, `object: AnyObject?` in `rdi`.
+    std::arch::naked_asm!(
+        "mov rsi, rdi",
+        "mov rdi, rax",
+        "jmp {impl_fn}",
+        impl_fn = sym swift_bridge_any_object_to_any_impl,
+    );
+}
+
+extern "C" fn swift_bridge_any_object_to_any_impl(out_any: *mut usize, object: *mut c_void) {
+    if out_any.is_null() || (out_any as usize) < 0x10000 {
+        return;
+    }
+    if object.is_null() {
+        unsafe {
+            *out_any = 0;
+            *out_any.add(1) = 0;
+            *out_any.add(2) = 0;
+            *out_any.add(3) = 0;
+        }
+        return;
+    }
+    let addr = object as usize;
+    let md = if addr >= 0x0000_0001_0000_0000 && addr < 0x0000_8000_0000_0000 && (addr & 7) == 0 {
+        let _ = unloved_objc::objc_retain(object.cast());
+        unloved_objc::object_get_class(object.cast()) as usize
+    } else {
+        0
+    };
+    unsafe {
+        *out_any = addr;
+        *out_any.add(1) = 0;
+        *out_any.add(2) = 0;
+        *out_any.add(3) = md;
+    }
+}
+
+pub extern "C" fn swift_bridge_anything_to_objc(
+    value_ptr: *const c_void,
+    meta: *const c_void,
+) -> Id {
+    if value_ptr.is_null() {
+        return ptr::null_mut();
+    }
+    let meta_addr = meta as usize;
+    let kind = if meta_addr >= 0x0000_0001_0000_0000 && meta_addr < 0x0000_8000_0000_0000 && (meta_addr & 7) == 0 {
+        unsafe { *meta.cast::<usize>() }
+    } else {
+        0
+    };
+    let word0 = unsafe { ptr::read_unaligned(value_ptr.cast::<usize>()) };
+    if word0 == (&raw const crate::overlays::SWIFT_EMPTY_DICTIONARY_SINGLETON) as usize {
+        return unloved_corefoundation::cf_dictionary_create_mutable(
+            ptr::null(),
+            0,
+            ptr::null(),
+            ptr::null(),
+        )
+        .cast();
+    }
+    if word0 == (&raw const crate::overlays::SWIFT_EMPTY_ARRAY_STORAGE) as usize {
+        return unsafe {
+            unloved_corefoundation::cf_array_create(ptr::null(), ptr::null(), 0, ptr::null())
+        }
+        .cast_mut()
+        .cast();
+    }
+    if word0 == (&raw const crate::overlays::SWIFT_EMPTY_SET_SINGLETON) as usize {
+        return unsafe {
+            unloved_corefoundation::cf_array_create(ptr::null(), ptr::null(), 0, ptr::null())
+        }
+        .cast_mut()
+        .cast();
+    }
+    if kind == crate::abi::METADATA_KIND_EXISTENTIAL {
+        let words = value_ptr.cast::<usize>();
+        let inner_md = unsafe { *words.add(3) };
+        if inner_md != 0 && inner_md != meta_addr {
+            return swift_bridge_anything_to_objc(value_ptr, inner_md as *const c_void);
+        }
+        // Fall through to inspect `word0` directly when metadata is recursive/missing.
+    }
+    if meta == crate::overlays::MD_STRING.metadata_ptr() {
+        let ss = unsafe { ptr::read_unaligned(value_ptr.cast::<SwiftString>()) };
+        let text = swift_string_to_rust(ss);
+        return unloved_corefoundation::cfstring_from_str(&text)
+            .cast_mut()
+            .cast();
+    }
+    if word0 >= 0x0000_0001_0000_0000 && word0 < 0x0000_8000_0000_0000 && (word0 & 7) == 0 {
+        let hdr = unsafe { *(word0 as *const usize) };
+        if hdr == crate::overlays::MD_DICTIONARY.metadata_ptr() as usize {
+            return swift_dict_bridge_to_objc(word0 as *const c_void);
+        }
+        let count = unsafe { *(word0 as *const usize).add(2) };
+        let cap = unsafe { *(word0 as *const usize).add(3) };
+        let is_swift_obj = crate::abi::is_valid_heap_object(word0 as *mut c_void)
+            && unsafe { unloved_corefoundation::cf_payload_ref(word0 as *const c_void) }.is_none()
+            && !unloved_objc::is_registered_class(hdr as *const unloved_objc::ObjcClass);
+        let looks_like_array_storage = hdr == crate::overlays::MD_ARRAY.metadata_ptr() as usize
+            || (is_swift_obj
+                && hdr != crate::overlays::MD_SET.metadata_ptr() as usize
+                && count <= 4096
+                && cap > 0
+                && (cap & 1) == 0
+                && (cap >> 1) >= count);
+        if looks_like_array_storage {
+            return crate::network_and_ui::swift_array_bridge_to_objc(word0 as *const c_void);
+        }
+    }
+    if meta == crate::overlays::MD_BOOL.metadata_ptr() {
+        let b = unsafe { *value_ptr.cast::<u8>() } != 0;
+        return unloved_corefoundation::bool_singleton(b).cast_mut().cast();
+    }
+    if meta == crate::overlays::MD_INT.metadata_ptr()
+        || meta == crate::overlays::MD_INT64.metadata_ptr()
+        || meta == crate::overlays::MD_UINT.metadata_ptr()
+        || meta == crate::overlays::MD_UINT64.metadata_ptr()
+    {
+        let v = unsafe { ptr::read_unaligned(value_ptr.cast::<i64>()) };
+        return unsafe { cf_number_create(ptr::null(), 4, (&raw const v).cast()) }
+            .cast_mut()
+            .cast();
+    }
+    if meta == crate::overlays::MD_INT32.metadata_ptr()
+        || meta == crate::overlays::MD_UINT32.metadata_ptr()
+    {
+        let v = unsafe { ptr::read_unaligned(value_ptr.cast::<i32>()) };
+        return unsafe { cf_number_create(ptr::null(), 3, (&raw const v).cast()) }
+            .cast_mut()
+            .cast();
+    }
+    if meta == crate::overlays::MD_DOUBLE.metadata_ptr()
+        || meta == crate::overlays::MD_CGFLOAT.metadata_ptr()
+    {
+        let v = unsafe { ptr::read_unaligned(value_ptr.cast::<f64>()) };
+        return unsafe { cf_number_create(ptr::null(), 13, (&raw const v).cast()) }
+            .cast_mut()
+            .cast();
+    }
+    if meta == crate::overlays::MD_FLOAT.metadata_ptr() {
+        let v = f64::from(unsafe { ptr::read_unaligned(value_ptr.cast::<f32>()) });
+        return unsafe { cf_number_create(ptr::null(), 13, (&raw const v).cast()) }
+            .cast_mut()
+            .cast();
+    }
+    if word0 >= 0x0000_0001_0000_0000 && word0 < 0x0000_8000_0000_0000 && (word0 & 7) == 0 {
+        let hdr = unsafe { *(word0 as *const usize) };
+        if unsafe { unloved_corefoundation::cf_payload_ref(word0 as *const c_void) }.is_none()
+            && !unloved_objc::is_registered_class(hdr as *const unloved_objc::ObjcClass)
+        {
+            static UNKNOWN_BRIDGE_LOG: std::sync::atomic::AtomicUsize =
+                std::sync::atomic::AtomicUsize::new(0);
+            if UNKNOWN_BRIDGE_LOG.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                let count = unsafe { *(word0 as *const usize).add(2) };
+                let cap = unsafe { *(word0 as *const usize).add(3) };
+                tracing::info!(
+                    "swift_bridge_anything_to_objc fallback non-ObjC word0={word0:#x} hdr={hdr:#x} meta={meta_addr:#x} kind={kind:#x} count={count:#x} cap={cap:#x}"
+                );
+            }
+        }
+        return unloved_objc::objc_retain(word0 as Id);
+    }
+    ptr::null_mut()
+}
+
+pub(crate) extern "C" fn swift_dict_bridge_from_objc(dict: Id) -> *mut c_void {
+    if dict.is_null() {
+        return (&raw const crate::overlays::SWIFT_EMPTY_DICTIONARY_SINGLETON) as *mut c_void;
+    }
+    let entries: Vec<(String, usize)> = match unsafe {
+        unloved_corefoundation::cf_payload_ref(dict.cast())
+    } {
+        Some(unloved_corefoundation::CfPayload::Dictionary(map)) if !map.is_empty() => {
+            map.iter().map(|(k, &v)| (k.clone(), v)).collect()
+        }
+        _ => {
+            return (&raw const crate::overlays::SWIFT_EMPTY_DICTIONARY_SINGLETON) as *mut c_void;
+        }
+    };
+    let count = entries.len();
+    let mut scale: u8 = 1;
+    while (1usize << scale) < count * 2 {
+        scale += 1;
+    }
+    let bucket_count = 1usize << scale;
+    let mask = bucket_count - 1;
+    let bitset_words = (bucket_count + 63) / 64;
+    let header_bytes = 0x40 + bitset_words * 8;
+    let keys_offset = (header_bytes + 15) & !15;
+    let vals_offset = keys_offset + bucket_count * 16;
+    let total_bytes = vals_offset + bucket_count * 32;
+
+    let storage = crate::abi::swift_alloc_object(
+        crate::overlays::MD_DICTIONARY.metadata_ptr(),
+        total_bytes,
+        7,
+    );
+    if storage.is_null() {
+        return (&raw const crate::overlays::SWIFT_EMPTY_DICTIONARY_SINGLETON) as *mut c_void;
+    }
+    let base = storage.cast::<u8>();
+    unsafe {
+        ptr::write_bytes(base.add(0x10), 0, total_bytes - 0x10);
+        let words = base.cast::<usize>();
+        let keys_ptr = base.add(keys_offset).cast::<SwiftString>();
+        let vals_ptr = base.add(vals_offset).cast::<[usize; 4]>();
+        let bitset_ptr = base.add(0x40).cast::<u64>();
+        *words.add(2) = count; // +0x10: count
+        *words.add(3) = bucket_count; // +0x18: capacity
+        *base.add(0x20) = scale; // +0x20: scale
+        *words.add(5) = 0; // +0x28: seed
+        *words.add(6) = keys_ptr as usize; // +0x30: rawKeys
+        *words.add(7) = vals_ptr as usize; // +0x38: rawValues
+
+        for (k, v) in entries {
+            let ss = crate::overlays::swift_string_from_bytes(k.as_bytes(), k.is_ascii());
+            let hash = swift_string_hash_value(ss.count_and_flags, ss.object) as usize;
+            let mut bucket = hash & mask;
+            loop {
+                let w_idx = bucket >> 6;
+                let bit = 1u64 << (bucket & 63);
+                if (*bitset_ptr.add(w_idx) & bit) == 0 {
+                    *bitset_ptr.add(w_idx) |= bit;
+                    ptr::write(keys_ptr.add(bucket), ss);
+                    let is_ptr = v >= 0x0000_0001_0000_0000
+                        && v < 0x0000_8000_0000_0000
+                        && (v & 7) == 0;
+                    let md = if is_ptr {
+                        let _ = unloved_objc::objc_retain(v as Id);
+                        unloved_objc::object_get_class(v as Id) as usize
+                    } else {
+                        0
+                    };
+                    ptr::write(vals_ptr.add(bucket), [v, 0, 0, md]);
+                    break;
+                }
+                bucket = (bucket + 1) & mask;
+            }
+        }
+    }
+    storage
+}
+
+extern "C" fn swift_dict_bridge_to_objc(dict: *const c_void) -> Id {
+    let out = unloved_corefoundation::cf_dictionary_create_mutable(
+        ptr::null(),
+        0,
+        ptr::null(),
+        ptr::null(),
+    );
+    if dict.is_null()
+        || dict == (&raw const crate::overlays::SWIFT_EMPTY_DICTIONARY_SINGLETON).cast()
+    {
+        return out.cast();
+    }
+    // Check if it's already a CF dictionary box.
+    if unsafe { unloved_corefoundation::cf_payload_ref(dict) }.is_some() {
+        return unloved_objc::objc_retain(dict.cast_mut().cast());
+    }
+    let addr = dict as usize;
+    if addr < 0x0000_0001_0000_0000 || addr >= 0x0000_8000_0000_0000 || (addr & 7) != 0 {
+        return out.cast();
+    }
+    let base = dict.cast::<u8>();
+    let words = dict.cast::<usize>();
+    let hdr = unsafe { *words };
+    if hdr != crate::overlays::MD_DICTIONARY.metadata_ptr() as usize {
+        return out.cast();
+    }
+    let count = unsafe { *words.add(2) };
+    let bucket_count = unsafe { *words.add(3) };
+    let raw_keys = unsafe { *words.add(6) };
+    let raw_vals = unsafe { *words.add(7) };
+    if count == 0
+        || bucket_count == 0
+        || bucket_count > 65536
+        || !bucket_count.is_power_of_two()
+        || raw_keys < 0x0000_0001_0000_0000
+        || raw_vals < 0x0000_0001_0000_0000
+    {
+        return out.cast();
+    }
+    let keys_ptr = raw_keys as *const SwiftString;
+    let vals_ptr = raw_vals as *const [usize; 4];
+    let bitset_ptr = unsafe { base.add(0x40).cast::<u64>() };
+    let bitset_words = (bucket_count + 63) / 64;
+    for w_idx in 0..bitset_words {
+        let mut word = unsafe { *bitset_ptr.add(w_idx) };
+        while word != 0 {
+            let bit = word.trailing_zeros() as usize;
+            word &= word - 1;
+            let bucket = w_idx * 64 + bit;
+            if bucket >= bucket_count {
+                break;
+            }
+            let ss = unsafe { ptr::read_unaligned(keys_ptr.add(bucket)) };
+            let key_str = swift_string_to_rust(ss);
+            let cf_key = unloved_corefoundation::cfstring_from_str(&key_str);
+            let val_slot = unsafe { vals_ptr.add(bucket) };
+            let val_md = unsafe { (*val_slot)[3] };
+            let val_objc = if val_md == 0 {
+                let raw_v = unsafe { (*val_slot)[0] };
+                if raw_v >= 0x0000_0001_0000_0000
+                    && raw_v < 0x0000_8000_0000_0000
+                    && (raw_v & 7) == 0
+                {
+                    unloved_objc::objc_retain(raw_v as Id)
+                } else {
+                    unloved_corefoundation::cf_null_singleton() as Id
+                }
+            } else {
+                swift_bridge_anything_to_objc(val_slot.cast(), val_md as *const c_void)
+            };
+            if !cf_key.is_null() && !val_objc.is_null() {
+                unloved_corefoundation::cf_dictionary_set_value(out, cf_key.cast(), val_objc.cast());
+            }
+        }
+    }
+    out.cast()
+}
+
 pub extern "C" fn swift_bridge_to_objc_passthrough(obj: *const c_void) -> Id {
     obj.cast_mut().cast()
 }
@@ -689,12 +1013,20 @@ pub fn resolve_extra_symbol(normalized: &str) -> Option<usize> {
         "$sSb10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF" => {
             swift_bool_bridge_to_objc as *const () as usize
         }
-        "$sSD10FoundationE19_bridgeToObjectiveCSo12NSDictionaryCyF"
-        | "$sSD10FoundationE36_unconditionallyBridgeFromObjectiveCySDyxq_GSo12NSDictionaryCSgFZ"
-        | "$ss018_bridgeAnyObjectToB0yypyXlSgF"
-        | "$ss27_bridgeAnythingToObjectiveCyyXlxlF"
-        | "$ss38_bridgeAnythingNonVerbatimToObjectiveCyyXlxnlF"
-        | "$sSo17NSKeyedUnarchiverC10FoundationE31unarchiveTopLevelObjectWithDatayypSgAC0I0VKFZ" => {
+        "$ss018_bridgeAnyObjectToB0yypyXlSgF" => {
+            swift_bridge_any_object_to_any as *const () as usize
+        }
+        "$ss27_bridgeAnythingToObjectiveCyyXlxlF"
+        | "$ss38_bridgeAnythingNonVerbatimToObjectiveCyyXlxnlF" => {
+            swift_bridge_anything_to_objc as *const () as usize
+        }
+        "$sSD10FoundationE36_unconditionallyBridgeFromObjectiveCySDyxq_GSo12NSDictionaryCSgFZ" => {
+            swift_dict_bridge_from_objc as *const () as usize
+        }
+        "$sSD10FoundationE19_bridgeToObjectiveCSo12NSDictionaryCyF" => {
+            swift_dict_bridge_to_objc as *const () as usize
+        }
+        "$sSo17NSKeyedUnarchiverC10FoundationE31unarchiveTopLevelObjectWithDatayypSgAC0I0VKFZ" => {
             swift_bridge_to_objc_passthrough as *const () as usize
         }
 

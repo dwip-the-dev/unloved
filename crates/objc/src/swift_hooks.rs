@@ -535,6 +535,9 @@ pub extern "C" fn objc_unsafe_claim_autoreleased_return_value(obj: Id) -> Id {
 }
 
 pub extern "C" fn objc_retain_block(block: Id) -> Id {
+    if let Some(copied) = crate::runtime::copy_if_block(block) {
+        return copied;
+    }
     objc_retain(block)
 }
 
@@ -551,6 +554,17 @@ pub unsafe extern "C" fn objc_set_property_nonatomic_copy(
     }
     // SAFETY: Caller passes object base and ivar byte offset per Apple ABI.
     let slot = unsafe { self_obj.cast::<u8>().offset(offset).cast::<Id>() };
+    if let Some(copied) = crate::runtime::copy_if_block(new_value) {
+        // SAFETY: `copied` is already +1 retained by `_Block_copy` (or global).
+        unsafe {
+            let old = *slot;
+            *slot = copied;
+            if !old.is_null() && old != copied {
+                crate::runtime::objc_release(old);
+            }
+        }
+        return;
+    }
     unsafe { crate::runtime::objc_store_strong(slot, new_value) };
 }
 

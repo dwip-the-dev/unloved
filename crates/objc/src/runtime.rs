@@ -33,6 +33,87 @@ struct ObjcClassAlloc {
 }
 
 static DEFAULT_OBJC_VWT: AtomicUsize = AtomicUsize::new(0);
+static BLOCK_GLOBAL_ISA: AtomicUsize = AtomicUsize::new(0);
+static BLOCK_STACK_ISA: AtomicUsize = AtomicUsize::new(0);
+static BLOCK_MALLOC_ISA: AtomicUsize = AtomicUsize::new(0);
+static BLOCK_COPY_FN: AtomicUsize = AtomicUsize::new(0);
+static BLOCK_RELEASE_FN: AtomicUsize = AtomicUsize::new(0);
+
+/// Registers the Blocks runtime isa pointers and copy/release entry points so
+/// Objective-C `copy`, `retain`, `release`, `objc_retainBlock`, and
+/// `objc_setProperty_nonatomic_copy` handle stack/heap/global blocks accurately.
+pub fn register_block_runtime(
+    global_isa: usize,
+    stack_isa: usize,
+    malloc_isa: usize,
+    copy_fn: unsafe extern "C" fn(*const c_void) -> *mut c_void,
+    release_fn: unsafe extern "C" fn(*mut c_void),
+) {
+    BLOCK_GLOBAL_ISA.store(global_isa, Ordering::Release);
+    BLOCK_STACK_ISA.store(stack_isa, Ordering::Release);
+    BLOCK_MALLOC_ISA.store(malloc_isa, Ordering::Release);
+    BLOCK_COPY_FN.store(copy_fn as *const () as usize, Ordering::Release);
+    BLOCK_RELEASE_FN.store(release_fn as *const () as usize, Ordering::Release);
+}
+
+/// Returns 1 for global block, 2 for stack block, 3 for malloc block, 0 otherwise.
+pub(crate) fn block_kind(obj: Id) -> u8 {
+    let addr = obj as usize;
+    if addr < 0x0000_0001_0000_0000 || addr >= 0x0000_8000_0000_0000 || (addr & 7) != 0 {
+        return 0;
+    }
+    if is_tagged_pointer(addr) {
+        return 0;
+    }
+    // Check known-good ObjC instances won't match block ISAs, and don't probe
+    // arbitrary low/unmapped integers passed through Swift bridge stubs.
+    // SAFETY: `addr` is 8-byte aligned and in canonical high userspace range.
+    let isa = unsafe { (*obj).isa } as usize;
+    if isa == 0 {
+        return 0;
+    }
+    if isa == BLOCK_GLOBAL_ISA.load(Ordering::Acquire) {
+        1
+    } else if isa == BLOCK_STACK_ISA.load(Ordering::Acquire) {
+        2
+    } else if isa == BLOCK_MALLOC_ISA.load(Ordering::Acquire) {
+        3
+    } else {
+        0
+    }
+}
+
+/// If `obj` is a Block literal, copies/retains it via `_Block_copy` and returns `Some(copied)`.
+pub(crate) fn copy_if_block(obj: Id) -> Option<Id> {
+    if block_kind(obj) == 0 {
+        return None;
+    }
+    let copy_addr = BLOCK_COPY_FN.load(Ordering::Acquire);
+    if copy_addr == 0 {
+        return None;
+    }
+    // SAFETY: Registered in `register_block_runtime`.
+    let copy_fn: unsafe extern "C" fn(*const c_void) -> *mut c_void =
+        unsafe { std::mem::transmute(copy_addr) };
+    // SAFETY: `obj` is a valid Block literal matching one of the registered ISAs.
+    Some(unsafe { copy_fn(obj.cast()) }.cast())
+}
+
+extern "C" fn block_copy_imp(this: Id, _cmd: Sel) -> Id {
+    copy_if_block(this).unwrap_or(this)
+}
+
+extern "C" fn block_retain_imp(this: Id, _cmd: Sel) -> Id {
+    objc_retain(this)
+}
+
+extern "C" fn block_release_imp(this: Id, _cmd: Sel) {
+    objc_release(this);
+}
+
+extern "C" fn block_autorelease_imp(this: Id, _cmd: Sel) -> Id {
+    objc_autorelease(this)
+}
 
 fn class_alloc_headers() -> &'static std::sync::Mutex<Vec<usize>> {
     static HEADERS: OnceLock<std::sync::Mutex<Vec<usize>>> = OnceLock::new();
@@ -263,6 +344,9 @@ impl ObjcRegistry {
                 }
                 cur = meta.superclass;
             } else {
+                if cur < 0x0000_0001_0000_0000 || cur >= 0x0000_8000_0000_0000 || (cur & 7) != 0 {
+                    break;
+                }
                 // SAFETY: Fallback to raw `ObjcClass.superclass` pointer for guest classes.
                 let raw = unsafe { &*(cur as *const ObjcClass) };
                 cur = raw.superclass as usize;
@@ -482,6 +566,11 @@ pub extern "C" fn objc_retain(obj: Id) -> Id {
     if obj.is_null() || is_tagged_pointer(obj as usize) {
         return obj;
     }
+    match block_kind(obj) {
+        1 | 2 => return obj,
+        3 => return copy_if_block(obj).unwrap_or(obj),
+        _ => {}
+    }
     let trace_rc = std::env::var_os("UNLOVED_TRACE_RC").is_some();
     if let Ok(mut reg) = registry().write() {
         let new_rc = reg.refcounts.get_mut(&(obj as usize)).map(|rc| {
@@ -508,6 +597,21 @@ pub extern "C" fn objc_retain(obj: Id) -> Id {
 pub extern "C" fn objc_release(obj: Id) {
     if obj.is_null() || is_tagged_pointer(obj as usize) {
         return;
+    }
+    match block_kind(obj) {
+        1 | 2 => return,
+        3 => {
+            let release_addr = BLOCK_RELEASE_FN.load(Ordering::Acquire);
+            if release_addr != 0 {
+                // SAFETY: Registered in `register_block_runtime`.
+                let release_fn: unsafe extern "C" fn(*mut c_void) =
+                    unsafe { std::mem::transmute(release_addr) };
+                // SAFETY: `obj` is a malloc block.
+                unsafe { release_fn(obj.cast()) };
+            }
+            return;
+        }
+        _ => {}
     }
     let trace_rc = std::env::var_os("UNLOVED_TRACE_RC").is_some();
     let should_dealloc = {
@@ -697,6 +801,31 @@ pub fn register_native_class(
 ) -> *mut ObjcClass {
     let mut reg = registry().write().expect("objc registry lock poisoned");
     if let Some(&existing) = reg.classes_by_name.get(name) {
+        if let Some(super_name) = superclass_name {
+            if super_name != "NSObject" {
+                if let Some(&new_super) = reg.classes_by_name.get(super_name) {
+                    let cur_super = reg.classes.get(&existing).map(|c| c.superclass).unwrap_or(0);
+                    if cur_super == reg.ns_object_class && new_super != existing {
+                        let new_super_meta = reg
+                            .classes
+                            .get(&new_super)
+                            .map(|c| c.metaclass)
+                            .unwrap_or(reg.ns_object_meta);
+                        if let Some(c) = reg.classes.get_mut(&existing) {
+                            c.superclass = new_super;
+                            unsafe { (*(existing as *mut ObjcClass)).superclass = new_super as *mut ObjcClass };
+                        }
+                        let meta_addr = reg.classes.get(&existing).map(|c| c.metaclass).unwrap_or(0);
+                        if meta_addr != 0 {
+                            if let Some(m) = reg.classes.get_mut(&meta_addr) {
+                                m.superclass = new_super_meta;
+                                unsafe { (*(meta_addr as *mut ObjcClass)).superclass = new_super_meta as *mut ObjcClass };
+                            }
+                        }
+                    }
+                }
+            }
+        }
         for &(m_name, imp) in instance_methods {
             let sel = reg.intern_selector(m_name);
             if let Some(c) = reg.classes.get_mut(&existing) {
@@ -849,6 +978,18 @@ pub extern "C" fn class_add_method(
     false
 }
 
+/// Returns `true` if `cls` is a registered Objective-C class or metaclass.
+#[must_use]
+pub fn is_registered_class(cls: *const ObjcClass) -> bool {
+    if cls.is_null() {
+        return false;
+    }
+    registry()
+        .read()
+        .ok()
+        .is_some_and(|reg| reg.classes.contains_key(&(cls as usize)))
+}
+
 /// Returns the guest image path recorded when `cls` was realized, if any.
 #[must_use]
 pub fn class_image_path(cls: *mut ObjcClass) -> Option<String> {
@@ -972,6 +1113,9 @@ unsafe fn realize_single_guest_class_depth(
             .into_owned()
     };
 
+    if std::env::var_os("UNLOVED_TRACE_CLASSES").is_some() && name.contains("FlutterRunLoop") {
+        eprintln!("[realize] class {:?} addr={:#x} len={} bytes={:02x?}", name, cls_addr, name.len(), name.as_bytes());
+    }
     let inst_methods = unsafe { extract_guest_methods(ro.base_methods) };
     let mut cls_methods = Vec::new();
     let meta = cls_ref.isa;
@@ -1088,7 +1232,11 @@ unsafe fn realize_single_guest_class_depth(
             },
         );
     }
+    let debug_name = name.clone();
     reg.classes_by_name.insert(name, cls_addr);
+    if std::env::var_os("UNLOVED_TRACE_CLASSES").is_some() && debug_name.contains("FlutterRunLoop") {
+        eprintln!("[realize] inserted {} -> {:#x}, by_name.len={}", debug_name, cls_addr, reg.classes_by_name.len());
+    }
 }
 
 unsafe fn realize_catlist(addr: usize, size: usize) {
@@ -1215,6 +1363,18 @@ pub extern "C" fn unloved_objc_resolve_imp(receiver: Id, sel: Sel) -> usize {
         .get(&cls)
         .map(|c| c.name.as_str())
         .unwrap_or("<unknown>");
+    if block_kind(receiver) != 0 {
+        return match sel_name.as_ref() {
+            "copy" | "copyWithZone:" => block_copy_imp as *const () as usize,
+            "retain" => block_retain_imp as *const () as usize,
+            "release" => block_release_imp as *const () as usize,
+            "autorelease" => block_autorelease_imp as *const () as usize,
+            _ => {
+                tracing::warn!("Unrecognized Objective-C selector [Block {sel_name}]");
+                0
+            }
+        };
+    }
     if cls_name == "<unknown>" && sel_name == "copy" {
         return nsobject_copy as *const () as usize;
     }
@@ -1241,7 +1401,24 @@ pub extern "C" fn unloved_objc_resolve_super2_imp(sup: *const ObjcSuper, sel: Se
     let Ok(reg) = registry().read() else {
         return 0;
     };
-    reg.lookup_imp(super_cls, sel as usize).unwrap_or(0)
+    let imp = reg.lookup_imp(super_cls, sel as usize).unwrap_or(0);
+    if imp == 0 {
+        let sel_name = unsafe { CStr::from_ptr(sel) }.to_string_lossy();
+        let cls_name = reg
+            .classes
+            .get(&(sup_ref.super_class as usize))
+            .map(|c| c.name.as_str())
+            .unwrap_or("<unknown>");
+        let sup_name = reg
+            .classes
+            .get(&super_cls)
+            .map(|c| c.name.as_str())
+            .unwrap_or("<unknown>");
+        tracing::warn!(
+            "Unrecognized super selector [{cls_name} -> super:{sup_name} ({super_cls:#x}) {sel_name}]"
+        );
+    }
+    imp
 }
 
 static SYNC_COUNTER: AtomicUsize = AtomicUsize::new(0);
