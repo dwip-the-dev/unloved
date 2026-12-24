@@ -1787,6 +1787,7 @@ dependencies = [
  "unloved-darwin",
  "unloved-foundation",
  "unloved-graphics",
+ "unloved-metal",
  "unloved-objc",
  "unloved-window",
 ]

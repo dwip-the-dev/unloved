@@ -1183,26 +1183,6 @@ unsafe fn extract_guest_methods(list_ptr: *const MethodList) -> Vec<(String, Imp
     out
 }
 
-/// Real IMP of `-[FlutterEngine initWithName:project:allowHeadlessExecution:]`,
-/// captured on first lookup so we can force `allowHeadlessExecution:YES`.
-static FLUTTER_ENGINE_INIT_IMP: AtomicUsize = AtomicUsize::new(0);
-
-extern "C" fn flutter_engine_init_allow_headless(
-    this: Id,
-    cmd: Sel,
-    name: Id,
-    project: Id,
-    _allow_headless: bool,
-) -> Id {
-    let real = FLUTTER_ENGINE_INIT_IMP.load(Ordering::Acquire);
-    if real == 0 {
-        return ptr::null_mut();
-    }
-    // SAFETY: `real` is the exact guest IMP for this selector.
-    let f: extern "C" fn(Id, Sel, Id, Id, bool) -> Id = unsafe { std::mem::transmute(real) };
-    f(this, cmd, name, project, true)
-}
-
 /// Called from `unloved_objc_msgSend` (`global_asm!`) to resolve `(self, _cmd) -> IMP`.
 #[unsafe(no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -1217,19 +1197,6 @@ pub extern "C" fn unloved_objc_resolve_imp(receiver: Id, sel: Sel) -> usize {
         return 0;
     };
     if let Some(imp) = reg.lookup_imp(cls, sel as usize) {
-        let sel_name = unsafe { CStr::from_ptr(sel) }.to_string_lossy();
-        let cls_name = reg
-            .classes
-            .get(&cls)
-            .map(|c| c.name.as_str())
-            .unwrap_or("<unknown>");
-        if cls_name == "FlutterEngine" && sel_name == "initWithName:project:allowHeadlessExecution:" {
-            FLUTTER_ENGINE_INIT_IMP.store(imp, Ordering::Release);
-            if trace {
-                eprintln!("[OBJC] [{cls_name} {sel_name}] forcing allowHeadlessExecution=YES");
-            }
-            return flutter_engine_init_allow_headless as *const () as usize;
-        }
         if trace {
             let sel_name = unsafe { CStr::from_ptr(sel) }.to_string_lossy();
             let cls_name = reg

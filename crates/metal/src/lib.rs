@@ -8,6 +8,8 @@
 
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+pub mod layer;
+
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int, c_void};
 use std::ptr;
@@ -28,6 +30,7 @@ pub enum MetalError {
 static INIT_METAL: Once = Once::new();
 static NEXT_SURFACE_ID: AtomicU32 = AtomicU32::new(1);
 
+#[derive(Clone)]
 struct IoSurfaceEntry {
     id: u32,
     width: usize,
@@ -73,8 +76,8 @@ const METAL_CONST_STRINGS: &[&str] = &[
     "MTLLibraryErrorDomain",
 ];
 
-extern "C" fn mtl_noop_void(_this: Id, _cmd: Sel) {}
-extern "C" fn mtl_noop_id(_this: Id, _cmd: Sel) -> Id {
+pub(crate) extern "C" fn mtl_noop_void(_this: Id, _cmd: Sel) {}
+pub(crate) extern "C" fn mtl_noop_id(_this: Id, _cmd: Sel) -> Id {
     ptr::null_mut()
 }
 extern "C" fn mtl_device_name(_this: Id, _cmd: Sel) -> Id {
@@ -112,7 +115,9 @@ extern "C" fn mtl_zero_u64(_this: Id, _cmd: Sel) -> u64 {
 }
 extern "C" fn mtl_set_label(_this: Id, _cmd: Sel, _label: Id) {}
 extern "C" fn mtl_commit(_this: Id, _cmd: Sel) {}
-extern "C" fn mtl_present_drawable(_this: Id, _cmd: Sel, _drawable: Id) {}
+extern "C" fn mtl_present_drawable(_this: Id, _cmd: Sel, drawable: Id) {
+    layer::present_drawable(drawable);
+}
 extern "C" fn mtl_new_command_queue(_this: Id, _cmd: Sel) -> Id {
     let cls = unsafe { unloved_objc::objc_get_class(c"MTLCommandQueue".as_ptr()) };
     objc_alloc_instance(cls)
@@ -120,12 +125,32 @@ extern "C" fn mtl_new_command_queue(_this: Id, _cmd: Sel) -> Id {
 extern "C" fn mtl_new_buffer_with_length(_this: Id, _cmd: Sel, len: usize, _opts: usize) -> Id {
     let cls = unsafe { unloved_objc::objc_get_class(c"MTLBuffer".as_ptr()) };
     let obj = objc_alloc_instance(cls);
-    let _ = len;
+    layer::set_buffer_bytes(obj, vec![0u8; len.min(64 * 1024 * 1024)]);
+    obj
+}
+pub(crate) extern "C" fn mtl_new_buffer_with_bytes(
+    _this: Id,
+    _cmd: Sel,
+    bytes: *const c_void,
+    len: usize,
+    _opts: usize,
+) -> Id {
+    let cls = unsafe { unloved_objc::objc_get_class(c"MTLBuffer".as_ptr()) };
+    let obj = objc_alloc_instance(cls);
+    let data = if bytes.is_null() || len == 0 {
+        Vec::new()
+    } else {
+        // SAFETY: caller provides `len` readable bytes.
+        unsafe { std::slice::from_raw_parts(bytes.cast::<u8>(), len.min(64 * 1024 * 1024)) }.to_vec()
+    };
+    layer::set_buffer_bytes(obj, data);
     obj
 }
 extern "C" fn mtl_new_texture_with_desc(_this: Id, _cmd: Sel, _desc: Id) -> Id {
     let cls = unsafe { unloved_objc::objc_get_class(c"MTLTexture".as_ptr()) };
-    objc_alloc_instance(cls)
+    let obj = objc_alloc_instance(cls);
+    layer::set_texture_frame(obj, layer::PresentedFrame::new(1, 1, [0, 0, 0, 0]));
+    obj
 }
 extern "C" fn mtl_capture_shared(cls: Id, _cmd: Sel) -> Id {
     objc_alloc_instance(cls.cast())
@@ -188,6 +213,10 @@ pub fn ensure_metal_initialized() {
                     mtl_new_buffer_with_length as *const () as usize,
                 ),
                 (
+                    "newBufferWithBytes:length:options:",
+                    mtl_new_buffer_with_bytes as *const () as usize,
+                ),
+                (
                     "newTextureWithDescriptor:",
                     mtl_new_texture_with_desc as *const () as usize,
                 ),
@@ -243,9 +272,7 @@ pub fn ensure_metal_initialized() {
 
         for cls in [
             "MTLBuffer",
-            "MTLTexture",
             "MTLLibrary",
-            "CAMetalLayer",
             "MPSImageBilinearScale",
         ] {
             register_native_class(
@@ -293,6 +320,7 @@ pub fn ensure_metal_initialized() {
             );
         }
 
+        layer::register_metal_surface_classes();
         let dev_cls = unsafe { unloved_objc::objc_get_class(c"MTLDevice".as_ptr()) };
         let dev = objc_alloc_instance(dev_cls);
         state().lock().unwrap().default_device = dev as usize;
@@ -314,12 +342,58 @@ pub extern "C" fn mtl_copy_all_devices() -> CFTypeRef {
 
 // ---- IOSurface ----
 
-pub extern "C" fn iosurface_create(_properties: CFTypeRef) -> *mut c_void {
-    iosurface_create_with_size(64, 64, 4)
+pub extern "C" fn iosurface_create(properties: CFTypeRef) -> *mut c_void {
+    let mut width = 64usize;
+    let mut height = 64usize;
+    let mut bpp = 4usize;
+    if let Some(unloved_corefoundation::CfPayload::Dictionary(map)) =
+        unsafe { unloved_corefoundation::cf_payload_ref(properties) }
+    {
+        for (k, &v) in map {
+            let value = unsafe { unloved_corefoundation::cf_payload_ref(v as CFTypeRef) };
+            let num = match value {
+                Some(unloved_corefoundation::CfPayload::NumberI64(n)) => *n as usize,
+                Some(unloved_corefoundation::CfPayload::Boolean(b)) => usize::from(*b),
+                _ => continue,
+            };
+            match k.as_str() {
+                "kIOSurfaceWidth" => width = num,
+                "kIOSurfaceHeight" => height = num,
+                "kIOSurfaceBytesPerElement" => bpp = num,
+                _ => {}
+            }
+        }
+    }
+    iosurface_create_with_size(width, height, bpp)
+}
+
+/// Publishes an IOSurface's CPU pixels to the compositor as an RGBA frame.
+pub fn publish_iosurface(surface: usize) -> bool {
+    let data = state()
+        .lock()
+        .ok()
+        .and_then(|st| st.surfaces.get(&surface).cloned());
+    let Some(entry) = data else {
+        return false;
+    };
+    let mut rgba = vec![245u8, 246, 250, 255];
+    rgba.resize(entry.width * entry.height * 4, 255);
+    let src = entry.pixels;
+    // Flutter uses kCVPixelFormatType_32BGRA; convert BGRA -> RGBA.
+    let count = (src.len() / 4).min(rgba.len() / 4);
+    for i in 0..count {
+        rgba[i * 4] = src[i * 4 + 2];
+        rgba[i * 4 + 1] = src[i * 4 + 1];
+        rgba[i * 4 + 2] = src[i * 4];
+        rgba[i * 4 + 3] = src[i * 4 + 3];
+    }
+    layer::publish_frame(layer::PresentedFrame::from_rgba(entry.width, entry.height, rgba));
+    true
 }
 
 pub fn iosurface_create_with_size(width: usize, height: usize, bpp: usize) -> *mut c_void {
     ensure_metal_initialized();
+    tracing::info!("IOSurfaceCreate {width}x{height} bpp={bpp}");
     let w = width.max(1);
     let h = height.max(1);
     let bpe = bpp.max(1);
@@ -551,6 +625,9 @@ pub extern "C" fn cv_display_link_start(dl_ptr: *mut c_void) -> c_int {
                 unsafe {
                     let blk = &*(block_addr as *const BlockLiteral);
                     if let Some(invoke) = blk.invoke {
+                        if start.elapsed().as_millis() < 20 {
+                            tracing::info!("CVDisplayLink invoking guest output block ({invoke:p})");
+                        }
                         invoke(
                             block_addr as *mut c_void,
                             dl_addr as *mut c_void,
@@ -574,6 +651,7 @@ pub extern "C" fn cv_display_link_stop(dl_ptr: *mut c_void) -> c_int {
     }
     // SAFETY: Valid `DisplayLink`.
     let dl = unsafe { &*dl_ptr.cast::<DisplayLink>() };
+    tracing::info!("CVDisplayLinkStop");
     dl.running.store(false, Ordering::Release);
     0
 }

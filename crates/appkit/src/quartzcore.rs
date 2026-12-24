@@ -332,6 +332,37 @@ extern "C" fn nsrunningapp_localized_name(_this: Id, _cmd: Sel) -> Id {
     cfstring_from_str("Application").cast_mut().cast()
 }
 
+static CALAYER_CONTENTS: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<usize, usize>>,
+> = std::sync::OnceLock::new();
+
+extern "C" fn calayer_class_layer(cls: Id, _cmd: Sel) -> Id {
+    unloved_objc::objc_alloc_instance(cls.cast())
+}
+
+extern "C" fn calayer_set_contents(this: Id, _cmd: Sel, contents: Id) {
+    let addr = contents as usize;
+    CALAYER_CONTENTS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap()
+        .insert(this as usize, addr);
+    // Flutter assigns an IOSurfaceRef to `CALayer.contents`; publish its pixels.
+    if addr != 0 {
+        unloved_metal::publish_iosurface(addr);
+    }
+}
+
+extern "C" fn calayer_get_contents(this: Id, _cmd: Sel) -> Id {
+    CALAYER_CONTENTS
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap()
+        .get(&(this as usize))
+        .copied()
+        .unwrap_or(0) as Id
+}
+
 pub fn register_quartzcore_and_extended_appkit() {
     let _ = appkit_constants();
     let obj_sz = std::mem::size_of::<ObjcObject>();
@@ -454,8 +485,34 @@ pub fn register_quartzcore_and_extended_appkit() {
         &[],
     );
 
-    for cls in [
+    register_native_class(
         "CALayer",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            ("setContents:", calayer_set_contents as *const () as usize),
+            ("contents", calayer_get_contents as *const () as usize),
+            ("addSublayer:", objc_noop_void as *const () as usize),
+            ("setSublayers:", objc_noop_void as *const () as usize),
+            ("removeFromSuperlayer", objc_noop_void as *const () as usize),
+            ("setFrame:", objc_noop_void as *const () as usize),
+            ("setBounds:", objc_noop_void as *const () as usize),
+            ("setContentsScale:", objc_noop_void as *const () as usize),
+            ("setZPosition:", objc_noop_void as *const () as usize),
+            ("setBackgroundColor:", objc_noop_void as *const () as usize),
+            ("setNeedsDisplay:", objc_noop_void as *const () as usize),
+            ("setOpacity:", objc_noop_void as *const () as usize),
+            ("setHidden:", objc_noop_void as *const () as usize),
+            ("setAnchorPoint:", objc_noop_void as *const () as usize),
+            ("setPosition:", objc_noop_void as *const () as usize),
+            ("setBorderWidth:", objc_noop_void as *const () as usize),
+            ("setBorderColor:", objc_noop_void as *const () as usize),
+            ("description", objc_noop_id as *const () as usize),
+        ],
+        &[("layer", calayer_class_layer as *const () as usize)],
+    );
+
+    for cls in [
         "CAShapeLayer",
         "CATextLayer",
         "CATransaction",

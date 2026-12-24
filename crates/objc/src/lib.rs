@@ -6,6 +6,7 @@
 //! realization (`__objc_classlist`, `__objc_selrefs`, `__objc_catlist`).
 
 pub mod abi;
+pub mod foundation_runloop;
 pub mod msg_send;
 pub mod runtime;
 pub mod swift_hooks;

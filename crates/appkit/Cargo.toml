@@ -18,5 +18,6 @@ unloved-coregraphics.workspace = true
 unloved-darwin.workspace = true
 unloved-foundation.workspace = true
 unloved-graphics.workspace = true
+unloved-metal.workspace = true
 unloved-objc.workspace = true
 unloved-window.workspace = true

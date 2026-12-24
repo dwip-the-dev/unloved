@@ -1645,6 +1645,19 @@ extern "C" fn guest_macho_dlopen(
         return std::ptr::null_mut();
     }
     let raw = unsafe { std::ffi::CStr::from_ptr(path) }.to_string_lossy();
+    // Darwin system frameworks are provided by Unloved's HLE subsystems even
+    // though their `/System/Library/...` paths do not exist on Linux.
+    if raw.starts_with("/System/Library/Frameworks/")
+        || raw.starts_with("/usr/lib/")
+        || raw.starts_with("/System/Library/PrivateFrameworks/")
+    {
+        let handle = 0x0000_d300_0000_0000usize ^ (raw.len() & 0xffff);
+        guest_dl_handle_registry()
+            .lock()
+            .unwrap()
+            .insert(PathBuf::from(raw.as_ref()), handle);
+        return handle as *mut std::ffi::c_void;
+    }
     let p = Path::new(raw.as_ref());
     if !p.exists() {
         return std::ptr::null_mut();

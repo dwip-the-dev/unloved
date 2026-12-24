@@ -604,6 +604,7 @@ fn fire_expired_timers(rl: &Arc<RunLoopObj>) -> (bool, Option<Duration>) {
 /// (called from `NSApplication::run` each frame).
 pub fn pump_main_runloop() {
     drain_main_dispatch_queue();
+    unloved_objc::foundation_runloop::pump_objc_runloop();
     if let Some(rl) = get_runloop(main_runloop_id()) {
         // Guest CFRunLoopSource perform callbacks can re-enter the ObjC runtime
         // from the UI thread and deadlock against the guest's message-loop

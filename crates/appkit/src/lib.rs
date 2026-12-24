@@ -225,6 +225,24 @@ extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
                 b: 250,
                 a: 255,
             });
+            if let Some(frame) = unloved_metal::layer::take_presented_frame() {
+                let w = fb.width().min(frame.width);
+                let h = fb.height().min(frame.height);
+                let fb_width = fb.width();
+                let dst = fb.pixels_mut();
+                for y in 0..h {
+                    for x in 0..w {
+                        let i = (y * frame.width + x) * 4;
+                        let color = RgbaColor {
+                            r: frame.rgba[i],
+                            g: frame.rgba[i + 1],
+                            b: frame.rgba[i + 2],
+                            a: frame.rgba[i + 3],
+                        };
+                        dst[y * fb_width + x] = color.to_xrgb8888();
+                    }
+                }
+            }
             if content_view != 0 {
                 let mut cg_ctx = CGContext::from_borrowed_framebuffer(fb);
                 set_current_cg_context(&raw mut cg_ctx);
@@ -599,6 +617,9 @@ extern "C" fn nsview_window(this: Id, _cmd: Sel) -> Id {
 extern "C" fn nsview_draw_rect(_this: Id, _cmd: Sel, _dirty: CGRect) {}
 extern "C" fn nsview_set_needs_display(_this: Id, _cmd: Sel, _flag: bool) {}
 extern "C" fn nsview_noop_arg(_this: Id, _cmd: Sel, _arg: usize) {}
+extern "C" fn nsview_convert_rect_to_backing(_this: Id, _cmd: Sel, rect: CGRect) -> CGRect {
+    rect
+}
 
 fn register_nsview() {
     register_native_class(
@@ -612,6 +633,10 @@ fn register_nsview() {
             ),
             ("frame", nsview_bounds_or_frame as *const () as usize),
             ("bounds", nsview_bounds_or_frame as *const () as usize),
+            (
+                "convertRectToBacking:",
+                nsview_convert_rect_to_backing as *const () as usize,
+            ),
             ("window", nsview_window as *const () as usize),
             ("addSubview:", nsview_add_subview as *const () as usize),
             ("drawRect:", nsview_draw_rect as *const () as usize),

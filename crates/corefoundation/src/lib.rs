@@ -1252,6 +1252,26 @@ pub extern "C" fn cf_bundle_copy_executable_url(bundle: CFBundleRef) -> CFURLRef
     }
 }
 
+/// Returns the `CFBundleIdentifier` string from the bundle's `Info.plist`.
+#[must_use]
+pub extern "C" fn cf_bundle_get_identifier(bundle: CFBundleRef) -> CFStringRef {
+    let Some(CfPayload::Bundle(p)) = (unsafe { cf_payload_ref(bundle) }) else {
+        return cfstring_from_str("org.localsend.localsendApp");
+    };
+    let plist = p.join("Contents/Info.plist");
+    let plist = if plist.exists() { plist } else { p.join("Info.plist") };
+    if let Ok(xml) = std::fs::read_to_string(plist) {
+        if let Some(pos) = xml.find("<key>CFBundleIdentifier</key>") {
+            let rest = &xml[pos..];
+            if let (Some(open), Some(close)) = (rest.find("<string>"), rest.find("</string>")) {
+                let id = rest[open + "<string>".len()..close].trim();
+                return cfstring_from_str(id);
+            }
+        }
+    }
+    cfstring_from_str(p.file_name().and_then(|n| n.to_str()).unwrap_or("org.localsend.localsendApp"))
+}
+
 pub extern "C" fn cf_bundle_get_info_dictionary(_bundle: CFBundleRef) -> CFDictionaryRef {
     static INFO_DICT: OnceLock<usize> = OnceLock::new();
     *INFO_DICT.get_or_init(|| {

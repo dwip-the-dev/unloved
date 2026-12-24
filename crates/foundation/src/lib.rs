@@ -8,7 +8,7 @@
 
 pub mod classes;
 
-use std::ffi::{c_char, CStr, CString};
+use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
 use std::sync::Once;
 
@@ -18,7 +18,7 @@ use unloved_corefoundation::{
     cf_array_get_value_at_index, cf_bundle_get_main_bundle, cf_data_create, cf_data_get_byte_ptr,
     cf_data_get_length, cf_dictionary_create_mutable, cf_dictionary_get_count,
     cf_dictionary_get_value, cf_dictionary_set_value, cf_payload_ref, cf_release, cf_retain,
-    cf_run_loop_get_main, cf_run_loop_run, cf_run_loop_stop, cf_string_get_length,
+    cf_string_get_length,
     cfstring_from_str, cfstring_to_rust, CfPayload, CF_CONSTANT_STRING_CLASS_REF,
 };
 use unloved_objc::{
@@ -62,7 +62,7 @@ pub fn ensure_foundation_initialized() {
         register_nsprocessinfo();
         register_nsfilemanager();
         register_nsautoreleasepool();
-        register_nsrunloop();
+        unloved_objc::foundation_runloop::register_runloop_classes();
         classes::register_extended_foundation_classes();
     });
 }
@@ -338,6 +338,10 @@ fn register_nsarray() {
         ("firstObject", nsarray_first_object as *const () as usize),
         ("nextObject", nsarray_next_object as *const () as usize),
         (
+            "subarrayWithRange:",
+            nsarray_subarray_with_range as *const () as usize,
+        ),
+        (
             "objectEnumerator",
             nsarray_object_enumerator as *const () as usize,
         ),
@@ -438,6 +442,70 @@ extern "C" fn nsdict_with_objects_for_keys_count(
     dict.cast()
 }
 
+#[repr(C)]
+struct FoundationBlock {
+    isa: *const c_void,
+    flags: i32,
+    reserved: i32,
+    invoke: Option<unsafe extern "C" fn(*mut c_void, Id, Id, *mut u8)>,
+}
+
+extern "C" fn nsdict_enumerate_keys_and_objects_using_block(
+    this: Id,
+    _cmd: Sel,
+    block: *mut c_void,
+) {
+    if block.is_null() {
+        return;
+    }
+    let invoke = unsafe { (*(block as *const FoundationBlock)).invoke };
+    let Some(invoke) = invoke else { return };
+    let entries: Vec<(Id, Id)> = {
+        let guard = unsafe { unloved_corefoundation::cf_payload_ref(this.cast()) };
+        match guard {
+            Some(unloved_corefoundation::CfPayload::Dictionary(map)) => map
+                .iter()
+                .map(|(k, &v)| {
+                    (
+                        cfstring_from_str(k).cast_mut().cast(),
+                        v as Id,
+                    )
+                })
+                .collect(),
+            _ => Vec::new(),
+        }
+    };
+    let mut stop = 0u8;
+    for (key, value) in entries {
+        // SAFETY: Caller provides a valid ObjC Block taking (key, value, BOOL*).
+        unsafe { invoke(block, key, value, &raw mut stop) };
+        if stop != 0 {
+            break;
+        }
+    }
+}
+
+extern "C" fn nsarray_subarray_with_range(
+    this: Id,
+    _cmd: Sel,
+    loc: usize,
+    len: usize,
+) -> Id {
+    let count = nsarray_count(this, ptr::null());
+    let end = loc.saturating_add(len).min(count);
+    if loc >= count || end <= loc {
+        return unsafe { cf_array_create(ptr::null(), ptr::null(), 0, ptr::null()) }
+            .cast_mut()
+            .cast();
+    }
+    let items: Vec<*const c_void> = (loc..end)
+        .map(|i| nsarray_object_at_index(this, ptr::null(), i) as *const c_void)
+        .collect();
+    unsafe { cf_array_create(ptr::null(), items.as_ptr(), items.len() as isize, ptr::null()) }
+        .cast_mut()
+        .cast()
+}
+
 fn register_nsdictionary() {
     let inst: &[(&str, usize)] = &[
         ("count", nsdict_count as *const () as usize),
@@ -461,6 +529,10 @@ fn register_nsdictionary() {
         (
             "removeAllObjects",
             nsdict_remove_all_objects as *const () as usize,
+        ),
+        (
+            "enumerateKeysAndObjectsUsingBlock:",
+            nsdict_enumerate_keys_and_objects_using_block as *const () as usize,
         ),
         ("allKeys", nsdict_all_keys as *const () as usize),
         ("retain", cf_retain_imp as *const () as usize),
@@ -578,6 +650,7 @@ fn register_nsnumber() {
     let inst: &[(&str, usize)] = &[
         ("intValue", nsnumber_int_value as *const () as usize),
         ("unsignedIntValue", nsnumber_int_value as *const () as usize),
+        ("unsignedLongValue", nsnumber_integer_value as *const () as usize),
         ("integerValue", nsnumber_integer_value as *const () as usize),
         (
             "unsignedIntegerValue",
@@ -666,6 +739,33 @@ extern "C" fn nsurl_path(this: Id, _cmd: Sel) -> Id {
         .cast()
 }
 
+static NSURL_CSTR_CACHE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<usize, std::ffi::CString>>,
+> = std::sync::OnceLock::new();
+
+extern "C" fn nsurl_file_system_representation(this: Id, _cmd: Sel) -> *const c_char {
+    let path = nsurl_path(this, ptr::null());
+    let Some(s) = cfstring_to_rust(path.cast()) else {
+        return c"".as_ptr();
+    };
+    let cache = NSURL_CSTR_CACHE
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut map = cache.lock().unwrap();
+    map.entry(this as usize)
+        .or_insert_with(|| std::ffi::CString::new(s).unwrap_or_else(|_| std::ffi::CString::new("").unwrap()))
+        .as_ptr()
+}
+
+extern "C" fn nsurl_path_extension(this: Id, _cmd: Sel) -> Id {
+    let path = nsurl_path(this, ptr::null());
+    let Some(s) = cfstring_to_rust(path.cast()) else {
+        return cfstring_from_str("").cast_mut().cast();
+    };
+    let last = s.rsplit('/').next().unwrap_or(&s);
+    let ext = last.rsplit_once('.').map_or("", |(_, e)| e);
+    cfstring_from_str(ext).cast_mut().cast()
+}
+
 fn register_nsurl() {
     register_native_class(
         "NSURL",
@@ -673,6 +773,8 @@ fn register_nsurl() {
         64,
         &[
             ("path", nsurl_path as *const () as usize),
+            ("fileSystemRepresentation", nsurl_file_system_representation as *const () as usize),
+            ("pathExtension", nsurl_path_extension as *const () as usize),
             ("retain", cf_retain_imp as *const () as usize),
             ("release", cf_release_imp as *const () as usize),
         ],
@@ -770,6 +872,27 @@ extern "C" fn nsbundle_for_class(_cls: Id, _cmd: Sel, _cls_obj: Id) -> Id {
     nsbundle_main(ptr::null_mut(), ptr::null())
 }
 
+extern "C" fn nsbundle_bundle_identifier(this: Id, _cmd: Sel) -> Id {
+    unloved_corefoundation::cf_bundle_get_identifier(this.cast())
+        .cast_mut()
+        .cast()
+}
+
+extern "C" fn nsbundle_with_url(_cls: Id, _cmd: Sel, url: Id) -> Id {
+    let path = nsurl_path(url, ptr::null());
+    let p = match cfstring_to_rust(path.cast()) {
+        Some(s) => std::path::PathBuf::from(s),
+        None => return ptr::null_mut(),
+    };
+    if p.exists() {
+        unloved_corefoundation::cf_bundle_create(ptr::null(), url.cast())
+            .cast_mut()
+            .cast()
+    } else {
+        ptr::null_mut()
+    }
+}
+
 extern "C" fn nsbundle_bundle_url(this: Id, _cmd: Sel) -> Id {
     let path = nsbundle_bundle_path(this, ptr::null());
     let Some(s) = cfstring_to_rust(path.cast()) else {
@@ -820,6 +943,7 @@ fn register_nsbundle() {
         64,
         &[
             ("bundlePath", nsbundle_bundle_path as *const () as usize),
+            ("bundleIdentifier", nsbundle_bundle_identifier as *const () as usize),
             (
                 "pathForResource:ofType:",
                 nsbundle_path_for_resource_of_type as *const () as usize,
@@ -841,6 +965,10 @@ fn register_nsbundle() {
             (
                 "bundleWithIdentifier:",
                 nsbundle_with_identifier as *const () as usize,
+            ),
+            (
+                "bundleWithURL:",
+                nsbundle_with_url as *const () as usize,
             ),
             (
                 "bundleForClass:",
@@ -962,6 +1090,37 @@ extern "C" fn nsfm_urls_for_directory(_this: Id, _cmd: Sel, directory: usize, _d
         .cast()
 }
 
+extern "C" fn nsfm_enumerator_at_url(
+    _this: Id,
+    _cmd: Sel,
+    url: Id,
+    _keys: Id,
+    _options: usize,
+    _handler: Id,
+) -> Id {
+    let path = nsurl_path(url, ptr::null());
+    let Some(dir) = cfstring_to_rust(path.cast()) else {
+        return nsarray_empty(ptr::null_mut(), ptr::null());
+    };
+    let mut urls: Vec<*const c_void> = Vec::new();
+    if let Ok(entries) = std::fs::read_dir(&dir) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            let s = p.to_string_lossy();
+            let u = unloved_corefoundation::cf_url_create_with_file_system_path(
+                ptr::null(),
+                cfstring_from_str(&s),
+                0,
+                0,
+            );
+            urls.push(u);
+        }
+    }
+    unsafe { cf_array_create(ptr::null(), urls.as_ptr(), urls.len() as isize, ptr::null()) }
+        .cast_mut()
+        .cast()
+}
+
 fn register_nsfilemanager() {
     register_native_class(
         "NSFileManager",
@@ -979,6 +1138,10 @@ fn register_nsfilemanager() {
             (
                 "URLsForDirectory:inDomains:",
                 nsfm_urls_for_directory as *const () as usize,
+            ),
+            (
+                "enumeratorAtURL:includingPropertiesForKeys:options:errorHandler:",
+                nsfm_enumerator_at_url as *const () as usize,
             ),
         ],
         &[("defaultManager", nsfm_default as *const () as usize)],
@@ -1005,34 +1168,6 @@ fn register_nsautoreleasepool() {
             ("release", nsautoreleasepool_drain as *const () as usize),
         ],
         &[],
-    );
-}
-
-extern "C" fn nsrunloop_main(_cls: Id, _cmd: Sel) -> Id {
-    cf_run_loop_get_main().cast()
-}
-
-extern "C" fn nsrunloop_run(_this: Id, _cmd: Sel) {
-    cf_run_loop_run();
-}
-
-extern "C" fn nsrunloop_stop(this: Id, _cmd: Sel) {
-    cf_run_loop_stop(this.cast());
-}
-
-fn register_nsrunloop() {
-    register_native_class(
-        "NSRunLoop",
-        Some("NSObject"),
-        64,
-        &[
-            ("run", nsrunloop_run as *const () as usize),
-            ("stop", nsrunloop_stop as *const () as usize),
-        ],
-        &[
-            ("mainRunLoop", nsrunloop_main as *const () as usize),
-            ("currentRunLoop", nsrunloop_main as *const () as usize),
-        ],
     );
 }
 

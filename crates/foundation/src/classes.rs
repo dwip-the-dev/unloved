@@ -113,6 +113,80 @@ struct ErrorInfo {
 static ERROR_INFO: OnceLock<Mutex<HashMap<usize, ErrorInfo>>> = OnceLock::new();
 static PTHREAD_LOCK_STORE: OnceLock<Mutex<HashMap<usize, Box<std::mem::MaybeUninit<libc::pthread_mutex_t>>>>> = OnceLock::new();
 static USER_DEFAULTS_MAP: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+static MAP_TABLES: OnceLock<Mutex<HashMap<usize, HashMap<usize, usize>>>> = OnceLock::new();
+
+fn map_tables() -> &'static Mutex<HashMap<usize, HashMap<usize, usize>>> {
+    MAP_TABLES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+extern "C" fn nsmaptable_weak_to_weak(cls: Id, _cmd: Sel) -> Id {
+    unloved_objc::objc_alloc_instance(cls.cast())
+}
+extern "C" fn nsmaptable_weak_to_strong(cls: Id, _cmd: Sel) -> Id {
+    unloved_objc::objc_alloc_instance(cls.cast())
+}
+extern "C" fn nsmaptable_strong_to_strong(cls: Id, _cmd: Sel) -> Id {
+    unloved_objc::objc_alloc_instance(cls.cast())
+}
+/// Canonicalizes `NSNumber` keys (`@0`, `@1`, ...) by value rather than object
+/// identity so `NSMapTable` lookups with freshly boxed NSNumbers succeed.
+fn map_table_key(key: Id) -> usize {
+    if !key.is_null() {
+        if let Some(unloved_corefoundation::CfPayload::NumberI64(v)) =
+            unsafe { unloved_corefoundation::cf_payload_ref(key.cast()) }
+        {
+            return 0x4000_0000_0000_0000usize.wrapping_add(*v as usize);
+        }
+    }
+    key as usize
+}
+
+extern "C" fn nsmaptable_set_object_for_key(this: Id, _cmd: Sel, obj: Id, key: Id) {
+    if !key.is_null() {
+        map_tables()
+            .lock()
+            .unwrap()
+            .entry(this as usize)
+            .or_default()
+            .insert(map_table_key(key), obj as usize);
+    }
+}
+extern "C" fn nsmaptable_object_for_key(this: Id, _cmd: Sel, key: Id) -> Id {
+    map_tables()
+        .lock()
+        .unwrap()
+        .get(&(this as usize))
+        .and_then(|m| m.get(&map_table_key(key)).copied())
+        .unwrap_or(0) as Id
+}
+extern "C" fn nsmaptable_remove_object_for_key(this: Id, _cmd: Sel, key: Id) {
+    if let Some(m) = map_tables().lock().unwrap().get_mut(&(this as usize)) {
+        m.remove(&(key as usize));
+    }
+}
+extern "C" fn nsmaptable_remove_all_objects(this: Id, _cmd: Sel) {
+    if let Some(m) = map_tables().lock().unwrap().get_mut(&(this as usize)) {
+        m.clear();
+    }
+}
+extern "C" fn nsmaptable_count(this: Id, _cmd: Sel) -> usize {
+    map_tables()
+        .lock()
+        .unwrap()
+        .get(&(this as usize))
+        .map_or(0, HashMap::len)
+}
+extern "C" fn nsmaptable_object_enumerator(this: Id, _cmd: Sel) -> Id {
+    let values: Vec<*const c_void> = map_tables()
+        .lock()
+        .unwrap()
+        .get(&(this as usize))
+        .map(|m| m.values().map(|&v| v as *const c_void).collect())
+        .unwrap_or_default();
+    unsafe { unloved_corefoundation::cf_array_create(ptr::null(), values.as_ptr(), values.len() as isize, ptr::null()) }
+        .cast_mut()
+        .cast()
+}
 
 fn errors() -> &'static Mutex<HashMap<usize, ErrorInfo>> {
     ERROR_INFO.get_or_init(|| Mutex::new(HashMap::new()))
@@ -506,6 +580,11 @@ extern "C" fn nscfdictionary_object_enumerator(this: Id, _cmd: Sel) -> Id {
         .cast()
 }
 
+extern "C" fn ns_assertion_current_handler(cls: Id, _cmd: Sel) -> Id {
+    static HANDLER: OnceLock<usize> = OnceLock::new();
+    *HANDLER.get_or_init(|| unloved_objc::objc_alloc_instance(cls.cast()) as usize) as Id
+}
+
 extern "C" fn nsassertion_handle_failure(
     _this: Id,
     _cmd: Sel,
@@ -727,7 +806,10 @@ pub fn register_extended_foundation_classes() {
             "handleFailureInMethod:object:file:lineNumber:description:",
             nsassertion_handle_failure as *const () as usize,
         )],
-        &[],
+        &[(
+            "currentHandler",
+            ns_assertion_current_handler as *const () as usize,
+        )],
     );
     register_native_class(
         "NSThread",
@@ -769,6 +851,24 @@ pub fn register_extended_foundation_classes() {
         &[("description", ns_noop_id as *const () as usize)],
         &[("null", ns_null_singleton as *const () as usize)],
     );
+    register_native_class(
+        "NSMapTable",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            ("setObject:forKey:", nsmaptable_set_object_for_key as *const () as usize),
+            ("objectForKey:", nsmaptable_object_for_key as *const () as usize),
+            ("removeObjectForKey:", nsmaptable_remove_object_for_key as *const () as usize),
+            ("removeAllObjects", nsmaptable_remove_all_objects as *const () as usize),
+            ("count", nsmaptable_count as *const () as usize),
+            ("objectEnumerator", nsmaptable_object_enumerator as *const () as usize),
+        ],
+        &[
+            ("weakToWeakObjectsMapTable", nsmaptable_weak_to_weak as *const () as usize),
+            ("weakToStrongObjectsMapTable", nsmaptable_weak_to_strong as *const () as usize),
+            ("strongToStrongObjectsMapTable", nsmaptable_strong_to_strong as *const () as usize),
+        ],
+    );
 
     for name in [
         "NSKeyedArchiver",
@@ -782,7 +882,6 @@ pub fn register_extended_foundation_classes() {
         "NSHashTable",
         "NSHost",
                 "NSLayoutConstraint",
-                "NSMapTable",
         "NSMutableOrderedSet",
         "NSPredicate",
         "NSSet",
