@@ -70,36 +70,29 @@ pub(crate) struct VertexAttributeState {
 pub(crate) static VERTEX_LAYOUTS: Store<VertexLayoutState> = Store::new();
 pub(crate) static VERTEX_ATTRIBUTES: Store<VertexAttributeState> = Store::new();
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct VertexDescriptorState {
     pub(crate) layouts: Vec<usize>,
     pub(crate) attributes: Vec<usize>,
 }
 
-impl Default for VertexDescriptorState {
-    fn default() -> Self {
-        Self {
-            layouts: Vec::new(),
-            attributes: Vec::new(),
-        }
-    }
-}
-
 pub(crate) static VERTEX_DESCRIPTORS: Store<VertexDescriptorState> = Store::new();
 
 fn ensure_vertex_descriptor(this: Id) -> VertexDescriptorState {
-    VERTEX_DESCRIPTORS.with(this, Clone::clone).unwrap_or_else(|| {
-        let state = VertexDescriptorState {
-            layouts: (0..31)
-                .map(|_| alloc_instance_of("MTLVertexBufferLayoutDescriptor") as usize)
-                .collect(),
-            attributes: (0..31)
-                .map(|_| alloc_instance_of("MTLVertexAttributeDescriptor") as usize)
-                .collect(),
-        };
-        VERTEX_DESCRIPTORS.insert(this, state.clone());
-        state
-    })
+    VERTEX_DESCRIPTORS
+        .with(this, Clone::clone)
+        .unwrap_or_else(|| {
+            let state = VertexDescriptorState {
+                layouts: (0..31)
+                    .map(|_| alloc_instance_of("MTLVertexBufferLayoutDescriptor") as usize)
+                    .collect(),
+                attributes: (0..31)
+                    .map(|_| alloc_instance_of("MTLVertexAttributeDescriptor") as usize)
+                    .collect(),
+            };
+            VERTEX_DESCRIPTORS.insert(this, state.clone());
+            state
+        })
 }
 
 /// Snapshot of a vertex descriptor's configured attributes and layouts.
@@ -115,12 +108,20 @@ pub(crate) fn snapshot_vertex_descriptor(
     let attrs = state
         .attributes
         .iter()
-        .map(|&a| VERTEX_ATTRIBUTES.with(a as Id, Clone::clone).unwrap_or_default())
+        .map(|&a| {
+            VERTEX_ATTRIBUTES
+                .with(a as Id, Clone::clone)
+                .unwrap_or_default()
+        })
         .collect();
     let layouts = state
         .layouts
         .iter()
-        .map(|&l| VERTEX_LAYOUTS.with(l as Id, Clone::clone).unwrap_or_default())
+        .map(|&l| {
+            VERTEX_LAYOUTS
+                .with(l as Id, Clone::clone)
+                .unwrap_or_default()
+        })
         .collect();
     (attrs, layouts)
 }
@@ -157,8 +158,8 @@ impl Default for PipelineAttachmentState {
         Self {
             pixel_format: PIXEL_FORMAT_BGRA8_UNORM,
             blending_enabled: false,
-            source_rgb: 1,       // MTLBlendFactorOne
-            destination_rgb: 0,  // MTLBlendFactorZero
+            source_rgb: 1,      // MTLBlendFactorOne
+            destination_rgb: 0, // MTLBlendFactorZero
             source_alpha: 1,
             destination_alpha: 0,
             write_mask: 0xf,
@@ -200,16 +201,20 @@ impl Default for PipelineDescriptorState {
 pub(crate) static PIPELINE_DESCRIPTORS: Store<PipelineDescriptorState> = Store::new();
 
 fn ensure_pipeline_descriptor(this: Id) -> PipelineDescriptorState {
-    PIPELINE_DESCRIPTORS.with(this, Clone::clone).unwrap_or_else(|| {
-        let state = PipelineDescriptorState {
-            color_attachments: (0..8)
-                .map(|_| alloc_instance_of("MTLRenderPipelineColorAttachmentDescriptor") as usize)
-                .collect(),
-            ..PipelineDescriptorState::default()
-        };
-        PIPELINE_DESCRIPTORS.insert(this, state.clone());
-        state
-    })
+    PIPELINE_DESCRIPTORS
+        .with(this, Clone::clone)
+        .unwrap_or_else(|| {
+            let state = PipelineDescriptorState {
+                color_attachments: (0..8)
+                    .map(|_| {
+                        alloc_instance_of("MTLRenderPipelineColorAttachmentDescriptor") as usize
+                    })
+                    .collect(),
+                ..PipelineDescriptorState::default()
+            };
+            PIPELINE_DESCRIPTORS.insert(this, state.clone());
+            state
+        })
 }
 
 // ---- Render pass descriptor ----
@@ -275,21 +280,23 @@ impl Default for PassDescriptorState {
 pub(crate) static PASS_DESCRIPTORS: Store<PassDescriptorState> = Store::new();
 
 fn ensure_pass_descriptor(this: Id) -> PassDescriptorState {
-    PASS_DESCRIPTORS.with(this, Clone::clone).unwrap_or_else(|| {
-        let color_attachments: Vec<usize> = (0..8)
-            .map(|_| {
-                let att = alloc_instance_of("MTLRenderPassColorAttachmentDescriptor");
-                ATTACHMENTS.insert(att, AttachmentState::default());
-                att as usize
-            })
-            .collect();
-        let state = PassDescriptorState {
-            color_attachments,
-            ..PassDescriptorState::default()
-        };
-        PASS_DESCRIPTORS.insert(this, state.clone());
-        state
-    })
+    PASS_DESCRIPTORS
+        .with(this, Clone::clone)
+        .unwrap_or_else(|| {
+            let color_attachments: Vec<usize> = (0..8)
+                .map(|_| {
+                    let att = alloc_instance_of("MTLRenderPassColorAttachmentDescriptor");
+                    ATTACHMENTS.insert(att, AttachmentState::default());
+                    att as usize
+                })
+                .collect();
+            let state = PassDescriptorState {
+                color_attachments,
+                ..PassDescriptorState::default()
+            };
+            PASS_DESCRIPTORS.insert(this, state.clone());
+            state
+        })
 }
 
 /// Snapshot of a render pass descriptor taken when an encoder is created.
@@ -309,7 +316,13 @@ pub(crate) fn snapshot_pass(desc: Id) -> PassSnapshot {
     let mut color = Vec::new();
     for &att in &state.color_attachments {
         if let Some(a) = ATTACHMENTS.with(att as Id, |a| {
-            (a.texture, a.level, a.load_action, a.store_action, a.clear_color)
+            (
+                a.texture,
+                a.level,
+                a.load_action,
+                a.store_action,
+                a.clear_color,
+            )
         }) {
             if a.0 != 0 {
                 color.push(a);
@@ -328,8 +341,16 @@ pub(crate) fn snapshot_pass(desc: Id) -> PassSnapshot {
             .first()
             .and_then(|&(tex, ..)| TEXTURES.with(tex as Id, |t| t.image.height))
             .unwrap_or(0);
-        let w = if state.render_target_width > 0 { state.render_target_width } else { tw };
-        let h = if state.render_target_height > 0 { state.render_target_height } else { th };
+        let w = if state.render_target_width > 0 {
+            state.render_target_width
+        } else {
+            tw
+        };
+        let h = if state.render_target_height > 0 {
+            state.render_target_height
+        } else {
+            th
+        };
         (w, h)
     };
     PassSnapshot {
@@ -367,12 +388,16 @@ tex_desc_accessors!(td_mipmaps, td_set_mipmaps, mipmap_level_count, usize);
 tex_desc_accessors!(td_samples, td_set_samples, sample_count, usize);
 tex_desc_accessors!(td_usage, td_set_usage, usage, usize);
 tex_desc_accessors!(td_storage_mode, td_set_storage_mode, storage_mode, usize);
-tex_desc_accessors!(td_resource_options, td_set_resource_options, resource_options, usize);
+tex_desc_accessors!(
+    td_resource_options,
+    td_set_resource_options,
+    resource_options,
+    usize
+);
 tex_desc_accessors!(td_array_length, td_set_array_length, array_length, usize);
 
 extern "C" fn td_label(this: Id, _cmd: Sel) -> Id {
-    TEXTURE_DESCRIPTORS
-        .with_or_default(this, |d| cfstring_ref(&d.label))
+    TEXTURE_DESCRIPTORS.with_or_default(this, |d| cfstring_ref(&d.label))
 }
 
 extern "C" fn td_set_label(this: Id, _cmd: Sel, label: Id) {
@@ -384,7 +409,12 @@ extern "C" fn vertex_descriptor_layouts(this: Id, _cmd: Sel) -> Id {
     let state = ensure_vertex_descriptor(this);
     let ptrs: Vec<*const c_void> = state.layouts.iter().map(|&l| l as *const c_void).collect();
     unsafe {
-        unloved_corefoundation::cf_array_create(ptr::null(), ptrs.as_ptr(), ptrs.len() as isize, ptr::null())
+        unloved_corefoundation::cf_array_create(
+            ptr::null(),
+            ptrs.as_ptr(),
+            ptrs.len() as isize,
+            ptr::null(),
+        )
     }
     .cast_mut()
     .cast()
@@ -396,9 +426,18 @@ extern "C" fn vertex_descriptor_set_layouts(this: Id, _cmd: Sel, _array: Id) {
 
 extern "C" fn vertex_descriptor_attributes(this: Id, _cmd: Sel) -> Id {
     let state = ensure_vertex_descriptor(this);
-    let ptrs: Vec<*const c_void> = state.attributes.iter().map(|&a| a as *const c_void).collect();
+    let ptrs: Vec<*const c_void> = state
+        .attributes
+        .iter()
+        .map(|&a| a as *const c_void)
+        .collect();
     unsafe {
-        unloved_corefoundation::cf_array_create(ptr::null(), ptrs.as_ptr(), ptrs.len() as isize, ptr::null())
+        unloved_corefoundation::cf_array_create(
+            ptr::null(),
+            ptrs.as_ptr(),
+            ptrs.len() as isize,
+            ptr::null(),
+        )
     }
     .cast_mut()
     .cast()
@@ -455,9 +494,18 @@ extern "C" fn rp_descriptor_new(this: Id, _cmd: Sel) -> Id {
 
 extern "C" fn rp_descriptor_color_attachments(this: Id, _cmd: Sel) -> Id {
     let state = ensure_pipeline_descriptor(this);
-    let ptrs: Vec<*const c_void> = state.color_attachments.iter().map(|&a| a as *const c_void).collect();
+    let ptrs: Vec<*const c_void> = state
+        .color_attachments
+        .iter()
+        .map(|&a| a as *const c_void)
+        .collect();
     unsafe {
-        unloved_corefoundation::cf_array_create(ptr::null(), ptrs.as_ptr(), ptrs.len() as isize, ptr::null())
+        unloved_corefoundation::cf_array_create(
+            ptr::null(),
+            ptrs.as_ptr(),
+            ptrs.len() as isize,
+            ptr::null(),
+        )
     }
     .cast_mut()
     .cast()
@@ -577,7 +625,12 @@ extern "C" fn pass_color_attachments(this: Id, _cmd: Sel) -> Id {
         .map(|&a| a as *const c_void)
         .collect();
     unsafe {
-        unloved_corefoundation::cf_array_create(ptr::null(), ptrs.as_ptr(), ptrs.len() as isize, ptr::null())
+        unloved_corefoundation::cf_array_create(
+            ptr::null(),
+            ptrs.as_ptr(),
+            ptrs.len() as isize,
+            ptr::null(),
+        )
     }
     .cast_mut()
     .cast()
@@ -733,19 +786,20 @@ pub(crate) fn register_descriptor_classes() {
             ("storageMode", td_storage_mode as *const () as usize),
             ("setStorageMode:", td_set_storage_mode as *const () as usize),
             ("resourceOptions", td_resource_options as *const () as usize),
-            ("setResourceOptions:", td_set_resource_options as *const () as usize),
+            (
+                "setResourceOptions:",
+                td_set_resource_options as *const () as usize,
+            ),
             ("arrayLength", td_array_length as *const () as usize),
             ("setArrayLength:", td_set_array_length as *const () as usize),
             ("init", tex_desc_new as *const () as usize),
             ("label", td_label as *const () as usize),
             ("setLabel:", td_set_label as *const () as usize),
         ],
-        &[
-            (
-                "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
-                tex_desc_2d_factory as *const () as usize,
-            ),
-        ],
+        &[(
+            "texture2DDescriptorWithPixelFormat:width:height:mipmapped:",
+            tex_desc_2d_factory as *const () as usize,
+        )],
     );
 
     register_native_class(
@@ -754,11 +808,23 @@ pub(crate) fn register_descriptor_classes() {
         size,
         &[
             ("layouts", vertex_descriptor_layouts as *const () as usize),
-            ("setLayouts:", vertex_descriptor_set_layouts as *const () as usize),
-            ("attributes", vertex_descriptor_attributes as *const () as usize),
-            ("setAttributes:", vertex_descriptor_set_attributes as *const () as usize),
+            (
+                "setLayouts:",
+                vertex_descriptor_set_layouts as *const () as usize,
+            ),
+            (
+                "attributes",
+                vertex_descriptor_attributes as *const () as usize,
+            ),
+            (
+                "setAttributes:",
+                vertex_descriptor_set_attributes as *const () as usize,
+            ),
         ],
-        &[("vertexDescriptor", vertex_descriptor_factory as *const () as usize)],
+        &[(
+            "vertexDescriptor",
+            vertex_descriptor_factory as *const () as usize,
+        )],
     );
     register_native_class(
         "MTLVertexBufferLayoutDescriptor",
@@ -767,10 +833,19 @@ pub(crate) fn register_descriptor_classes() {
         &[
             ("stride", vertex_layout_stride as *const () as usize),
             ("setStride:", vertex_layout_set_stride as *const () as usize),
-            ("stepFunction", vertex_layout_step_function as *const () as usize),
-            ("setStepFunction:", vertex_layout_set_step_function as *const () as usize),
+            (
+                "stepFunction",
+                vertex_layout_step_function as *const () as usize,
+            ),
+            (
+                "setStepFunction:",
+                vertex_layout_set_step_function as *const () as usize,
+            ),
             ("stepRate", vertex_layout_step_rate as *const () as usize),
-            ("setStepRate:", vertex_layout_set_step_rate as *const () as usize),
+            (
+                "setStepRate:",
+                vertex_layout_set_step_rate as *const () as usize,
+            ),
         ],
         &[],
     );
@@ -780,11 +855,23 @@ pub(crate) fn register_descriptor_classes() {
         size,
         &[
             ("format", vertex_attribute_format as *const () as usize),
-            ("setFormat:", vertex_attribute_set_format as *const () as usize),
+            (
+                "setFormat:",
+                vertex_attribute_set_format as *const () as usize,
+            ),
             ("offset", vertex_attribute_offset as *const () as usize),
-            ("setOffset:", vertex_attribute_set_offset as *const () as usize),
-            ("bufferIndex", vertex_attribute_buffer_index as *const () as usize),
-            ("setBufferIndex:", vertex_attribute_set_buffer_index as *const () as usize),
+            (
+                "setOffset:",
+                vertex_attribute_set_offset as *const () as usize,
+            ),
+            (
+                "bufferIndex",
+                vertex_attribute_buffer_index as *const () as usize,
+            ),
+            (
+                "setBufferIndex:",
+                vertex_attribute_set_buffer_index as *const () as usize,
+            ),
         ],
         &[],
     );
@@ -794,19 +881,58 @@ pub(crate) fn register_descriptor_classes() {
         Some("NSObject"),
         size,
         &[
-            ("colorAttachments", rp_descriptor_color_attachments as *const () as usize),
-            ("vertexFunction", rp_descriptor_vertex_function as *const () as usize),
-            ("setVertexFunction:", rp_descriptor_set_vertex_function as *const () as usize),
-            ("fragmentFunction", rp_descriptor_fragment_function as *const () as usize),
-            ("setFragmentFunction:", rp_descriptor_set_fragment_function as *const () as usize),
-            ("setVertexDescriptor:", rp_descriptor_set_vertex_descriptor as *const () as usize),
-            ("setDepthAttachmentPixelFormat:", rp_descriptor_set_depth_format as *const () as usize),
-            ("stencilAttachmentPixelFormat", rp_descriptor_stencil_format as *const () as usize),
-            ("setStencilAttachmentPixelFormat:", rp_descriptor_set_stencil_format as *const () as usize),
-            ("setSampleCount:", rp_descriptor_set_sample_count as *const () as usize),
-            ("rasterSampleCount", rp_descriptor_sample_count as *const () as usize),
-            ("setRasterSampleCount:", rp_descriptor_set_sample_count as *const () as usize),
-            ("setAlphaToCoverageEnabled:", rp_descriptor_set_alpha_to_coverage as *const () as usize),
+            (
+                "colorAttachments",
+                rp_descriptor_color_attachments as *const () as usize,
+            ),
+            (
+                "vertexFunction",
+                rp_descriptor_vertex_function as *const () as usize,
+            ),
+            (
+                "setVertexFunction:",
+                rp_descriptor_set_vertex_function as *const () as usize,
+            ),
+            (
+                "fragmentFunction",
+                rp_descriptor_fragment_function as *const () as usize,
+            ),
+            (
+                "setFragmentFunction:",
+                rp_descriptor_set_fragment_function as *const () as usize,
+            ),
+            (
+                "setVertexDescriptor:",
+                rp_descriptor_set_vertex_descriptor as *const () as usize,
+            ),
+            (
+                "setDepthAttachmentPixelFormat:",
+                rp_descriptor_set_depth_format as *const () as usize,
+            ),
+            (
+                "stencilAttachmentPixelFormat",
+                rp_descriptor_stencil_format as *const () as usize,
+            ),
+            (
+                "setStencilAttachmentPixelFormat:",
+                rp_descriptor_set_stencil_format as *const () as usize,
+            ),
+            (
+                "setSampleCount:",
+                rp_descriptor_set_sample_count as *const () as usize,
+            ),
+            (
+                "rasterSampleCount",
+                rp_descriptor_sample_count as *const () as usize,
+            ),
+            (
+                "setRasterSampleCount:",
+                rp_descriptor_set_sample_count as *const () as usize,
+            ),
+            (
+                "setAlphaToCoverageEnabled:",
+                rp_descriptor_set_alpha_to_coverage as *const () as usize,
+            ),
             ("init", rp_descriptor_new as *const () as usize),
             ("label", rp_descriptor_label as *const () as usize),
             ("setLabel:", rp_descriptor_set_label as *const () as usize),
@@ -818,24 +944,78 @@ pub(crate) fn register_descriptor_classes() {
         Some("NSObject"),
         size,
         &[
-            ("pixelFormat", rp_attachment_pixel_format as *const () as usize),
-            ("setPixelFormat:", rp_attachment_set_pixel_format as *const () as usize),
-            ("blendingEnabled", rp_attachment_blending_enabled as *const () as usize),
-            ("isBlendingEnabled", rp_attachment_blending_enabled as *const () as usize),
-            ("setBlendingEnabled:", rp_attachment_set_blending_enabled as *const () as usize),
-            ("sourceRGBBlendFactor", rp_attachment_source_rgb as *const () as usize),
-            ("setSourceRGBBlendFactor:", rp_attachment_set_source_rgb as *const () as usize),
-            ("destinationRGBBlendFactor", rp_attachment_dest_rgb as *const () as usize),
-            ("setDestinationRGBBlendFactor:", rp_attachment_set_dest_rgb as *const () as usize),
-            ("sourceAlphaBlendFactor", rp_attachment_source_alpha as *const () as usize),
-            ("setSourceAlphaBlendFactor:", rp_attachment_set_source_alpha as *const () as usize),
-            ("destinationAlphaBlendFactor", rp_attachment_dest_alpha as *const () as usize),
-            ("setDestinationAlphaBlendFactor:", rp_attachment_set_dest_alpha as *const () as usize),
-            ("rgbBlendOperation", rp_attachment_blend_op as *const () as usize),
-            ("setRgbBlendOperation:", rp_attachment_set_rgb_op as *const () as usize),
-            ("alphaBlendOperation", rp_attachment_blend_op as *const () as usize),
-            ("setAlphaBlendOperation:", rp_attachment_set_alpha_op as *const () as usize),
-            ("setWriteMask:", rp_attachment_set_write_mask as *const () as usize),
+            (
+                "pixelFormat",
+                rp_attachment_pixel_format as *const () as usize,
+            ),
+            (
+                "setPixelFormat:",
+                rp_attachment_set_pixel_format as *const () as usize,
+            ),
+            (
+                "blendingEnabled",
+                rp_attachment_blending_enabled as *const () as usize,
+            ),
+            (
+                "isBlendingEnabled",
+                rp_attachment_blending_enabled as *const () as usize,
+            ),
+            (
+                "setBlendingEnabled:",
+                rp_attachment_set_blending_enabled as *const () as usize,
+            ),
+            (
+                "sourceRGBBlendFactor",
+                rp_attachment_source_rgb as *const () as usize,
+            ),
+            (
+                "setSourceRGBBlendFactor:",
+                rp_attachment_set_source_rgb as *const () as usize,
+            ),
+            (
+                "destinationRGBBlendFactor",
+                rp_attachment_dest_rgb as *const () as usize,
+            ),
+            (
+                "setDestinationRGBBlendFactor:",
+                rp_attachment_set_dest_rgb as *const () as usize,
+            ),
+            (
+                "sourceAlphaBlendFactor",
+                rp_attachment_source_alpha as *const () as usize,
+            ),
+            (
+                "setSourceAlphaBlendFactor:",
+                rp_attachment_set_source_alpha as *const () as usize,
+            ),
+            (
+                "destinationAlphaBlendFactor",
+                rp_attachment_dest_alpha as *const () as usize,
+            ),
+            (
+                "setDestinationAlphaBlendFactor:",
+                rp_attachment_set_dest_alpha as *const () as usize,
+            ),
+            (
+                "rgbBlendOperation",
+                rp_attachment_blend_op as *const () as usize,
+            ),
+            (
+                "setRgbBlendOperation:",
+                rp_attachment_set_rgb_op as *const () as usize,
+            ),
+            (
+                "alphaBlendOperation",
+                rp_attachment_blend_op as *const () as usize,
+            ),
+            (
+                "setAlphaBlendOperation:",
+                rp_attachment_set_alpha_op as *const () as usize,
+            ),
+            (
+                "setWriteMask:",
+                rp_attachment_set_write_mask as *const () as usize,
+            ),
         ],
         &[],
     );
@@ -845,25 +1025,53 @@ pub(crate) fn register_descriptor_classes() {
         Some("NSObject"),
         size,
         &[
-            ("colorAttachments", pass_color_attachments as *const () as usize),
-            ("setColorAttachments:", pass_set_color_attachments as *const () as usize),
-            ("depthAttachment", pass_depth_attachment as *const () as usize),
-            ("setDepthAttachment:", pass_set_depth_attachment as *const () as usize),
-            ("stencilAttachment", pass_stencil_attachment as *const () as usize),
-            ("setStencilAttachment:", pass_set_stencil_attachment as *const () as usize),
-            ("renderTargetWidth", pass_render_target_width as *const () as usize),
-            ("setRenderTargetWidth:", pass_set_render_target_width as *const () as usize),
-            ("renderTargetHeight", pass_render_target_height as *const () as usize),
-            ("setRenderTargetHeight:", pass_set_render_target_height as *const () as usize),
+            (
+                "colorAttachments",
+                pass_color_attachments as *const () as usize,
+            ),
+            (
+                "setColorAttachments:",
+                pass_set_color_attachments as *const () as usize,
+            ),
+            (
+                "depthAttachment",
+                pass_depth_attachment as *const () as usize,
+            ),
+            (
+                "setDepthAttachment:",
+                pass_set_depth_attachment as *const () as usize,
+            ),
+            (
+                "stencilAttachment",
+                pass_stencil_attachment as *const () as usize,
+            ),
+            (
+                "setStencilAttachment:",
+                pass_set_stencil_attachment as *const () as usize,
+            ),
+            (
+                "renderTargetWidth",
+                pass_render_target_width as *const () as usize,
+            ),
+            (
+                "setRenderTargetWidth:",
+                pass_set_render_target_width as *const () as usize,
+            ),
+            (
+                "renderTargetHeight",
+                pass_render_target_height as *const () as usize,
+            ),
+            (
+                "setRenderTargetHeight:",
+                pass_set_render_target_height as *const () as usize,
+            ),
             (
                 "setRenderTargetArrayLength:",
                 pass_set_render_target_array_length as *const () as usize,
             ),
             ("init", pass_new as *const () as usize),
         ],
-        &[
-            ("renderPassDescriptor", pass_factory as *const () as usize),
-        ],
+        &[("renderPassDescriptor", pass_factory as *const () as usize)],
     );
     for cls in [
         "MTLRenderPassColorAttachmentDescriptor",
@@ -881,10 +1089,7 @@ pub(crate) fn register_descriptor_classes() {
                 ("setLevel:", att_set_level as *const () as usize),
                 ("slice", att_slice as *const () as usize),
                 ("setSlice:", att_set_slice as *const () as usize),
-                (
-                    "resolveTexture",
-                    att_resolve_texture as *const () as usize,
-                ),
+                ("resolveTexture", att_resolve_texture as *const () as usize),
                 (
                     "setResolveTexture:",
                     att_set_resolve_texture as *const () as usize,
@@ -910,12 +1115,18 @@ pub(crate) fn register_descriptor_classes() {
                 ("loadAction", att_load_action as *const () as usize),
                 ("setLoadAction:", att_set_load_action as *const () as usize),
                 ("storeAction", att_store_action as *const () as usize),
-                ("setStoreAction:", att_set_store_action as *const () as usize),
+                (
+                    "setStoreAction:",
+                    att_set_store_action as *const () as usize,
+                ),
                 ("clearColor", att_clear_color as *const () as usize),
                 ("setClearColor:", att_set_clear_color as *const () as usize),
                 ("clearDepth", att_clear_depth as *const () as usize),
                 ("setClearDepth:", att_set_clear_depth as *const () as usize),
-                ("setClearStencil:", att_set_clear_stencil as *const () as usize),
+                (
+                    "setClearStencil:",
+                    att_set_clear_stencil as *const () as usize,
+                ),
             ],
             &[],
         );
@@ -967,7 +1178,10 @@ pub(crate) fn register_descriptor_classes() {
             ("maxAnisotropy", co_zero as *const () as usize),
             ("setMaxAnisotropy:", co_noop as *const () as usize),
             ("normalizedCoordinates", co_true as *const () as usize),
-            ("setNormalizedCoordinates:", co_noop_bool as *const () as usize),
+            (
+                "setNormalizedCoordinates:",
+                co_noop_bool as *const () as usize,
+            ),
             ("compareFunction", co_zero as *const () as usize),
             ("setCompareFunction:", co_noop as *const () as usize),
         ],
@@ -981,7 +1195,7 @@ extern "C" fn tex_desc_2d_factory(
     pixel_format: usize,
     width: usize,
     height: usize,
-    mipmapped: bool,
+    _mipmapped: bool,
 ) -> Id {
     let obj = unloved_objc::objc_alloc_instance(cls.cast());
     TEXTURE_DESCRIPTORS.insert(
@@ -990,7 +1204,7 @@ extern "C" fn tex_desc_2d_factory(
             pixel_format,
             width,
             height,
-            mipmap_level_count: if mipmapped { 1 } else { 1 },
+            mipmap_level_count: 1,
             ..TextureDescriptorState::default()
         },
     );

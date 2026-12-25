@@ -59,7 +59,7 @@ pub fn register_block_runtime(
 /// Returns 1 for global block, 2 for stack block, 3 for malloc block, 0 otherwise.
 pub(crate) fn block_kind(obj: Id) -> u8 {
     let addr = obj as usize;
-    if addr < 0x0000_4000_0000_0000 || addr >= 0x0000_8000_0000_0000 || (addr & 7) != 0 {
+    if !(0x0000_4000_0000_0000..0x0000_8000_0000_0000).contains(&addr) || (addr & 7) != 0 {
         return 0;
     }
     if is_tagged_pointer(addr) {
@@ -344,7 +344,8 @@ impl ObjcRegistry {
                 }
                 cur = meta.superclass;
             } else {
-                if cur < 0x0000_0001_0000_0000 || cur >= 0x0000_8000_0000_0000 || (cur & 7) != 0 {
+                if !(0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&cur) || (cur & 7) != 0
+                {
                     break;
                 }
                 // SAFETY: Fallback to raw `ObjcClass.superclass` pointer for guest classes.
@@ -775,7 +776,7 @@ pub extern "C" fn object_get_class(obj: Id) -> *mut ObjcClass {
             .map(|r| r.ns_object_class as *mut ObjcClass)
             .unwrap_or(ptr::null_mut());
     }
-    if addr < 0x0000_0001_0000_0000 || addr >= 0x0000_8000_0000_0000 || (addr & 7) != 0 {
+    if !(0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&addr) || (addr & 7) != 0 {
         return ptr::null_mut();
     }
     // SAFETY: `obj` is canonical, aligned, and non-null.
@@ -821,7 +822,11 @@ pub fn register_native_class(
         if let Some(super_name) = superclass_name {
             if super_name != "NSObject" {
                 if let Some(&new_super) = reg.classes_by_name.get(super_name) {
-                    let cur_super = reg.classes.get(&existing).map(|c| c.superclass).unwrap_or(0);
+                    let cur_super = reg
+                        .classes
+                        .get(&existing)
+                        .map(|c| c.superclass)
+                        .unwrap_or(0);
                     if cur_super == reg.ns_object_class && new_super != existing {
                         let new_super_meta = reg
                             .classes
@@ -830,13 +835,20 @@ pub fn register_native_class(
                             .unwrap_or(reg.ns_object_meta);
                         if let Some(c) = reg.classes.get_mut(&existing) {
                             c.superclass = new_super;
-                            unsafe { (*(existing as *mut ObjcClass)).superclass = new_super as *mut ObjcClass };
+                            unsafe {
+                                (*(existing as *mut ObjcClass)).superclass =
+                                    new_super as *mut ObjcClass
+                            };
                         }
-                        let meta_addr = reg.classes.get(&existing).map(|c| c.metaclass).unwrap_or(0);
+                        let meta_addr =
+                            reg.classes.get(&existing).map(|c| c.metaclass).unwrap_or(0);
                         if meta_addr != 0 {
                             if let Some(m) = reg.classes.get_mut(&meta_addr) {
                                 m.superclass = new_super_meta;
-                                unsafe { (*(meta_addr as *mut ObjcClass)).superclass = new_super_meta as *mut ObjcClass };
+                                unsafe {
+                                    (*(meta_addr as *mut ObjcClass)).superclass =
+                                        new_super_meta as *mut ObjcClass
+                                };
                             }
                         }
                     }
@@ -1131,7 +1143,13 @@ unsafe fn realize_single_guest_class_depth(
     };
 
     if std::env::var_os("UNLOVED_TRACE_CLASSES").is_some() && name.contains("FlutterRunLoop") {
-        eprintln!("[realize] class {:?} addr={:#x} len={} bytes={:02x?}", name, cls_addr, name.len(), name.as_bytes());
+        eprintln!(
+            "[realize] class {:?} addr={:#x} len={} bytes={:02x?}",
+            name,
+            cls_addr,
+            name.len(),
+            name.as_bytes()
+        );
     }
     let inst_methods = unsafe { extract_guest_methods(ro.base_methods) };
     let mut cls_methods = Vec::new();
@@ -1251,8 +1269,14 @@ unsafe fn realize_single_guest_class_depth(
     }
     let debug_name = name.clone();
     reg.classes_by_name.insert(name, cls_addr);
-    if std::env::var_os("UNLOVED_TRACE_CLASSES").is_some() && debug_name.contains("FlutterRunLoop") {
-        eprintln!("[realize] inserted {} -> {:#x}, by_name.len={}", debug_name, cls_addr, reg.classes_by_name.len());
+    if std::env::var_os("UNLOVED_TRACE_CLASSES").is_some() && debug_name.contains("FlutterRunLoop")
+    {
+        eprintln!(
+            "[realize] inserted {} -> {:#x}, by_name.len={}",
+            debug_name,
+            cls_addr,
+            reg.classes_by_name.len()
+        );
     }
 }
 

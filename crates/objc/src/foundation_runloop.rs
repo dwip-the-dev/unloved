@@ -81,13 +81,13 @@ extern "C" fn nsrunloop_current(_cls: Id, _cmd: Sel) -> Id {
     *CURRENT.get_or_init(|| {
         let cls = unsafe { crate::objc_get_class(c"NSRunLoop".as_ptr()) };
         let obj = objc_alloc_instance(cls) as usize;
-        runloops()
-            .lock()
-            .unwrap()
-            .insert(obj, RunLoopState {
+        runloops().lock().unwrap().insert(
+            obj,
+            RunLoopState {
                 blocks: VecDeque::new(),
                 timers: Vec::new(),
-            });
+            },
+        );
         obj
     }) as Id
 }
@@ -230,7 +230,12 @@ pub fn pump_objc_runloop() {
         due
     };
     for id in due {
-        let block = timers().lock().unwrap().get(&id).map(|t| t.block).unwrap_or(0);
+        let block = timers()
+            .lock()
+            .unwrap()
+            .get(&id)
+            .map(|t| t.block)
+            .unwrap_or(0);
         invoke_timer_block(block, id as Id);
     }
 }
@@ -243,8 +248,14 @@ pub fn register_runloop_classes() {
         Some("NSObject"),
         obj_sz,
         &[
-            ("performBlock:", nsrunloop_perform_block as *const () as usize),
-            ("addTimer:forMode:", nsrunloop_add_timer as *const () as usize),
+            (
+                "performBlock:",
+                nsrunloop_perform_block as *const () as usize,
+            ),
+            (
+                "addTimer:forMode:",
+                nsrunloop_add_timer as *const () as usize,
+            ),
         ],
         &[
             ("currentRunLoop", nsrunloop_current as *const () as usize),

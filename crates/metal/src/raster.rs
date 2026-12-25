@@ -43,7 +43,12 @@ impl ClipRect {
             r.x1 = r.x1.min(s.x.saturating_add(s.width));
             r.y1 = r.y1.min(s.y.saturating_add(s.height));
         }
-        Self { x0: r.x0, y0: r.y0, x1: r.x1.max(r.x0), y1: r.y1.max(r.y0) }
+        Self {
+            x0: r.x0,
+            y0: r.y0,
+            x1: r.x1.max(r.x0),
+            y1: r.y1.max(r.y0),
+        }
     }
 
     fn is_empty(&self) -> bool {
@@ -205,7 +210,11 @@ pub fn stroke_line(
     scissor: Option<MTLScissorRect>,
 ) {
     let clip = ClipRect::new(image, scissor);
-    if clip.is_empty() || !a.0.is_finite() || !a.1.is_finite() || !b.0.is_finite() || !b.1.is_finite()
+    if clip.is_empty()
+        || !a.0.is_finite()
+        || !a.1.is_finite()
+        || !b.0.is_finite()
+        || !b.1.is_finite()
     {
         return;
     }
@@ -249,23 +258,24 @@ pub struct RRectClip {
 #[inline]
 fn blend_factor(factor: usize, src: [f32; 4], dst: [f32; 4]) -> [f32; 4] {
     match factor {
-        0 => [0.0; 4],                                          // Zero
-        1 => [1.0; 4],                                          // One
-        2 => src,                                               // SourceColor
+        0 => [0.0; 4],                                                 // Zero
+        1 => [1.0; 4],                                                 // One
+        2 => src,                                                      // SourceColor
         3 => [1.0 - src[0], 1.0 - src[1], 1.0 - src[2], 1.0 - src[3]], // OneMinusSourceColor
-        4 => [src[3]; 4],                                       // SourceAlpha
-        5 => [1.0 - src[3]; 4],                                 // OneMinusSourceAlpha
-        6 => dst,                                               // DestinationColor
+        4 => [src[3]; 4],                                              // SourceAlpha
+        5 => [1.0 - src[3]; 4],                                        // OneMinusSourceAlpha
+        6 => dst,                                                      // DestinationColor
         7 => [1.0 - dst[0], 1.0 - dst[1], 1.0 - dst[2], 1.0 - dst[3]], // OneMinusDestinationColor
-        8 => [dst[3]; 4],                                       // DestinationAlpha
-        9 => [1.0 - dst[3]; 4],                                 // OneMinusDestinationAlpha
-        10 => [src[3].min(1.0 - dst[3]); 4],                    // SourceAlphaSaturated
+        8 => [dst[3]; 4],                                              // DestinationAlpha
+        9 => [1.0 - dst[3]; 4],                                        // OneMinusDestinationAlpha
+        10 => [src[3].min(1.0 - dst[3]); 4],                           // SourceAlphaSaturated
         _ => [1.0; 4],
     }
 }
 
 /// Blends a premultiplied/shader-output linear RGBA fragment into `dst`.
 #[inline]
+#[allow(clippy::too_many_arguments)]
 pub fn blend_rgba(
     dst: &mut Image,
     x: usize,
@@ -398,8 +408,8 @@ pub fn fill_solid_rect(
         eff_dst_a = 5;
     }
     let w = image.width;
-    let opaque_replace = !eff_blend
-        || (eff_src_rgb == 1 && eff_dst_rgb == 0 && eff_src_a == 1 && eff_dst_a == 0);
+    let opaque_replace =
+        !eff_blend || (eff_src_rgb == 1 && eff_dst_rgb == 0 && eff_src_a == 1 && eff_dst_a == 0);
     if opaque_replace {
         let px = [
             (color[0].clamp(0.0, 1.0) * 255.0).round() as u8,
@@ -569,9 +579,9 @@ pub fn fill_shaded_triangle(
                 } else if solid_one_minus_src_a {
                     let i = (row_off + x) * 4;
                     let inv = 255u32.saturating_sub(u32::from(solid_px[3]));
-                    image.rgba[i] =
-                        (u32::from(solid_px[0]) + (u32::from(image.rgba[i]) * inv + 127) / 255)
-                            .min(255) as u8;
+                    image.rgba[i] = (u32::from(solid_px[0])
+                        + (u32::from(image.rgba[i]) * inv + 127) / 255)
+                        .min(255) as u8;
                     image.rgba[i + 1] = (u32::from(solid_px[1])
                         + (u32::from(image.rgba[i + 1]) * inv + 127) / 255)
                         .min(255) as u8;
@@ -676,7 +686,8 @@ pub fn fill_shaded_triangle(
                                 eff_dst_a = 5;
                             }
                         }
-                    } else if let Some(img) = tex.filter(|_| !matches!(tex_mode, TextureMode::None)) {
+                    } else if let Some(img) = tex.filter(|_| !matches!(tex_mode, TextureMode::None))
+                    {
                         match tex_mode {
                             TextureMode::AlphaMask => {
                                 let u = v[0].uv[0] * b0 + v[1].uv[0] * b1 + v[2].uv[0] * b2;
@@ -842,7 +853,7 @@ pub fn full_viewport(image: &Image) -> MTLViewport {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::image::{PIXEL_FORMAT_RGBA8_UNORM, Image};
+    use crate::image::{Image, PIXEL_FORMAT_RGBA8_UNORM};
     use crate::types::MTLScissorRect;
 
     #[test]
@@ -863,7 +874,12 @@ mod tests {
     #[test]
     fn scissor_clips_output() {
         let mut img = Image::new(8, 8, PIXEL_FORMAT_RGBA8_UNORM);
-        let scissor = MTLScissorRect { x: 4, y: 4, width: 4, height: 4 };
+        let scissor = MTLScissorRect {
+            x: 4,
+            y: 4,
+            width: 4,
+            height: 4,
+        };
         fill_triangle(
             &mut img,
             [(0.0, 0.0), (16.0, 0.0), (0.0, 16.0)],
@@ -921,7 +937,14 @@ mod tests {
 
     #[test]
     fn ndc_mapping_flips_y() {
-        let vp = MTLViewport { origin_x: 0.0, origin_y: 0.0, width: 100.0, height: 50.0, znear: 0.0, zfar: 1.0 };
+        let vp = MTLViewport {
+            origin_x: 0.0,
+            origin_y: 0.0,
+            width: 100.0,
+            height: 50.0,
+            znear: 0.0,
+            zfar: 1.0,
+        };
         assert_eq!(ndc_to_pixel(&vp, -1.0, 1.0), (0.0, 0.0));
         assert_eq!(ndc_to_pixel(&vp, 1.0, -1.0), (100.0, 50.0));
         assert_eq!(ndc_to_pixel(&vp, 0.0, 0.0), (50.0, 25.0));

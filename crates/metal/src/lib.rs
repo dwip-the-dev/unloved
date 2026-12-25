@@ -43,7 +43,7 @@ use unloved_corefoundation::{cfstring_from_str, CFTypeRef};
 use unloved_objc::{objc_alloc_instance, register_native_class, Id, ObjcClass, ObjcObject, Sel};
 
 use crate::descriptors::{TextureDescriptorState, TEXTURE_DESCRIPTORS};
-use crate::encoder::{COMMAND_QUEUES, CommandQueueState};
+use crate::encoder::{CommandQueueState, COMMAND_QUEUES};
 use crate::image::Image;
 use crate::pipeline::{create_library, create_pipeline_state, DEPTH_STENCIL_STATES, SAMPLERS};
 use crate::resources::{create_buffer, create_buffer_with_bytes, create_texture, TextureState};
@@ -160,7 +160,12 @@ extern "C" fn device_new_command_queue_count(this: Id, _cmd: Sel, _count: usize)
     create_command_queue(this)
 }
 
-extern "C" fn device_new_buffer_with_length(_this: Id, _cmd: Sel, length: usize, options: usize) -> Id {
+extern "C" fn device_new_buffer_with_length(
+    _this: Id,
+    _cmd: Sel,
+    length: usize,
+    options: usize,
+) -> Id {
     create_buffer(length, options)
 }
 
@@ -364,8 +369,12 @@ pub extern "C" fn mtl_create_system_default_device() -> Id {
 
 /// `MTLCopyAllDevices()` — an array containing the virtual device.
 pub extern "C" fn mtl_copy_all_devices() -> CFTypeRef {
-    let device = mtl_create_system_default_device().cast_const().cast::<c_void>();
-    unsafe { unloved_corefoundation::cf_array_create(ptr::null(), &raw const device, 1, ptr::null()) }
+    let device = mtl_create_system_default_device()
+        .cast_const()
+        .cast::<c_void>();
+    unsafe {
+        unloved_corefoundation::cf_array_create(ptr::null(), &raw const device, 1, ptr::null())
+    }
 }
 
 extern "C" fn capture_manager_shared(cls: Id, _cmd: Sel) -> Id {
@@ -402,19 +411,31 @@ pub fn ensure_metal_initialized() {
                 ("name", device_name as *const () as usize),
                 ("retain", device_self_id as *const () as usize),
                 ("release", noop_void as *const () as usize),
-                ("supportsFamily:", device_supports_family as *const () as usize),
+                (
+                    "supportsFamily:",
+                    device_supports_family as *const () as usize,
+                ),
                 (
                     "supportsTextureSampleCount:",
                     device_supports_sample_count as *const () as usize,
                 ),
-                ("maxThreadsPerThreadgroup", device_max_threads as *const () as usize),
+                (
+                    "maxThreadsPerThreadgroup",
+                    device_max_threads as *const () as usize,
+                ),
                 ("registryID", device_registry_id as *const () as usize),
                 ("hasUnifiedMemory", device_true as *const () as usize),
                 ("isLowPower", device_false as *const () as usize),
                 ("isHeadless", device_false as *const () as usize),
                 ("isRemovable", device_false as *const () as usize),
-                ("isDepth24Stencil8PixelFormatSupported", device_false as *const () as usize),
-                ("newCommandQueue", device_new_command_queue as *const () as usize),
+                (
+                    "isDepth24Stencil8PixelFormatSupported",
+                    device_false as *const () as usize,
+                ),
+                (
+                    "newCommandQueue",
+                    device_new_command_queue as *const () as usize,
+                ),
                 (
                     "newCommandQueueWithMaxCommandBufferCount:",
                     device_new_command_queue_count as *const () as usize,
@@ -443,7 +464,10 @@ pub fn ensure_metal_initialized() {
                     "newTextureWithDescriptor:iosurface:plane:",
                     device_new_texture_with_descriptor_iosurface_plane as *const () as usize,
                 ),
-                ("newDefaultLibrary", device_new_default_library as *const () as usize),
+                (
+                    "newDefaultLibrary",
+                    device_new_default_library as *const () as usize,
+                ),
                 (
                     "newDefaultLibraryWithBundle:error:",
                     device_new_default_library_with_bundle as *const () as usize,

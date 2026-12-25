@@ -193,7 +193,7 @@ pub fn swift_string_to_rust(s: SwiftString) -> String {
         return String::new();
     }
     let ptr_addr = s.object & 0x00FF_FFFF_FFFF_FFFF;
-    if ptr_addr < 0x0000_0001_0000_0000 || ptr_addr >= 0x0000_8000_0000_0000 {
+    if !(0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&ptr_addr) {
         return String::new();
     }
     let ptr_raw = ptr_addr as *const u8;
@@ -544,11 +544,11 @@ extern "C" fn swift_indexing_iterator_next_impl(
         if vwt_ptr >= 0x10000 {
             let vwt = vwt_ptr as *const usize;
             let store_tag_fn = unsafe { *vwt.add(7) }; // storeEnumTagSinglePayload at offset +0x38? Wait: index 7 is flags? No:
-            // Standard Swift 5 VWT layout (12 words = 96 bytes):
-            // 0: initializeBufferWithCopyOfBuffer, 1: destroy, 2: initializeWithCopy,
-            // 3: assignWithCopy, 4: initializeWithTake, 5: assignWithTake,
-            // 6: getEnumTagSinglePayload, 7: storeEnumTagSinglePayload,
-            // 8: size, 9: stride, 10: flags, 11: extraInhabitantCount.
+                                                       // Standard Swift 5 VWT layout (12 words = 96 bytes):
+                                                       // 0: initializeBufferWithCopyOfBuffer, 1: destroy, 2: initializeWithCopy,
+                                                       // 3: assignWithCopy, 4: initializeWithTake, 5: assignWithTake,
+                                                       // 6: getEnumTagSinglePayload, 7: storeEnumTagSinglePayload,
+                                                       // 8: size, 9: stride, 10: flags, 11: extraInhabitantCount.
             let _ = store_tag_fn;
             if store_tag_fn >= 0x10000 {
                 let f: extern "C" fn(*mut c_void, u32, u32, *const c_void) =
@@ -622,7 +622,9 @@ pub extern "C" fn swift_sequence_reduce(
         return;
     }
     let md_addr = result_md as usize;
-    let size = if md_addr < 0x0000_0001_0000_0000 || md_addr >= 0x0000_8000_0000_0000 || (md_addr & 7) != 0 {
+    let size = if !(0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&md_addr)
+        || (md_addr & 7) != 0
+    {
         8
     } else {
         let vwt = unsafe {
@@ -631,7 +633,9 @@ pub extern "C" fn swift_sequence_reduce(
                 .offset(-1)
         };
         let vwt_addr = vwt as usize;
-        if vwt_addr < 0x0000_0001_0000_0000 || vwt_addr >= 0x0000_8000_0000_0000 || (vwt_addr & 7) != 0 {
+        if !(0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&vwt_addr)
+            || (vwt_addr & 7) != 0
+        {
             8
         } else {
             unsafe { (*vwt).size.clamp(1, 4096) }

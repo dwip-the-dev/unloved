@@ -111,7 +111,9 @@ struct ErrorInfo {
 }
 
 static ERROR_INFO: OnceLock<Mutex<HashMap<usize, ErrorInfo>>> = OnceLock::new();
-static PTHREAD_LOCK_STORE: OnceLock<Mutex<HashMap<usize, Box<std::mem::MaybeUninit<libc::pthread_mutex_t>>>>> = OnceLock::new();
+static PTHREAD_LOCK_STORE: OnceLock<
+    Mutex<HashMap<usize, Box<std::mem::MaybeUninit<libc::pthread_mutex_t>>>>,
+> = OnceLock::new();
 static USER_DEFAULTS_MAP: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
 struct MapTableState {
     entries: HashMap<usize, (usize, usize)>,
@@ -174,11 +176,13 @@ extern "C" fn nsmaptable_set_object_for_key(this: Id, _cmd: Sel, obj: Id, key: I
     let mut to_retain: Vec<Id> = Vec::new();
     {
         let mut tables = map_tables().lock().unwrap();
-        let table = tables.entry(this as usize).or_insert_with(|| MapTableState {
-            entries: HashMap::new(),
-            strong_keys: false,
-            strong_values: true,
-        });
+        let table = tables
+            .entry(this as usize)
+            .or_insert_with(|| MapTableState {
+                entries: HashMap::new(),
+                strong_keys: false,
+                strong_values: true,
+            });
         let canon = map_table_key(key);
         let old = table.entries.insert(canon, (key as usize, obj as usize));
         let (old_key, old_val) = match old {
@@ -645,7 +649,10 @@ extern "C" fn nslocale_current_locale(_cls: Id, _cmd: Sel) -> Id {
     let obj = *CURRENT_LOCALE.get_or_init(|| {
         let cls = unsafe { unloved_objc::objc_get_class(c"NSLocale".as_ptr()) };
         let obj = unloved_objc::objc_alloc_instance(cls) as usize;
-        ns_locale_ids().lock().unwrap().insert(obj, "en_US".to_string());
+        ns_locale_ids()
+            .lock()
+            .unwrap()
+            .insert(obj, "en_US".to_string());
         obj
     });
     obj as Id
@@ -770,9 +777,16 @@ extern "C" fn nscfdictionary_object_enumerator(this: Id, _cmd: Sel) -> Id {
         Some(CfPayload::Dictionary(map)) => map.values().map(|&v| v as *const c_void).collect(),
         _ => Vec::new(),
     };
-    unsafe { cf_array_create(ptr::null(), values.as_ptr(), values.len() as isize, ptr::null()) }
-        .cast_mut()
-        .cast()
+    unsafe {
+        cf_array_create(
+            ptr::null(),
+            values.as_ptr(),
+            values.len() as isize,
+            ptr::null(),
+        )
+    }
+    .cast_mut()
+    .cast()
 }
 
 extern "C" fn ns_assertion_current_handler(cls: Id, _cmd: Sel) -> Id {
@@ -811,11 +825,19 @@ impl<'a> JsonParser<'a> {
             b'[' => self.parse_array(depth + 1),
             b't' if self.bytes[self.pos..].starts_with(b"true") => {
                 self.pos += 4;
-                Some(unloved_corefoundation::bool_singleton(true).cast_mut().cast())
+                Some(
+                    unloved_corefoundation::bool_singleton(true)
+                        .cast_mut()
+                        .cast(),
+                )
             }
             b'f' if self.bytes[self.pos..].starts_with(b"false") => {
                 self.pos += 5;
-                Some(unloved_corefoundation::bool_singleton(false).cast_mut().cast())
+                Some(
+                    unloved_corefoundation::bool_singleton(false)
+                        .cast_mut()
+                        .cast(),
+                )
             }
             b'n' if self.bytes[self.pos..].starts_with(b"null") => {
                 self.pos += 4;
@@ -850,13 +872,17 @@ impl<'a> JsonParser<'a> {
                         b'r' => out.push('\r'),
                         b't' => out.push('\t'),
                         b'u' => {
-                            let hex = std::str::from_utf8(self.bytes.get(self.pos..self.pos + 4)?).ok()?;
+                            let hex = std::str::from_utf8(self.bytes.get(self.pos..self.pos + 4)?)
+                                .ok()?;
                             let code = u32::from_str_radix(hex, 16).ok()?;
                             self.pos += 4;
                             if (0xD800..=0xDBFF).contains(&code)
                                 && self.bytes.get(self.pos..self.pos + 2) == Some(b"\\u")
                             {
-                                let low_hex = std::str::from_utf8(self.bytes.get(self.pos + 2..self.pos + 6)?).ok()?;
+                                let low_hex = std::str::from_utf8(
+                                    self.bytes.get(self.pos + 2..self.pos + 6)?,
+                                )
+                                .ok()?;
                                 let low = u32::from_str_radix(low_hex, 16).ok()?;
                                 self.pos += 6;
                                 let combined = 0x10000 + ((code - 0xD800) << 10) + (low - 0xDC00);
@@ -918,22 +944,28 @@ impl<'a> JsonParser<'a> {
         if is_float {
             let v: f64 = s.parse().ok()?;
             Some(
-                unsafe { unloved_corefoundation::cf_number_create(ptr::null(), 13, (&raw const v).cast()) }
-                    .cast_mut()
-                    .cast(),
+                unsafe {
+                    unloved_corefoundation::cf_number_create(ptr::null(), 13, (&raw const v).cast())
+                }
+                .cast_mut()
+                .cast(),
             )
         } else if let Ok(v) = s.parse::<i64>() {
             Some(
-                unsafe { unloved_corefoundation::cf_number_create(ptr::null(), 4, (&raw const v).cast()) }
-                    .cast_mut()
-                    .cast(),
+                unsafe {
+                    unloved_corefoundation::cf_number_create(ptr::null(), 4, (&raw const v).cast())
+                }
+                .cast_mut()
+                .cast(),
             )
         } else {
             let v: f64 = s.parse().ok()?;
             Some(
-                unsafe { unloved_corefoundation::cf_number_create(ptr::null(), 13, (&raw const v).cast()) }
-                    .cast_mut()
-                    .cast(),
+                unsafe {
+                    unloved_corefoundation::cf_number_create(ptr::null(), 13, (&raw const v).cast())
+                }
+                .cast_mut()
+                .cast(),
             )
         }
     }
@@ -1117,7 +1149,10 @@ extern "C" fn nsdate_formatter_date_format(this: Id, _cmd: Sel) -> Id {
     let st = date_formatters()
         .lock()
         .ok()
-        .and_then(|m| m.get(&(this as usize)).map(|s| (s.date_style, s.time_style, s.format.clone())))
+        .and_then(|m| {
+            m.get(&(this as usize))
+                .map(|s| (s.date_style, s.time_style, s.format.clone()))
+        })
         .unwrap_or((0, 0, None));
     if let Some(custom) = st.2 {
         return cfstring_from_str(&custom).cast_mut().cast();
@@ -1312,7 +1347,10 @@ pub fn register_extended_foundation_classes() {
                 "persistentDomainForName:",
                 ns_user_defaults_persistent_domain as *const () as usize,
             ),
-            ("synchronize", ns_user_defaults_synchronize as *const () as usize),
+            (
+                "synchronize",
+                ns_user_defaults_synchronize as *const () as usize,
+            ),
         ],
         &[(
             "standardUserDefaults",
@@ -1379,16 +1417,34 @@ pub fn register_extended_foundation_classes() {
         Some("NSObject"),
         obj_sz,
         &[
-            ("objectForKey:", nslocale_object_for_key as *const () as usize),
-            ("localeIdentifier", nslocale_locale_identifier as *const () as usize),
-            ("initWithLocaleIdentifier:", nslocale_init_with_identifier as *const () as usize),
+            (
+                "objectForKey:",
+                nslocale_object_for_key as *const () as usize,
+            ),
+            (
+                "localeIdentifier",
+                nslocale_locale_identifier as *const () as usize,
+            ),
+            (
+                "initWithLocaleIdentifier:",
+                nslocale_init_with_identifier as *const () as usize,
+            ),
             ("languageCode", nslocale_language_code as *const () as usize),
             ("countryCode", nslocale_country_code as *const () as usize),
         ],
         &[
-            ("preferredLanguages", nslocale_preferred_languages as *const () as usize),
-            ("currentLocale", nslocale_current_locale as *const () as usize),
-            ("systemLocale", nslocale_current_locale as *const () as usize),
+            (
+                "preferredLanguages",
+                nslocale_preferred_languages as *const () as usize,
+            ),
+            (
+                "currentLocale",
+                nslocale_current_locale as *const () as usize,
+            ),
+            (
+                "systemLocale",
+                nslocale_current_locale as *const () as usize,
+            ),
         ],
     );
     register_native_class(
@@ -1396,14 +1452,38 @@ pub fn register_extended_foundation_classes() {
         Some("NSObject"),
         obj_sz,
         &[
-            ("setDateStyle:", nsdate_formatter_set_date_style as *const () as usize),
-            ("dateStyle", nsdate_formatter_date_style as *const () as usize),
-            ("setTimeStyle:", nsdate_formatter_set_time_style as *const () as usize),
-            ("timeStyle", nsdate_formatter_time_style as *const () as usize),
-            ("setDateFormat:", nsdate_formatter_set_format as *const () as usize),
-            ("dateFormat", nsdate_formatter_date_format as *const () as usize),
-            ("setLocale:", nsdate_formatter_set_locale as *const () as usize),
-            ("setTimeZone:", nsdate_formatter_set_locale as *const () as usize),
+            (
+                "setDateStyle:",
+                nsdate_formatter_set_date_style as *const () as usize,
+            ),
+            (
+                "dateStyle",
+                nsdate_formatter_date_style as *const () as usize,
+            ),
+            (
+                "setTimeStyle:",
+                nsdate_formatter_set_time_style as *const () as usize,
+            ),
+            (
+                "timeStyle",
+                nsdate_formatter_time_style as *const () as usize,
+            ),
+            (
+                "setDateFormat:",
+                nsdate_formatter_set_format as *const () as usize,
+            ),
+            (
+                "dateFormat",
+                nsdate_formatter_date_format as *const () as usize,
+            ),
+            (
+                "setLocale:",
+                nsdate_formatter_set_locale as *const () as usize,
+            ),
+            (
+                "setTimeZone:",
+                nsdate_formatter_set_locale as *const () as usize,
+            ),
         ],
         &[(
             "dateFormatFromTemplate:options:locale:",
@@ -1433,9 +1513,15 @@ pub fn register_extended_foundation_classes() {
         "NSThread",
         Some("NSObject"),
         obj_sz,
-        &[("isMainThread", ns_thread_is_main_thread as *const () as usize)],
+        &[(
+            "isMainThread",
+            ns_thread_is_main_thread as *const () as usize,
+        )],
         &[
-            ("isMainThread", ns_thread_is_main_thread as *const () as usize),
+            (
+                "isMainThread",
+                ns_thread_is_main_thread as *const () as usize,
+            ),
             ("currentThread", ns_thread_current as *const () as usize),
         ],
     );
@@ -1445,21 +1531,30 @@ pub fn register_extended_foundation_classes() {
         "__NSCFString",
         Some("NSString"),
         64,
-        &[("rangeOfString:", nscfstring_range_of_string as *const () as usize)],
+        &[(
+            "rangeOfString:",
+            nscfstring_range_of_string as *const () as usize,
+        )],
         &[],
     );
     register_native_class(
         "__NSCFData",
         Some("NSMutableData"),
         64,
-        &[("subdataWithRange:", nscfdata_subdata_with_range as *const () as usize)],
+        &[(
+            "subdataWithRange:",
+            nscfdata_subdata_with_range as *const () as usize,
+        )],
         &[],
     );
     register_native_class(
         "__NSCFDictionary",
         Some("NSMutableDictionary"),
         64,
-        &[("objectEnumerator", nscfdictionary_object_enumerator as *const () as usize)],
+        &[(
+            "objectEnumerator",
+            nscfdictionary_object_enumerator as *const () as usize,
+        )],
         &[],
     );
     register_native_class(
@@ -1481,19 +1576,49 @@ pub fn register_extended_foundation_classes() {
         Some("NSObject"),
         obj_sz,
         &[
-            ("setObject:forKey:", nsmaptable_set_object_for_key as *const () as usize),
-            ("objectForKey:", nsmaptable_object_for_key as *const () as usize),
-            ("removeObjectForKey:", nsmaptable_remove_object_for_key as *const () as usize),
-            ("removeAllObjects", nsmaptable_remove_all_objects as *const () as usize),
-            ("keyEnumerator", nsmaptable_key_enumerator as *const () as usize),
-            ("objectEnumerator", nsmaptable_object_enumerator as *const () as usize),
+            (
+                "setObject:forKey:",
+                nsmaptable_set_object_for_key as *const () as usize,
+            ),
+            (
+                "objectForKey:",
+                nsmaptable_object_for_key as *const () as usize,
+            ),
+            (
+                "removeObjectForKey:",
+                nsmaptable_remove_object_for_key as *const () as usize,
+            ),
+            (
+                "removeAllObjects",
+                nsmaptable_remove_all_objects as *const () as usize,
+            ),
+            (
+                "keyEnumerator",
+                nsmaptable_key_enumerator as *const () as usize,
+            ),
+            (
+                "objectEnumerator",
+                nsmaptable_object_enumerator as *const () as usize,
+            ),
             ("count", nsmaptable_count as *const () as usize),
-            ("objectEnumerator", nsmaptable_object_enumerator as *const () as usize),
+            (
+                "objectEnumerator",
+                nsmaptable_object_enumerator as *const () as usize,
+            ),
         ],
         &[
-            ("weakToWeakObjectsMapTable", nsmaptable_weak_to_weak as *const () as usize),
-            ("weakToStrongObjectsMapTable", nsmaptable_weak_to_strong as *const () as usize),
-            ("strongToStrongObjectsMapTable", nsmaptable_strong_to_strong as *const () as usize),
+            (
+                "weakToWeakObjectsMapTable",
+                nsmaptable_weak_to_weak as *const () as usize,
+            ),
+            (
+                "weakToStrongObjectsMapTable",
+                nsmaptable_weak_to_strong as *const () as usize,
+            ),
+            (
+                "strongToStrongObjectsMapTable",
+                nsmaptable_strong_to_strong as *const () as usize,
+            ),
         ],
     );
 
@@ -1501,21 +1626,21 @@ pub fn register_extended_foundation_classes() {
         "NSKeyedArchiver",
         "NSKeyedUnarchiver",
         "NSAppleEventManager",
-                "NSAttributedString",
+        "NSAttributedString",
         "NSCharacterSet",
         "NSConstantIntegerNumber",
-                "NSDecimalNumber",
+        "NSDecimalNumber",
         "NSException",
         "NSHashTable",
         "NSHost",
-                "NSLayoutConstraint",
+        "NSLayoutConstraint",
         "NSMutableOrderedSet",
         "NSPredicate",
         "NSSet",
         "NSMutableSet",
         "NSSortDescriptor",
         "NSTask",
-                "NSTimer",
+        "NSTimer",
         "NSValue",
         "OS_object",
         "OS_dispatch_object",

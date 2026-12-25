@@ -180,11 +180,7 @@ impl CGContext {
             if bpc != 8 {
                 return;
             }
-            let bpp = if self.ext_width > 0 {
-                bpr / self.ext_width
-            } else {
-                0
-            };
+            let bpp = bpr.checked_div(self.ext_width).unwrap_or(0);
             let row_off = uy * bpr;
             let a = (cov * 255.0).round().clamp(0.0, 255.0) as u8;
             // Alpha-only or grayscale 1-byte bitmap.
@@ -201,11 +197,7 @@ impl CGContext {
                 let inv = 1.0 - eff_a;
                 let byte_order = self.ext_bitmap_info & 0x7000; // kCGBitmapByteOrderMask
                 let is_bgra = byte_order == 0x2000; // kCGBitmapByteOrder32Little (BGRA on x86_64)
-                let (r_i, g_i, b_i, a_i) = if is_bgra {
-                    (2, 1, 0, 3)
-                } else {
-                    (0, 1, 2, 3)
-                };
+                let (r_i, g_i, b_i, a_i) = if is_bgra { (2, 1, 0, 3) } else { (0, 1, 2, 3) };
                 let pr = f32::from(fill.r) * eff_a;
                 let pg = f32::from(fill.g) * eff_a;
                 let pb = f32::from(fill.b) * eff_a;

@@ -398,8 +398,7 @@ extern "C" fn swift_data_bridge_to_objc(data: SwiftDataPair) -> Id {
         return ptr::null_mut();
     }
     let ptr_addr = data.word0 as usize;
-    if ptr_addr >= 0x0000_0001_0000_0000 && ptr_addr < 0x0000_8000_0000_0000 && (ptr_addr & 7) == 0
-    {
+    if (0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&ptr_addr) && (ptr_addr & 7) == 0 {
         return unloved_objc::objc_retain(data.word0 as Id);
     }
     ptr::null_mut()
@@ -427,9 +426,8 @@ extern "C" fn swift_array_bridge_from_objc(ns_array: Id, elem_md: *const c_void)
     if ns_array.is_null() {
         return (&raw const crate::overlays::SWIFT_EMPTY_ARRAY_STORAGE) as *mut c_void;
     }
-    let items: Vec<usize> = match unsafe {
-        unloved_corefoundation::cf_payload_ref(ns_array.cast())
-    } {
+    let items: Vec<usize> = match unsafe { unloved_corefoundation::cf_payload_ref(ns_array.cast()) }
+    {
         Some(unloved_corefoundation::CfPayload::Array(v)) => v.clone(),
         _ => return (&raw const crate::overlays::SWIFT_EMPTY_ARRAY_STORAGE) as *mut c_void,
     };
@@ -482,8 +480,7 @@ extern "C" fn swift_array_bridge_from_objc(ns_array: Id, elem_md: *const c_void)
             *words.add(3) = items.len() << 1;
             for (i, elem) in items.into_iter().enumerate() {
                 let slot = words.add(4 + i * 4);
-                let is_ptr = elem >= 0x0000_0001_0000_0000
-                    && elem < 0x0000_8000_0000_0000
+                let is_ptr = (0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&elem)
                     && (elem & 7) == 0;
                 let md = if is_ptr {
                     let _ = unloved_objc::objc_retain(elem as Id);
@@ -515,10 +512,7 @@ extern "C" fn swift_array_bridge_from_objc(ns_array: Id, elem_md: *const c_void)
         *words.add(2) = items.len();
         *words.add(3) = items.len() << 1;
         for (i, elem) in items.into_iter().enumerate() {
-            if elem >= 0x0000_0001_0000_0000
-                && elem < 0x0000_8000_0000_0000
-                && (elem & 7) == 0
-            {
+            if (0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&elem) && (elem & 7) == 0 {
                 let _ = unloved_objc::objc_retain(elem as Id);
             }
             *words.add(4 + i) = elem;
@@ -541,7 +535,7 @@ pub extern "C" fn swift_array_bridge_to_objc(storage: *const c_void) -> Id {
         return unloved_objc::objc_retain(storage.cast_mut().cast());
     }
     let addr = storage as usize;
-    if addr < 0x0000_0001_0000_0000 || addr >= 0x0000_8000_0000_0000 || (addr & 7) != 0 {
+    if !(0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&addr) || (addr & 7) != 0 {
         return unsafe {
             unloved_corefoundation::cf_array_create(ptr::null(), ptr::null(), 0, ptr::null())
         }
@@ -563,18 +557,17 @@ pub extern "C" fn swift_array_bridge_to_objc(storage: *const c_void) -> Id {
     let w4 = unsafe { *words.add(4) };
     let w5 = unsafe { *words.add(5) };
     let slot0_md = unsafe { *words.add(7) };
-    let looks_like_small_str = ((w5 >> 56) & 0x20) != 0 && ((w5 >> 56) & 0x0F) <= 15;
+    let looks_like_small_str = ((w5 >> 56) & 0x20) != 0;
     let looks_like_large_str = (w4 & 0x8000_0000_0000_0000) != 0
         && (w4 & 0x0000_FFFF_FFFF_FFFF) > 0
         && (w4 & 0x0000_FFFF_FFFF_FFFF) <= 16 * 1024 * 1024
         && {
             let p = w5 & 0x00FF_FFFF_FFFF_FFFF;
-            p >= 0x0000_0001_0000_0000 && p < 0x0000_8000_0000_0000
+            (0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&p)
         };
     let is_string_array = looks_like_small_str || looks_like_large_str;
     let is_existential_array = !is_string_array
-        && slot0_md >= 0x0000_0001_0000_0000
-        && slot0_md < 0x0000_8000_0000_0000
+        && (0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&slot0_md)
         && (slot0_md & 7) == 0;
     let mut items: Vec<*const c_void> = Vec::with_capacity(count);
     for i in 0..count {
@@ -631,7 +624,7 @@ extern "C" fn swift_nsdictionary_init_literal(storage: *const c_void) -> Id {
         return out.cast();
     }
     let addr = storage as usize;
-    if addr < 0x0000_0001_0000_0000 || addr >= 0x0000_8000_0000_0000 || (addr & 7) != 0 {
+    if !(0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&addr) || (addr & 7) != 0 {
         return out.cast();
     }
     let words = storage.cast::<usize>();
@@ -682,7 +675,7 @@ extern "C" fn swift_nsarray_init_literal(storage: *const c_void) -> Id {
         .cast();
     }
     let addr = storage as usize;
-    if addr < 0x0000_0001_0000_0000 || addr >= 0x0000_8000_0000_0000 || (addr & 7) != 0 {
+    if !(0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&addr) || (addr & 7) != 0 {
         return unsafe {
             unloved_corefoundation::cf_array_create(ptr::null(), ptr::null(), 0, ptr::null())
         }
@@ -730,24 +723,20 @@ extern "C" fn swift_nsarray_init_literal(storage: *const c_void) -> Id {
 }
 
 extern "C" fn swift_nsnumber_bool_literal(value: bool) -> Id {
-    unloved_corefoundation::bool_singleton(value).cast_mut().cast()
+    unloved_corefoundation::bool_singleton(value)
+        .cast_mut()
+        .cast()
 }
 
 extern "C" fn swift_cgfloat_init_truncating(num: Id) -> f64 {
     let addr = num as usize;
-    if addr < 0x0000_0001_0000_0000 || addr >= 0x0000_8000_0000_0000 || (addr & 7) != 0 {
+    if !(0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&addr) || (addr & 7) != 0 {
         return 0.0;
     }
     match unsafe { unloved_corefoundation::cf_payload_ref(num.cast()) } {
         Some(unloved_corefoundation::CfPayload::NumberF64(v)) => *v,
         Some(unloved_corefoundation::CfPayload::NumberI64(v)) => *v as f64,
-        Some(unloved_corefoundation::CfPayload::Boolean(b)) => {
-            if *b {
-                1.0
-            } else {
-                0.0
-            }
-        }
+        Some(unloved_corefoundation::CfPayload::Boolean(b)) if *b => 1.0,
         _ => 0.0,
     }
 }
@@ -769,8 +758,7 @@ pub(crate) fn alloc_set_storage(min_cap: usize, element_md: *const c_void) -> *m
     let bucket_count = 1usize << scale;
     let elem_stride = if (element_md as usize) >= 0x0000_0001_0000_0000 {
         let vwt_ptr = unsafe { *element_md.cast::<usize>().offset(-1) };
-        if vwt_ptr >= 0x0000_0001_0000_0000 && vwt_ptr < 0x0000_8000_0000_0000 && (vwt_ptr & 7) == 0
-        {
+        if (0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&vwt_ptr) && (vwt_ptr & 7) == 0 {
             let stride = unsafe { *(vwt_ptr as *const usize).add(9) }; // ValueWitnessTable::stride
             stride.clamp(8, 64)
         } else {
@@ -779,15 +767,11 @@ pub(crate) fn alloc_set_storage(min_cap: usize, element_md: *const c_void) -> *m
     } else {
         16
     };
-    let bitset_words = (bucket_count + 63) / 64;
+    let bitset_words = bucket_count.div_ceil(64);
     let header_bytes = 0x38 + bitset_words * 8;
     let elems_offset = (header_bytes + 15) & !15;
     let total_bytes = elems_offset + bucket_count * elem_stride;
-    let storage = swift_alloc_object(
-        crate::overlays::MD_SET.metadata_ptr(),
-        total_bytes,
-        7,
-    );
+    let storage = swift_alloc_object(crate::overlays::MD_SET.metadata_ptr(), total_bytes, 7);
     if storage.is_null() {
         return (&raw const crate::overlays::SWIFT_EMPTY_SET_SINGLETON) as *mut c_void;
     }
@@ -845,7 +829,7 @@ pub(crate) fn alloc_dict_storage(min_cap: usize) -> *mut c_void {
         scale += 1;
     }
     let bucket_count = 1usize << scale;
-    let bitset_words = (bucket_count + 63) / 64;
+    let bitset_words = bucket_count.div_ceil(64);
     let header_bytes = 0x40 + bitset_words * 8;
     let keys_offset = (header_bytes + 15) & !15;
     let vals_offset = keys_offset + bucket_count * 16;

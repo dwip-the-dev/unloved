@@ -21,6 +21,7 @@ serde_json.workspace = true
 tracing.workspace = true
 unloved-configuration.workspace = true
 unloved-diagnostics.workspace = true
+unloved-dmg.workspace = true
 unloved-linker.workspace = true
 unloved-macho.workspace = true
 unloved-runtime.workspace = true

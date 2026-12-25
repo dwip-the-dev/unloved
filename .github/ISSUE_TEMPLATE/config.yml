@@ -1,0 +1,8 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Check Compatibility Matrix
+    url: https://github.com/dwip-the-dev/unloved/blob/main/COMPATIBILITY.md
+    about: See currently tested macOS applications and known limitations before filing a report.
+  - name: Roadmap & Planned Milestones
+    url: https://github.com/dwip-the-dev/unloved/blob/main/ROADMAP.md
+    about: Check whether a feature or codec is already planned.

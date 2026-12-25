@@ -206,7 +206,7 @@ pub extern "C" fn cv_display_link_set_output_handler(
         return -6661;
     }
     // SAFETY: `block` is a live Objective-C block.
-    let copied = unsafe { unloved_darwin::dispatch::darwin_block_copy(block as *mut c_void) };
+    let copied = unsafe { unloved_darwin::dispatch::darwin_block_copy(block) };
     if copied.is_null() {
         return -6661;
     }
@@ -326,10 +326,7 @@ pub extern "C" fn cv_display_link_get_nominal_refresh(dl_ptr: *mut c_void) -> Cv
     }
 }
 
-pub extern "C" fn cv_display_link_set_current_cg_display(
-    dl_ptr: *mut c_void,
-    display: u32,
-) -> i32 {
+pub extern "C" fn cv_display_link_set_current_cg_display(dl_ptr: *mut c_void, display: u32) -> i32 {
     match unsafe { link_mut(dl_ptr) } {
         Some(link) => {
             link.display.store(display, Ordering::Relaxed);
@@ -360,8 +357,12 @@ pub(crate) fn resolve_corevideo_symbol(name: &str) -> Option<usize> {
         "CVDisplayLinkCreateWithActiveCGDisplays" => {
             cv_display_link_create_with_active_cg_displays as *const () as usize
         }
-        "CVDisplayLinkCreateWithCGDisplay" => cv_display_link_create_with_cg_display as *const () as usize,
-        "CVDisplayLinkSetOutputCallback" => cv_display_link_set_output_callback as *const () as usize,
+        "CVDisplayLinkCreateWithCGDisplay" => {
+            cv_display_link_create_with_cg_display as *const () as usize
+        }
+        "CVDisplayLinkSetOutputCallback" => {
+            cv_display_link_set_output_callback as *const () as usize
+        }
         "CVDisplayLinkSetOutputHandler" => cv_display_link_set_output_handler as *const () as usize,
         "CVDisplayLinkStart" => cv_display_link_start as *const () as usize,
         "CVDisplayLinkStop" => cv_display_link_stop as *const () as usize,
@@ -370,7 +371,9 @@ pub(crate) fn resolve_corevideo_symbol(name: &str) -> Option<usize> {
         "CVDisplayLinkGetNominalOutputVideoRefreshPeriod" => {
             cv_display_link_get_nominal_refresh as *const () as usize
         }
-        "CVDisplayLinkSetCurrentCGDisplay" => cv_display_link_set_current_cg_display as *const () as usize,
+        "CVDisplayLinkSetCurrentCGDisplay" => {
+            cv_display_link_set_current_cg_display as *const () as usize
+        }
         "CVDisplayLinkGetCurrentTime" => cv_display_link_get_current_time as *const () as usize,
         "CVDisplayLinkGetActualOutputVideoRefreshPeriod" => {
             cv_display_link_get_actual_refresh as *const () as usize

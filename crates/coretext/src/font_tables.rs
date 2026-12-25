@@ -314,12 +314,7 @@ impl ttf_parser::OutlineBuilder for PathSink {
 
     fn line_to(&mut self, x: f32, y: f32) {
         let (sx, sy) = (f64::from(x) * self.scale, f64::from(y) * self.scale);
-        unloved_coregraphics::path_image::cg_path_add_line_to_point(
-            self.path,
-            self.matrix,
-            sx,
-            sy,
-        );
+        unloved_coregraphics::path_image::cg_path_add_line_to_point(self.path, self.matrix, sx, sy);
         self.last = (sx, sy);
     }
 
@@ -416,10 +411,8 @@ pub extern "C" fn ct_font_draw_glyphs(
     for i in 0..count {
         let gid = unsafe { *glyphs.add(i) };
         let pos = unsafe { *positions.add(i) };
-        let glyph = ab_glyph::GlyphId(gid).with_scale_and_position(
-            px_scale,
-            ab_glyph::point(0.0, 0.0),
-        );
+        let glyph =
+            ab_glyph::GlyphId(gid).with_scale_and_position(px_scale, ab_glyph::point(0.0, 0.0));
         if let Some(outlined) = ab.outline_glyph(glyph) {
             let bounds = outlined.px_bounds();
             let gx = pos.x * ctm.a + pos.y * ctm.c + ctm.tx;
@@ -476,16 +469,17 @@ pub extern "C" fn ct_font_get_bounding_rects_for_glyphs(
                 .and_then(|f| {
                     let upem = f64::from(f.units_per_em().max(1));
                     let scale = sz / upem;
-                    f.glyph_bounding_box(ttf_parser::GlyphId(gid)).map(|bb| CGRect {
-                        origin: CGPoint {
-                            x: f64::from(bb.x_min) * scale,
-                            y: f64::from(bb.y_min) * scale,
-                        },
-                        size: CGSize {
-                            width: f64::from(bb.x_max - bb.x_min) * scale,
-                            height: f64::from(bb.y_max - bb.y_min) * scale,
-                        },
-                    })
+                    f.glyph_bounding_box(ttf_parser::GlyphId(gid))
+                        .map(|bb| CGRect {
+                            origin: CGPoint {
+                                x: f64::from(bb.x_min) * scale,
+                                y: f64::from(bb.y_min) * scale,
+                            },
+                            size: CGSize {
+                                width: f64::from(bb.x_max - bb.x_min) * scale,
+                                height: f64::from(bb.y_max - bb.y_min) * scale,
+                            },
+                        })
                 })
                 .unwrap_or(CGRect {
                     origin: CGPoint { x: 0.0, y: 0.0 },

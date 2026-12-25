@@ -575,7 +575,7 @@ extern "C" fn nsfilepromisereceiver_readable_dragged_types(_cls: Id, _cmd: Sel) 
         cfstring_from_str("public.file-url"),
         cfstring_from_str("com.apple.pasteboard.promised-file-url"),
     ];
-    let ptrs: Vec<*const std::ffi::c_void> = types.iter().map(|&s| s as *const std::ffi::c_void).collect();
+    let ptrs: Vec<*const std::ffi::c_void> = types.to_vec();
     unsafe {
         unloved_corefoundation::cf_array_create(
             ptr::null(),
@@ -874,64 +874,64 @@ pub fn register_quartzcore_and_extended_appkit() {
         &[("layer", calayer_class_layer as *const () as usize)],
     );
 
-extern "C" fn nsfont_system_font(cls: Id, _cmd: Sel, _size: f64) -> Id {
-    let cls_ptr = if cls.is_null() {
-        unsafe { unloved_objc::objc_get_class(c"NSFont".as_ptr()) }
-    } else {
-        cls.cast()
-    };
-    unloved_objc::objc_alloc_instance(cls_ptr)
-}
+    extern "C" fn nsfont_system_font(cls: Id, _cmd: Sel, _size: f64) -> Id {
+        let cls_ptr = if cls.is_null() {
+            unsafe { unloved_objc::objc_get_class(c"NSFont".as_ptr()) }
+        } else {
+            cls.cast()
+        };
+        unloved_objc::objc_alloc_instance(cls_ptr)
+    }
 
-extern "C" fn nsfont_system_font_weight(cls: Id, cmd: Sel, size: f64, _weight: f64) -> Id {
-    nsfont_system_font(cls, cmd, size)
-}
+    extern "C" fn nsfont_system_font_weight(cls: Id, cmd: Sel, size: f64, _weight: f64) -> Id {
+        nsfont_system_font(cls, cmd, size)
+    }
 
-extern "C" fn nsfont_with_name_size(cls: Id, cmd: Sel, _name: Id, size: f64) -> Id {
-    nsfont_system_font(cls, cmd, size)
-}
+    extern "C" fn nsfont_with_name_size(cls: Id, cmd: Sel, _name: Id, size: f64) -> Id {
+        nsfont_system_font(cls, cmd, size)
+    }
 
-extern "C" fn nsfont_family_name(_this: Id, _cmd: Sel) -> Id {
-    unloved_corefoundation::cfstring_from_str(".AppleSystemUIFont")
-        .cast_mut()
-        .cast()
-}
+    extern "C" fn nsfont_family_name(_this: Id, _cmd: Sel) -> Id {
+        unloved_corefoundation::cfstring_from_str(".AppleSystemUIFont")
+            .cast_mut()
+            .cast()
+    }
 
-extern "C" fn nsfont_font_name(_this: Id, _cmd: Sel) -> Id {
-    unloved_corefoundation::cfstring_from_str(".SFNS-Regular")
-        .cast_mut()
-        .cast()
-}
+    extern "C" fn nsfont_font_name(_this: Id, _cmd: Sel) -> Id {
+        unloved_corefoundation::cfstring_from_str(".SFNS-Regular")
+            .cast_mut()
+            .cast()
+    }
 
-extern "C" fn nsfont_point_size(_this: Id, _cmd: Sel) -> f64 {
-    13.0
-}
+    extern "C" fn nsfont_point_size(_this: Id, _cmd: Sel) -> f64 {
+        13.0
+    }
 
-extern "C" fn nsfont_ascender(_this: Id, _cmd: Sel) -> f64 {
-    11.0
-}
+    extern "C" fn nsfont_ascender(_this: Id, _cmd: Sel) -> f64 {
+        11.0
+    }
 
-extern "C" fn nsfont_descender(_this: Id, _cmd: Sel) -> f64 {
-    -3.0
-}
+    extern "C" fn nsfont_descender(_this: Id, _cmd: Sel) -> f64 {
+        -3.0
+    }
 
-extern "C" fn nsfont_leading(_this: Id, _cmd: Sel) -> f64 {
-    2.0
-}
+    extern "C" fn nsfont_leading(_this: Id, _cmd: Sel) -> f64 {
+        2.0
+    }
 
-extern "C" fn nstextview_init_with_frame(
-    this: Id,
-    _cmd: Sel,
-    _frame: unloved_coregraphics::CGRect,
-) -> Id {
-    this
-}
+    extern "C" fn nstextview_init_with_frame(
+        this: Id,
+        _cmd: Sel,
+        _frame: unloved_coregraphics::CGRect,
+    ) -> Id {
+        this
+    }
 
-extern "C" fn nstextinput_init_with_client(this: Id, _cmd: Sel, _client: Id) -> Id {
-    this
-}
+    extern "C" fn nstextinput_init_with_client(this: Id, _cmd: Sel, _client: Id) -> Id {
+        this
+    }
 
-extern "C" fn ns_noop_bool_arg(_this: Id, _cmd: Sel, _val: bool) {}
+    extern "C" fn ns_noop_bool_arg(_this: Id, _cmd: Sel, _val: bool) {}
 
     register_native_class(
         "NSFont",
@@ -950,7 +950,10 @@ extern "C" fn ns_noop_bool_arg(_this: Id, _cmd: Sel, _val: bool) {}
             ("description", nsfont_font_name as *const () as usize),
         ],
         &[
-            ("systemFontOfSize:", nsfont_system_font as *const () as usize),
+            (
+                "systemFontOfSize:",
+                nsfont_system_font as *const () as usize,
+            ),
             (
                 "systemFontOfSize:weight:",
                 nsfont_system_font_weight as *const () as usize,
@@ -959,10 +962,7 @@ extern "C" fn ns_noop_bool_arg(_this: Id, _cmd: Sel, _val: bool) {}
                 "boldSystemFontOfSize:",
                 nsfont_system_font as *const () as usize,
             ),
-            (
-                "userFontOfSize:",
-                nsfont_system_font as *const () as usize,
-            ),
+            ("userFontOfSize:", nsfont_system_font as *const () as usize),
             (
                 "fontWithName:size:",
                 nsfont_with_name_size as *const () as usize,
@@ -1006,8 +1006,14 @@ extern "C" fn ns_noop_bool_arg(_this: Id, _cmd: Sel, _val: bool) {}
         obj_sz,
         &[
             ("initWithData:", nsimage_init_ret as *const () as usize),
-            ("initWithContentsOfFile:", nsimage_init_ret as *const () as usize),
-            ("initWithContentsOfURL:", nsimage_init_ret as *const () as usize),
+            (
+                "initWithContentsOfFile:",
+                nsimage_init_ret as *const () as usize,
+            ),
+            (
+                "initWithContentsOfURL:",
+                nsimage_init_ret as *const () as usize,
+            ),
             ("size", nsimage_size as *const () as usize),
             ("setSize:", nsimage_set_size as *const () as usize),
             ("setTemplate:", ns_noop_bool_arg as *const () as usize),
@@ -1016,7 +1022,10 @@ extern "C" fn ns_noop_bool_arg(_this: Id, _cmd: Sel, _val: bool) {}
         ],
         &[
             ("imageNamed:", nsimage_alloc_ret as *const () as usize),
-            ("imageWithSystemSymbolName:accessibilityDescription:", nsimage_alloc_ret as *const () as usize),
+            (
+                "imageWithSystemSymbolName:accessibilityDescription:",
+                nsimage_alloc_ret as *const () as usize,
+            ),
         ],
     );
     register_native_class(
@@ -1054,7 +1063,10 @@ extern "C" fn ns_noop_bool_arg(_this: Id, _cmd: Sel, _val: bool) {}
         Some("NSObject"),
         obj_sz,
         &[
-            ("statusItemWithLength:", nsstatusbar_item as *const () as usize),
+            (
+                "statusItemWithLength:",
+                nsstatusbar_item as *const () as usize,
+            ),
             ("removeStatusItem:", objc_noop_void as *const () as usize),
         ],
         &[("systemStatusBar", nsstatusbar_system as *const () as usize)],
@@ -1082,8 +1094,14 @@ extern "C" fn ns_noop_bool_arg(_this: Id, _cmd: Sel, _val: bool) {}
             Some("NSObject"),
             obj_sz,
             &[
-                ("initWithFrame:", nstextview_init_with_frame as *const () as usize),
-                ("initWithClient:", nstextinput_init_with_client as *const () as usize),
+                (
+                    "initWithFrame:",
+                    nstextview_init_with_frame as *const () as usize,
+                ),
+                (
+                    "initWithClient:",
+                    nstextinput_init_with_client as *const () as usize,
+                ),
                 ("setClipsToBounds:", ns_noop_bool_arg as *const () as usize),
                 ("setNeedsDisplay:", objc_noop_void as *const () as usize),
                 ("setBackgroundColor:", objc_noop_void as *const () as usize),
@@ -1098,7 +1116,10 @@ extern "C" fn ns_noop_bool_arg(_this: Id, _cmd: Sel, _val: bool) {}
         obj_sz,
         &[
             ("status", nsevent_zero_usize as *const () as usize),
-            ("registerAndReturnError:", objc_ret_false as *const () as usize),
+            (
+                "registerAndReturnError:",
+                objc_ret_false as *const () as usize,
+            ),
             (
                 "unregisterAndReturnError:",
                 objc_ret_false as *const () as usize,

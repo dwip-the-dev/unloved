@@ -307,7 +307,6 @@ pub extern "C" fn swift_is_os_version_at_least(
 /// `Hasher(_seed:)` returns its result through `r13` (indirect result) with the
 /// seed in `rdi`; `_combine` receives the value in `rdi`; `finalize` returns
 /// the hash in `rax`.
-
 pub extern "C" fn swift_hasher_init_seed_impl(seed: isize, out: *mut u64) {
     if !out.is_null() && (out as usize) >= 0x10000 && (out as usize & 7) == 0 {
         unsafe { *out = 0xcbf2_9ce4_8422_2325u64 ^ (seed as u64) };
@@ -585,7 +584,7 @@ extern "C" fn swift_bridge_any_object_to_any_impl(out_any: *mut usize, object: *
     let md = if let Some(real_md) = crate::abi::lookup_swift_value_type(addr) {
         let _ = crate::abi::swift_retain(object);
         real_md
-    } else if addr >= 0x0000_0001_0000_0000 && addr < 0x0000_8000_0000_0000 && (addr & 7) == 0 {
+    } else if (0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&addr) && (addr & 7) == 0 {
         let _ = unloved_objc::objc_retain(object.cast());
         crate::abi::ensure_safe_objc_any_metadata(
             unloved_objc::object_get_class(object.cast()).cast(),
@@ -609,7 +608,9 @@ pub extern "C" fn swift_bridge_anything_to_objc(
         return ptr::null_mut();
     }
     let meta_addr = meta as usize;
-    let kind = if meta_addr >= 0x0000_0001_0000_0000 && meta_addr < 0x0000_8000_0000_0000 && (meta_addr & 7) == 0 {
+    let kind = if (0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&meta_addr)
+        && (meta_addr & 7) == 0
+    {
         unsafe { *meta.cast::<usize>() }
     } else {
         0
@@ -648,9 +649,7 @@ pub extern "C" fn swift_bridge_anything_to_objc(
     }
     if kind == crate::abi::METADATA_KIND_STRUCT && meta_addr >= 0x0000_0001_0000_0000 {
         if let Some(vwt) = unsafe { crate::abi::metadata_vwt(meta) } {
-            if (vwt.flags & crate::abi::VWF_IS_NON_INLINE) != 0
-                && vwt.size > 0
-                && vwt.size <= 4096
+            if (vwt.flags & crate::abi::VWF_IS_NON_INLINE) != 0 && vwt.size > 0 && vwt.size <= 4096
             {
                 let align_mask = (vwt.flags & crate::abi::VWF_ALIGNMENT_MASK) as usize;
                 let offset = (16 + align_mask) & !align_mask;
@@ -671,7 +670,7 @@ pub extern "C" fn swift_bridge_anything_to_objc(
             .cast_mut()
             .cast();
     }
-    if word0 >= 0x0000_0001_0000_0000 && word0 < 0x0000_8000_0000_0000 && (word0 & 7) == 0 {
+    if (0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&word0) && (word0 & 7) == 0 {
         let hdr = unsafe { *(word0 as *const usize) };
         if hdr == crate::overlays::MD_DICTIONARY.metadata_ptr() as usize {
             return swift_dict_bridge_to_objc(word0 as *const c_void);
@@ -727,7 +726,7 @@ pub extern "C" fn swift_bridge_anything_to_objc(
             .cast_mut()
             .cast();
     }
-    if word0 >= 0x0000_0001_0000_0000 && word0 < 0x0000_8000_0000_0000 && (word0 & 7) == 0 {
+    if (0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&word0) && (word0 & 7) == 0 {
         let hdr = unsafe { *(word0 as *const usize) };
         if unsafe { unloved_corefoundation::cf_payload_ref(word0 as *const c_void) }.is_none()
             && !unloved_objc::is_registered_class(hdr as *const unloved_objc::ObjcClass)
@@ -768,7 +767,7 @@ pub(crate) extern "C" fn swift_dict_bridge_from_objc(dict: Id) -> *mut c_void {
     }
     let bucket_count = 1usize << scale;
     let mask = bucket_count - 1;
-    let bitset_words = (bucket_count + 63) / 64;
+    let bitset_words = bucket_count.div_ceil(64);
     let header_bytes = 0x40 + bitset_words * 8;
     let keys_offset = (header_bytes + 15) & !15;
     let vals_offset = keys_offset + bucket_count * 16;
@@ -806,9 +805,8 @@ pub(crate) extern "C" fn swift_dict_bridge_from_objc(dict: Id) -> *mut c_void {
                 if (*bitset_ptr.add(w_idx) & bit) == 0 {
                     *bitset_ptr.add(w_idx) |= bit;
                     ptr::write(keys_ptr.add(bucket), ss);
-                    let is_ptr = v >= 0x0000_0001_0000_0000
-                        && v < 0x0000_8000_0000_0000
-                        && (v & 7) == 0;
+                    let is_ptr =
+                        (0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&v) && (v & 7) == 0;
                     let md = if is_ptr {
                         let _ = unloved_objc::objc_retain(v as Id);
                         crate::abi::ensure_safe_objc_any_metadata(
@@ -858,7 +856,7 @@ extern "C" fn swift_dict_bridge_to_objc(dict: *const c_void) -> Id {
         return unloved_objc::objc_retain(dict.cast_mut().cast());
     }
     let addr = dict as usize;
-    if addr < 0x0000_0001_0000_0000 || addr >= 0x0000_8000_0000_0000 || (addr & 7) != 0 {
+    if !(0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&addr) || (addr & 7) != 0 {
         return out.cast();
     }
     let base = dict.cast::<u8>();
@@ -883,7 +881,7 @@ extern "C" fn swift_dict_bridge_to_objc(dict: *const c_void) -> Id {
     let keys_ptr = raw_keys as *const SwiftString;
     let vals_ptr = raw_vals as *const [usize; 4];
     let bitset_ptr = unsafe { base.add(0x40).cast::<u64>() };
-    let bitset_words = (bucket_count + 63) / 64;
+    let bitset_words = bucket_count.div_ceil(64);
     for w_idx in 0..bitset_words {
         let mut word = unsafe { *bitset_ptr.add(w_idx) };
         while word != 0 {
@@ -900,8 +898,7 @@ extern "C" fn swift_dict_bridge_to_objc(dict: *const c_void) -> Id {
             let val_md = unsafe { (*val_slot)[3] };
             let val_objc = if val_md == 0 {
                 let raw_v = unsafe { (*val_slot)[0] };
-                if raw_v >= 0x0000_0001_0000_0000
-                    && raw_v < 0x0000_8000_0000_0000
+                if (0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&raw_v)
                     && (raw_v & 7) == 0
                 {
                     unloved_objc::objc_retain(raw_v as Id)
@@ -912,7 +909,11 @@ extern "C" fn swift_dict_bridge_to_objc(dict: *const c_void) -> Id {
                 swift_bridge_anything_to_objc(val_slot.cast(), val_md as *const c_void)
             };
             if !cf_key.is_null() && !val_objc.is_null() {
-                unloved_corefoundation::cf_dictionary_set_value(out, cf_key.cast(), val_objc.cast());
+                unloved_corefoundation::cf_dictionary_set_value(
+                    out,
+                    cf_key.cast(),
+                    val_objc.cast(),
+                );
             }
         }
     }

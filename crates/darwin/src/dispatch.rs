@@ -262,7 +262,8 @@ pub unsafe extern "C" fn darwin_block_object_assign(
                 }
                 return;
             }
-            let size = (unsafe { (*src_byref).size } as usize).max(std::mem::size_of::<BlockByref>());
+            let size =
+                (unsafe { (*src_byref).size } as usize).max(std::mem::size_of::<BlockByref>());
             let copy = unsafe { libc::malloc(size) }.cast::<BlockByref>();
             if copy.is_null() {
                 unsafe { *slot = ptr::null_mut() };
@@ -340,7 +341,8 @@ pub unsafe extern "C" fn darwin_block_object_dispose(obj: *const c_void, flags: 
                     if ((*target).flags & BLOCK_BYREF_HAS_COPY_DISPOSE) != 0
                         && ((*target).size as usize) >= std::mem::size_of::<BlockByrefCopyDispose>()
                     {
-                        if let Some(destroy) = (*target.cast::<BlockByrefCopyDispose>()).byref_destroy
+                        if let Some(destroy) =
+                            (*target.cast::<BlockByrefCopyDispose>()).byref_destroy
                         {
                             destroy(target.cast());
                         }

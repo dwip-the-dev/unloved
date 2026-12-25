@@ -656,15 +656,15 @@ pub fn resolve_math_and_runtime_symbol(normalized: &str) -> Option<usize> {
         | "cosl" | "tanhf" | "ceill" | "floorl" | "roundl" | "llround" | "llroundf" | "truncl"
         | "rintl" | "expl" | "exp2l" | "logl" | "log2l" | "log10l" | "nearbyintl" | "erff"
         | "ilogbf" | "fmal" | "fmodl" | "asprintf" | "vasprintf" | "vfprintf" | "vsnprintf"
-        | "sscanf" | "fclose" | "fseek" | "fseeko" | "ftell" | "ftello" | "getc"
-        | "getline" | "ungetc" | "getwc" | "ungetwc" | "flockfile" | "funlockfile" | "putc"
-        | "rewind" | "memchr" | "nanosleep" | "sysconf" | "strtod" | "strtof"
-        | "strtold" | "strtoll" | "strtoull" | "strcoll_l" | "strxfrm_l" | "strftime_l" | "newlocale"
-        | "setlocale" | "uselocale" | "wcscoll_l" | "wcsxfrm_l" | "wcslen"
-        | "wcstod" | "wcstof" | "wcstol" | "wcstold" | "wcstoll" | "wcstoul" | "wcstoull"
-        | "wmemchr" | "wmemcmp" | "wmemcpy" | "wmemmove" | "wmemset" | "swprintf" | "catopen"
-        | "catgets" | "catclose" | "dlerror" | "backtrace" | "sigaction" | "signal"
-        | "sigaltstack" | "waitpid" | "posix_spawn" | "vsyslog" | "environ" | "__progname" => {
+        | "sscanf" | "fclose" | "fseek" | "fseeko" | "ftell" | "ftello" | "getc" | "getline"
+        | "ungetc" | "getwc" | "ungetwc" | "flockfile" | "funlockfile" | "putc" | "rewind"
+        | "memchr" | "nanosleep" | "sysconf" | "strtod" | "strtof" | "strtold" | "strtoll"
+        | "strtoull" | "strcoll_l" | "strxfrm_l" | "strftime_l" | "newlocale" | "setlocale"
+        | "uselocale" | "wcscoll_l" | "wcsxfrm_l" | "wcslen" | "wcstod" | "wcstof" | "wcstol"
+        | "wcstold" | "wcstoll" | "wcstoul" | "wcstoull" | "wmemchr" | "wmemcmp" | "wmemcpy"
+        | "wmemmove" | "wmemset" | "swprintf" | "catopen" | "catgets" | "catclose" | "dlerror"
+        | "backtrace" | "sigaction" | "signal" | "sigaltstack" | "waitpid" | "posix_spawn"
+        | "vsyslog" | "environ" | "__progname" => {
             return host_rtld_sym(normalized);
         }
         "strerror_r" => darwin_strerror_r as *const () as usize,
@@ -996,7 +996,11 @@ fn c_locale() -> libc::locale_t {
 
 #[inline]
 fn resolve_locale(loc: libc::locale_t) -> libc::locale_t {
-    if loc.is_null() { c_locale() } else { loc }
+    if loc.is_null() {
+        c_locale()
+    } else {
+        loc
+    }
 }
 
 /// # Safety

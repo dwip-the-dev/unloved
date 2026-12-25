@@ -7,13 +7,15 @@ use std::sync::Mutex;
 
 use unloved_objc::{register_native_class, Id, ObjcObject, Sel};
 
-use crate::image::{
-    Image, PresentedFrame, PIXEL_FORMAT_BGRA8_UNORM,
+use crate::image::{Image, PresentedFrame, PIXEL_FORMAT_BGRA8_UNORM};
+use crate::resources::{
+    buffer_bytes, create_texture, set_buffer_bytes as store_buffer_bytes, TextureState, TEXTURES,
 };
-use crate::resources::{buffer_bytes, create_texture, set_buffer_bytes as store_buffer_bytes, TextureState, TEXTURES};
 use crate::store::Store;
 use crate::types::{CGRect, CGSize};
-use crate::{alloc_instance_of, cfstring_ref, cfstring_to_string, mtl_create_system_default_device};
+use crate::{
+    alloc_instance_of, cfstring_ref, cfstring_to_string, mtl_create_system_default_device,
+};
 
 pub use crate::image::PresentedFrame as Frame;
 
@@ -131,7 +133,9 @@ pub fn present_drawable(drawable: Id) {
     let Some(state) = DRAWABLES.with(drawable, Clone::clone) else {
         return;
     };
-    if let Some(frame) = TEXTURES.with(state.texture as Id, |t| PresentedFrame::from_image(&t.image)) {
+    if let Some(frame) = TEXTURES.with(state.texture as Id, |t| {
+        PresentedFrame::from_image(&t.image)
+    }) {
         static LOGGED_PRESENT: AtomicBool = AtomicBool::new(false);
         if !LOGGED_PRESENT.swap(true, Ordering::Relaxed) {
             tracing::info!(
@@ -188,8 +192,10 @@ fn layer_defaults(this: Id) -> LayerState {
 
 extern "C" fn layer_class_layer(cls: Id, _cmd: Sel) -> Id {
     let layer = unloved_objc::objc_alloc_instance(cls.cast());
-    let mut state = LayerState::default();
-    state.device = mtl_create_system_default_device() as usize;
+    let state = LayerState {
+        device: mtl_create_system_default_device() as usize,
+        ..LayerState::default()
+    };
     LAYERS.insert(layer, state);
     layer
 }
@@ -200,8 +206,10 @@ extern "C" fn layer_new(cls: Id, _cmd: Sel) -> Id {
 
 extern "C" fn layer_init(this: Id, _cmd: Sel) -> Id {
     if !LAYERS.contains(this) {
-        let mut state = LayerState::default();
-        state.device = mtl_create_system_default_device() as usize;
+        let state = LayerState {
+            device: mtl_create_system_default_device() as usize,
+            ..LayerState::default()
+        };
         LAYERS.insert(this, state);
     }
     this
@@ -235,7 +243,11 @@ extern "C" fn layer_contents_scale(this: Id, _cmd: Sel) -> f64 {
 extern "C" fn layer_set_contents_scale(this: Id, _cmd: Sel, scale: f64) {
     let _ = layer_defaults(this);
     LAYERS.with_or_default(this, |l| {
-        l.contents_scale = if scale.is_finite() && scale > 0.0 { scale } else { 1.0 };
+        l.contents_scale = if scale.is_finite() && scale > 0.0 {
+            scale
+        } else {
+            1.0
+        };
     });
 }
 extern "C" fn layer_bounds(this: Id, _cmd: Sel) -> CGRect {
@@ -359,10 +371,14 @@ extern "C" fn layer_next_drawable(this: Id, _cmd: Sel) -> Id {
 // ---- CAMetalDrawable methods ----
 
 extern "C" fn drawable_texture(this: Id, _cmd: Sel) -> Id {
-    DRAWABLES.with(this, |d| d.texture as Id).unwrap_or(ptr::null_mut())
+    DRAWABLES
+        .with(this, |d| d.texture as Id)
+        .unwrap_or(ptr::null_mut())
 }
 extern "C" fn drawable_layer(this: Id, _cmd: Sel) -> Id {
-    DRAWABLES.with(this, |d| d.layer as Id).unwrap_or(ptr::null_mut())
+    DRAWABLES
+        .with(this, |d| d.layer as Id)
+        .unwrap_or(ptr::null_mut())
 }
 extern "C" fn drawable_id(this: Id, _cmd: Sel) -> u64 {
     u64::from(DRAWABLES.with(this, |d| d.drawable_id).unwrap_or(0))
@@ -383,17 +399,32 @@ pub(crate) fn register_layer_classes() {
             ("device", layer_device as *const () as usize),
             ("setDevice:", layer_set_device as *const () as usize),
             ("pixelFormat", layer_pixel_format as *const () as usize),
-            ("setPixelFormat:", layer_set_pixel_format as *const () as usize),
+            (
+                "setPixelFormat:",
+                layer_set_pixel_format as *const () as usize,
+            ),
             ("drawableSize", layer_drawable_size as *const () as usize),
-            ("setDrawableSize:", layer_set_drawable_size as *const () as usize),
+            (
+                "setDrawableSize:",
+                layer_set_drawable_size as *const () as usize,
+            ),
             ("contentsScale", layer_contents_scale as *const () as usize),
-            ("setContentsScale:", layer_set_contents_scale as *const () as usize),
+            (
+                "setContentsScale:",
+                layer_set_contents_scale as *const () as usize,
+            ),
             ("bounds", layer_bounds as *const () as usize),
             ("setBounds:", layer_set_bounds as *const () as usize),
             ("frame", layer_frame as *const () as usize),
             ("setFrame:", layer_set_frame as *const () as usize),
-            ("framebufferOnly", layer_framebuffer_only as *const () as usize),
-            ("setFramebufferOnly:", layer_set_framebuffer_only as *const () as usize),
+            (
+                "framebufferOnly",
+                layer_framebuffer_only as *const () as usize,
+            ),
+            (
+                "setFramebufferOnly:",
+                layer_set_framebuffer_only as *const () as usize,
+            ),
             (
                 "maximumDrawableCount",
                 layer_maximum_drawables as *const () as usize,
@@ -459,7 +490,10 @@ pub(crate) fn register_layer_classes() {
                 "setRasterizationScale:",
                 layer_noop_float as *const () as usize,
             ),
-            ("setValidatesDrawables:", layer_noop_bool as *const () as usize),
+            (
+                "setValidatesDrawables:",
+                layer_noop_bool as *const () as usize,
+            ),
             ("removeFromSuperlayer", layer_noop as *const () as usize),
         ],
         &[
@@ -502,7 +536,14 @@ mod tests {
         size = layer_drawable_size(layer, ptr::null_mut());
         assert_eq!((size.width, size.height), (400.0, 200.0));
         // Explicit drawableSize wins over bounds * scale.
-        layer_set_drawable_size(layer, ptr::null_mut(), CGSize { width: 64.0, height: 32.0 });
+        layer_set_drawable_size(
+            layer,
+            ptr::null_mut(),
+            CGSize {
+                width: 64.0,
+                height: 32.0,
+            },
+        );
         size = layer_drawable_size(layer, ptr::null_mut());
         assert_eq!((size.width, size.height), (64.0, 32.0));
     }
@@ -514,7 +555,10 @@ mod tests {
         LAYERS.insert(
             layer,
             LayerState {
-                drawable_size: Some(CGSize { width: 32.0, height: 16.0 }),
+                drawable_size: Some(CGSize {
+                    width: 32.0,
+                    height: 16.0,
+                }),
                 ..LayerState::default()
             },
         );
@@ -523,7 +567,9 @@ mod tests {
         assert_eq!(TEXTURES.with(texture, |t| t.image.width), Some(32));
         assert_eq!(TEXTURES.with(texture, |t| t.image.height), Some(16));
         // Presenting publishes the texture contents as the latest frame.
-        TEXTURES.with_mut(texture, |t| std::sync::Arc::make_mut(&mut t.image).clear([1, 2, 3, 255]));
+        TEXTURES.with_mut(texture, |t| {
+            std::sync::Arc::make_mut(&mut t.image).clear([1, 2, 3, 255])
+        });
         drawable_present(drawable, ptr::null_mut());
         let frame = take_presented_frame().expect("frame published");
         assert_eq!((frame.width, frame.height), (32, 16));

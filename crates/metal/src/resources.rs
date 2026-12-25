@@ -78,7 +78,9 @@ extern "C" fn texture_depth(_this: Id, _cmd: Sel) -> usize {
     1
 }
 extern "C" fn texture_pixel_format(this: Id, _cmd: Sel) -> usize {
-    TEXTURES.with(this, |t| t.image.pixel_format).unwrap_or(PIXEL_FORMAT_RGBA8_UNORM)
+    TEXTURES
+        .with(this, |t| t.image.pixel_format)
+        .unwrap_or(PIXEL_FORMAT_RGBA8_UNORM)
 }
 extern "C" fn texture_mipmap_count(this: Id, _cmd: Sel) -> usize {
     TEXTURES.with(this, |t| t.mipmap_levels).unwrap_or(1)
@@ -103,8 +105,8 @@ extern "C" fn texture_label(this: Id, _cmd: Sel) -> Id {
         .unwrap_or(ptr::null_mut())
 }
 extern "C" fn texture_set_label(this: Id, _cmd: Sel, label: Id) {
-    let text = unloved_corefoundation::cfstring_to_rust(label.cast_const().cast())
-        .unwrap_or_default();
+    let text =
+        unloved_corefoundation::cfstring_to_rust(label.cast_const().cast()).unwrap_or_default();
     TEXTURES.with_or_default(this, |t| t.label = text);
 }
 
@@ -133,8 +135,14 @@ extern "C" fn texture_replace_region(
     let height = region.size.height.min(4096);
     let _ = bpp;
     TEXTURES.with_or_default(this, |t| {
-        Arc::make_mut(&mut t.image)
-            .replace_region(region.origin.x, region.origin.y, width, height, src, bytes_per_row);
+        Arc::make_mut(&mut t.image).replace_region(
+            region.origin.x,
+            region.origin.y,
+            width,
+            height,
+            src,
+            bytes_per_row,
+        );
     });
 }
 
@@ -169,8 +177,14 @@ extern "C" fn texture_get_bytes(
     // `bytes_per_row * height` writable bytes.
     let dst = unsafe { std::slice::from_raw_parts_mut(bytes.cast::<u8>(), total) };
     TEXTURES.with_or_default(this, |t| {
-        t.image
-            .get_region(region.origin.x, region.origin.y, region.size.width, region.size.height, dst, bytes_per_row);
+        t.image.get_region(
+            region.origin.x,
+            region.origin.y,
+            region.size.width,
+            region.size.height,
+            dst,
+            bytes_per_row,
+        );
     });
 }
 
@@ -185,11 +199,7 @@ extern "C" fn texture_get_bytes_ex(
     texture_get_bytes(this, ptr::null_mut(), bytes, bytes_per_row, region);
 }
 
-extern "C" fn texture_new_view(
-    this: Id,
-    _cmd: Sel,
-    pixel_format: usize,
-) -> Id {
+extern "C" fn texture_new_view(this: Id, _cmd: Sel, pixel_format: usize) -> Id {
     let state = TEXTURES
         .with(this, |t| TextureState {
             image: Arc::new(Image {
@@ -215,8 +225,7 @@ extern "C" fn texture_noop(this: Id, _cmd: Sel) {
 // ---- MTLBuffer methods ----
 
 extern "C" fn buffer_contents(this: Id, _cmd: Sel) -> *mut c_void {
-    BUFFERS
-        .with_or_default(this, |b| b.bytes.as_mut_ptr().cast::<c_void>())
+    BUFFERS.with_or_default(this, |b| b.bytes.as_mut_ptr().cast::<c_void>())
 }
 
 extern "C" fn buffer_length(this: Id, _cmd: Sel) -> usize {
@@ -224,8 +233,8 @@ extern "C" fn buffer_length(this: Id, _cmd: Sel) -> usize {
 }
 
 extern "C" fn buffer_set_label(this: Id, _cmd: Sel, label: Id) {
-    let text = unloved_corefoundation::cfstring_to_rust(label.cast_const().cast())
-        .unwrap_or_default();
+    let text =
+        unloved_corefoundation::cfstring_to_rust(label.cast_const().cast()).unwrap_or_default();
     BUFFERS.with_or_default(this, |b| b.label = text);
 }
 
@@ -284,7 +293,10 @@ pub(crate) fn register_resource_classes() {
             ("height", texture_height as *const () as usize),
             ("depth", texture_depth as *const () as usize),
             ("pixelFormat", texture_pixel_format as *const () as usize),
-            ("mipmapLevelCount", texture_mipmap_count as *const () as usize),
+            (
+                "mipmapLevelCount",
+                texture_mipmap_count as *const () as usize,
+            ),
             ("sampleCount", texture_sample_count as *const () as usize),
             ("usage", texture_usage as *const () as usize),
             ("storageMode", texture_storage_mode as *const () as usize),
@@ -301,7 +313,10 @@ pub(crate) fn register_resource_classes() {
                 "replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:",
                 texture_replace_region_slice as *const () as usize,
             ),
-            ("getBytes:bytesPerRow:region:", texture_get_bytes as *const () as usize),
+            (
+                "getBytes:bytesPerRow:region:",
+                texture_get_bytes as *const () as usize,
+            ),
             (
                 "getBytes:bytesPerRow:fromRegion:mipmapLevel:",
                 texture_get_bytes_ex as *const () as usize,
@@ -328,11 +343,20 @@ pub(crate) fn register_resource_classes() {
             ("contents", buffer_contents as *const () as usize),
             ("length", buffer_length as *const () as usize),
             ("storageMode", buffer_storage_mode as *const () as usize),
-            ("remoteStorageBuffer", buffer_remote_storage as *const () as usize),
-            ("didModifyRange:", buffer_set_label_ignored as *const () as usize),
+            (
+                "remoteStorageBuffer",
+                buffer_remote_storage as *const () as usize,
+            ),
+            (
+                "didModifyRange:",
+                buffer_set_label_ignored as *const () as usize,
+            ),
             ("setLabel:", buffer_set_label as *const () as usize),
             ("label", buffer_label as *const () as usize),
-            ("addDebugMarker:range:", buffer_set_label_ignored as *const () as usize),
+            (
+                "addDebugMarker:range:",
+                buffer_set_label_ignored as *const () as usize,
+            ),
             ("removeAllDebugMarkers", texture_noop as *const () as usize),
         ],
         &[],
@@ -340,7 +364,6 @@ pub(crate) fn register_resource_classes() {
 }
 
 extern "C" fn buffer_set_label_ignored(_this: Id, _cmd: Sel, _a: usize, _b: usize) {}
-
 
 #[cfg(test)]
 mod tests {
@@ -350,8 +373,10 @@ mod tests {
     #[test]
     fn texture_round_trips_through_replace_and_get_bytes() {
         crate::ensure_metal_initialized();
-        let mut state = TextureState::default();
-        state.image = Arc::new(Image::new(4, 4, PIXEL_FORMAT_BGRA8_UNORM));
+        let state = TextureState {
+            image: Arc::new(Image::new(4, 4, PIXEL_FORMAT_BGRA8_UNORM)),
+            ..TextureState::default()
+        };
         let tex = create_texture(state);
         let src: Vec<u8> = (0..64).collect();
         texture_replace_region(
@@ -363,10 +388,19 @@ mod tests {
             16,
         );
         let mut out = vec![0u8; 64];
-        texture_get_bytes(tex, ptr::null_mut(), out.as_mut_ptr().cast(), 16, MTLRegion::new(0, 0, 4, 4));
+        texture_get_bytes(
+            tex,
+            ptr::null_mut(),
+            out.as_mut_ptr().cast(),
+            16,
+            MTLRegion::new(0, 0, 4, 4),
+        );
         assert_eq!(out, src);
         assert_eq!(texture_width(tex, ptr::null_mut()), 4);
-        assert_eq!(texture_pixel_format(tex, ptr::null_mut()), PIXEL_FORMAT_BGRA8_UNORM);
+        assert_eq!(
+            texture_pixel_format(tex, ptr::null_mut()),
+            PIXEL_FORMAT_BGRA8_UNORM
+        );
     }
 
     #[test]

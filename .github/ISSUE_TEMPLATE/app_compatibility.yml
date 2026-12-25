@@ -1,0 +1,42 @@
+name: App Compatibility Report
+description: Report how a specific macOS `.app` or `.dmg` behaves under Unloved.
+title: "[Compat]: "
+labels: ["compatibility"]
+body:
+  - type: input
+    id: app
+    attributes:
+      label: Application name & version
+      placeholder: "e.g., LocalSend 1.19.1"
+    validations:
+      required: true
+  - type: dropdown
+    id: source
+    attributes:
+      label: Package format
+      options:
+        - ".app bundle"
+        - ".dmg (UDIF)"
+        - "Standalone Mach-O binary"
+    validations:
+      required: true
+  - type: dropdown
+    id: status
+    attributes:
+      label: Observed status
+      options:
+        - Unsupported
+        - Partially working
+        - Launches
+        - Functional
+        - Fully tested
+    validations:
+      required: true
+  - type: textarea
+    id: details
+    attributes:
+      label: Inspection / compatibility output & runtime notes
+      description: Paste relevant output from `unloved compatibility <target>` or runtime logs.
+      render: text
+    validations:
+      required: true

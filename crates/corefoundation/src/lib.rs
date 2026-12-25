@@ -100,10 +100,7 @@ pub static K_CF_TYPE_DICTIONARY_VALUE_CALLBACKS: [usize; 5] = [0; 5];
 pub static K_CF_TYPE_SET_CALLBACKS: [usize; 5] = [0; 5];
 static K_CF_NULL_OBJ: OnceLock<usize> = OnceLock::new();
 
-extern "C" fn nsnull_null(
-    _cls: unloved_objc::Id,
-    _cmd: unloved_objc::Sel,
-) -> unloved_objc::Id {
+extern "C" fn nsnull_null(_cls: unloved_objc::Id, _cmd: unloved_objc::Sel) -> unloved_objc::Id {
     cf_null_singleton() as unloved_objc::Id
 }
 
@@ -219,7 +216,7 @@ fn alloc_cf(isa: usize, type_id: CFTypeID, payload: CfPayload) -> CFTypeRef {
 #[inline]
 fn is_constant_cfstring(obj: CFTypeRef) -> bool {
     let addr = obj as usize;
-    if addr < 0x10000 || addr >= 0x0000_8000_0000_0000 || (addr & 7) != 0 {
+    if !(0x10000..0x0000_8000_0000_0000).contains(&addr) || (addr & 7) != 0 {
         return false;
     }
     if runloop::is_runloop_handle(obj) {
@@ -1313,7 +1310,11 @@ pub extern "C" fn cf_bundle_get_identifier(bundle: CFBundleRef) -> CFStringRef {
         return cfstring_from_str("org.localsend.localsendApp");
     };
     let plist = p.join("Contents/Info.plist");
-    let plist = if plist.exists() { plist } else { p.join("Info.plist") };
+    let plist = if plist.exists() {
+        plist
+    } else {
+        p.join("Info.plist")
+    };
     if let Ok(xml) = std::fs::read_to_string(plist) {
         if let Some(pos) = xml.find("<key>CFBundleIdentifier</key>") {
             let rest = &xml[pos..];
@@ -1323,7 +1324,11 @@ pub extern "C" fn cf_bundle_get_identifier(bundle: CFBundleRef) -> CFStringRef {
             }
         }
     }
-    cfstring_from_str(p.file_name().and_then(|n| n.to_str()).unwrap_or("org.localsend.localsendApp"))
+    cfstring_from_str(
+        p.file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("org.localsend.localsendApp"),
+    )
 }
 
 pub extern "C" fn cf_bundle_get_info_dictionary(_bundle: CFBundleRef) -> CFDictionaryRef {

@@ -1,0 +1,19 @@
+name: Feature Request
+description: Propose a new compatibility subsystem, DMG codec, CLI option, or enhancement.
+title: "[Feature]: "
+labels: ["enhancement"]
+body:
+  - type: textarea
+    id: problem
+    attributes:
+      label: Problem or motivation
+      description: What real macOS application or workflow needs this?
+    validations:
+      required: true
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed solution
+      description: Describe the expected behavior and which crate(s) it belongs in.
+    validations:
+      required: true

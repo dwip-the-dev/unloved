@@ -1658,7 +1658,8 @@ mod tests {
 
 // ---- Guest Mach-O dlopen/dlsym hooks ----
 
-fn guest_dl_handle_registry() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, usize>> {
+fn guest_dl_handle_registry() -> &'static std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>
+{
     static REG: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<PathBuf, usize>>> =
         std::sync::OnceLock::new();
     REG.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
@@ -1749,7 +1750,14 @@ extern "C" fn guest_macho_dlopen(
         .map(|ptr| ptr as usize)
         .unwrap_or(base);
     let _ = mapped.finalize_protections();
-    register_guest_dyld_image(header, mapped.slide() as isize, base, end, raw.as_ref(), false);
+    register_guest_dyld_image(
+        header,
+        mapped.slide() as isize,
+        base,
+        end,
+        raw.as_ref(),
+        false,
+    );
     for (name, target) in &exports {
         if let ExportTarget::Address {
             offset,
@@ -1771,8 +1779,7 @@ extern "C" fn guest_macho_dlopen(
         link_summary.rebased_pointers,
         link_summary.bound_symbols
     );
-    static NEXT_HANDLE_ID: std::sync::atomic::AtomicUsize =
-        std::sync::atomic::AtomicUsize::new(1);
+    static NEXT_HANDLE_ID: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(1);
     let handle =
         0x0000_d200_0000_0000 | NEXT_HANDLE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     guest_dl_handle_registry()
@@ -1827,7 +1834,8 @@ pub fn install_guest_dl_hooks() {
         ];
         for c in candidates {
             if c.exists() {
-                let cstr = std::ffi::CString::new(c.to_string_lossy().as_bytes()).unwrap_or_default();
+                let cstr =
+                    std::ffi::CString::new(c.to_string_lossy().as_bytes()).unwrap_or_default();
                 guest_macho_dlopen(cstr.as_ptr(), 0);
                 break;
             }

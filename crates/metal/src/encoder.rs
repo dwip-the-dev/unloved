@@ -11,19 +11,17 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use unloved_objc::{register_native_class, Id, ObjcObject, Sel};
 
+use crate::alloc_instance_of;
 use crate::descriptors::{snapshot_pass, PassSnapshot};
 use crate::image::Image;
 use crate::pipeline::{FragmentKind, PipelineState, PIPELINES};
 use crate::raster::{
-    fill_primitives, fill_shaded_triangle, fill_solid_rect, full_viewport, ndc_to_pixel,
-    BlendMode, RRectClip, ShaderVertex, TextureMode,
+    fill_primitives, fill_shaded_triangle, fill_solid_rect, full_viewport, ndc_to_pixel, BlendMode,
+    RRectClip, ShaderVertex, TextureMode,
 };
 use crate::resources::{buffer_bytes, BUFFERS, TEXTURES};
 use crate::store::Store;
-use crate::types::{
-    load_action, primitive_type, MTLScissorRect, MTLViewport,
-};
-use crate::alloc_instance_of;
+use crate::types::{load_action, primitive_type, MTLScissorRect, MTLViewport};
 
 #[derive(Clone, Debug, Default)]
 #[allow(dead_code)]
@@ -173,18 +171,27 @@ fn clear_targets(pass: &PassSnapshot) {
     for &(texture, level, action, _store, clear) in &pass.color {
         if level == 0 && action == load_action::CLEAR {
             let rgba = clear.to_rgba8();
-            TEXTURES.with_mut(texture as Id, |t| std::sync::Arc::make_mut(&mut t.image).clear(rgba));
+            TEXTURES.with_mut(texture as Id, |t| {
+                std::sync::Arc::make_mut(&mut t.image).clear(rgba)
+            });
         }
     }
 }
 
-fn fetch_vertex_points(draw: &DrawRecord, stride: usize, target_w: usize, target_h: usize) -> Vec<(f64, f64)> {
+fn fetch_vertex_points(
+    draw: &DrawRecord,
+    stride: usize,
+    target_w: usize,
+    target_h: usize,
+) -> Vec<(f64, f64)> {
     // Resolve the vertex byte source: inline `setVertexBytes` at index 0
     // takes precedence over a bound buffer.
     let (bytes, base_offset) = {
         if let Some((_, inline)) = draw.vertex_inline.iter().find(|(idx, _)| *idx == 0) {
             (Some(inline.clone()), 0usize)
-        } else if let Some(&(_, buffer, offset)) = draw.vertex_buffers.iter().find(|(idx, _, _)| *idx == 0) {
+        } else if let Some(&(_, buffer, offset)) =
+            draw.vertex_buffers.iter().find(|(idx, _, _)| *idx == 0)
+        {
             (buffer_bytes(buffer as Id), offset)
         } else {
             (None, 0)
@@ -200,7 +207,8 @@ fn fetch_vertex_points(draw: &DrawRecord, stride: usize, target_w: usize, target
         if base + 8 > bytes.len() {
             return None;
         }
-        let xy: [f32; 2] = unsafe { ptr::read_unaligned(bytes.as_ptr().add(base).cast::<[f32; 2]>()) };
+        let xy: [f32; 2] =
+            unsafe { ptr::read_unaligned(bytes.as_ptr().add(base).cast::<[f32; 2]>()) };
         if xy[0].is_finite() && xy[1].is_finite() {
             Some((f64::from(xy[0]), f64::from(xy[1])))
         } else {
@@ -233,7 +241,7 @@ fn fetch_vertex_points(draw: &DrawRecord, stride: usize, target_w: usize, target
         indices.extend(draw.vertex_start..draw.vertex_start + draw.vertex_count);
     }
 
-    let viewport = draw.viewport.unwrap_or_else(|| MTLViewport {
+    let viewport = draw.viewport.unwrap_or(MTLViewport {
         origin_x: 0.0,
         origin_y: 0.0,
         width: target_w as f64,
@@ -435,7 +443,12 @@ fn read_attr_vec4(bytes: &[u8], off: usize, format: usize) -> Option<[f32; 4]> {
         // MTLVertexFormatUChar4
         46 => {
             let s = bytes.get(off..off + 4)?;
-            Some([f32::from(s[0]), f32::from(s[1]), f32::from(s[2]), f32::from(s[3])])
+            Some([
+                f32::from(s[0]),
+                f32::from(s[1]),
+                f32::from(s[2]),
+                f32::from(s[3]),
+            ])
         }
         // MTLVertexFormatUShort2
         13 => {
@@ -494,7 +507,12 @@ fn read_attr_vec4(bytes: &[u8], off: usize, format: usize) -> Option<[f32; 4]> {
         // MTLVertexFormatFloat
         28 => Some([read_f32_le(bytes, off)?, 0.0, 0.0, 1.0]),
         // MTLVertexFormatFloat2
-        29 => Some([read_f32_le(bytes, off)?, read_f32_le(bytes, off + 4)?, 0.0, 1.0]),
+        29 => Some([
+            read_f32_le(bytes, off)?,
+            read_f32_le(bytes, off + 4)?,
+            0.0,
+            1.0,
+        ]),
         // MTLVertexFormatFloat3
         30 => Some([
             read_f32_le(bytes, off)?,
@@ -515,7 +533,9 @@ fn read_attr_vec4(bytes: &[u8], off: usize, format: usize) -> Option<[f32; 4]> {
 
 fn read_f16_le(bytes: &[u8], off: usize) -> Option<f32> {
     let slice = bytes.get(off..off + 2)?;
-    Some(crate::image::f16_to_f32(u16::from_le_bytes([slice[0], slice[1]])))
+    Some(crate::image::f16_to_f32(u16::from_le_bytes([
+        slice[0], slice[1],
+    ])))
 }
 
 fn read_half4_le(bytes: &[u8], off: usize) -> Option<[f32; 4]> {
@@ -670,7 +690,7 @@ fn fetch_shader_vertices(
     } else {
         fragment_color(draw).map(|c| f32::from(c) / 255.0)
     };
-    let viewport = draw.viewport.unwrap_or_else(|| MTLViewport {
+    let viewport = draw.viewport.unwrap_or(MTLViewport {
         origin_x: 0.0,
         origin_y: 0.0,
         width: target_w as f64,
@@ -762,8 +782,8 @@ fn execute_draw(target: usize, draw: &DrawRecord) {
                 return;
             }
             let is_circle_edge = pipe.fragment_kind == FragmentKind::CircleEdge;
-            let frag_u0 = read_fragment_uniform_bytes(draw, 0)
-                .or_else(|| read_vertex_uniform_bytes(draw, 0));
+            let frag_u0 =
+                read_fragment_uniform_bytes(draw, 0).or_else(|| read_vertex_uniform_bytes(draw, 0));
             let tex_mode = match pipe.fragment_kind {
                 FragmentKind::AlphaMaskTexture => TextureMode::AlphaMask,
                 FragmentKind::ColorTexture => TextureMode::ColorDirect {
@@ -771,7 +791,10 @@ fn execute_draw(target: usize, draw: &DrawRecord) {
                 },
                 FragmentKind::ShadowTexture => TextureMode::Shadow {
                     use_lut: pipe.is_shadow_lut
-                        && pipe.vertex_attributes.get(2).is_some_and(|a| a.format == 30),
+                        && pipe
+                            .vertex_attributes
+                            .get(2)
+                            .is_some_and(|a| a.format == 30),
                 },
                 FragmentKind::ColorTextureBlend => {
                     let ucolor = pipe
@@ -798,7 +821,9 @@ fn execute_draw(target: usize, draw: &DrawRecord) {
             // samples a texture; stale bindings on `SolidVertexColor` draws
             // previously skipped the translucent premultiplied blend fallback.
             let src_img = if !matches!(tex_mode, TextureMode::None) && draw.fragment_texture != 0 {
-                TEXTURES.with(draw.fragment_texture as Id, |t| std::sync::Arc::clone(&t.image))
+                TEXTURES.with(draw.fragment_texture as Id, |t| {
+                    std::sync::Arc::clone(&t.image)
+                })
             } else {
                 None
             };
@@ -955,15 +980,30 @@ fn execute_draw(target: usize, draw: &DrawRecord) {
         return;
     }
     if draw.fragment_texture != 0 {
-        if let Some(src_img) = TEXTURES.with(draw.fragment_texture as Id, |t| std::sync::Arc::clone(&t.image)) {
+        if let Some(src_img) = TEXTURES.with(draw.fragment_texture as Id, |t| {
+            std::sync::Arc::clone(&t.image)
+        }) {
             TEXTURES.with_mut(target as Id, |t| {
-                draw_textured_bbox(std::sync::Arc::make_mut(&mut t.image), &src_img, &points, blend, draw.scissor);
+                draw_textured_bbox(
+                    std::sync::Arc::make_mut(&mut t.image),
+                    &src_img,
+                    &points,
+                    blend,
+                    draw.scissor,
+                );
             });
             return;
         }
     }
     TEXTURES.with_mut(target as Id, |t| {
-        fill_primitives(std::sync::Arc::make_mut(&mut t.image), draw.primitive, &points, color, blend, draw.scissor);
+        fill_primitives(
+            std::sync::Arc::make_mut(&mut t.image),
+            draw.primitive,
+            &points,
+            color,
+            blend,
+            draw.scissor,
+        );
     });
 }
 
@@ -976,7 +1016,8 @@ fn execute_blit(op: &BlitOp) {
             dst,
             dst_origin,
         } => {
-            let Some(source) = TEXTURES.with(*src as Id, |t| std::sync::Arc::clone(&t.image)) else {
+            let Some(source) = TEXTURES.with(*src as Id, |t| std::sync::Arc::clone(&t.image))
+            else {
                 return;
             };
             TEXTURES.with_mut(*dst as Id, |t| {
@@ -1021,7 +1062,8 @@ fn execute_blit(op: &BlitOp) {
             dst_offset,
             dst_bytes_per_row,
         } => {
-            let Some(source) = TEXTURES.with(*src as Id, |t| std::sync::Arc::clone(&t.image)) else {
+            let Some(source) = TEXTURES.with(*src as Id, |t| std::sync::Arc::clone(&t.image))
+            else {
                 return;
             };
             BUFFERS.with_mut(*dst as Id, |b| {
@@ -1083,7 +1125,11 @@ pub(crate) fn commit_command_buffer(cb: Id) {
         }
         s.committed = true;
         s.status = 2;
-        Some((s.commands.clone(), s.presented_drawables.clone(), s.completed_handlers.clone()))
+        Some((
+            s.commands.clone(),
+            s.presented_drawables.clone(),
+            s.completed_handlers.clone(),
+        ))
     }) else {
         return;
     };
@@ -1122,13 +1168,21 @@ pub(crate) fn commit_command_buffer(cb: Id) {
     // or clear-only surfaces.
     let mut updated_surfaces: Vec<usize> = Vec::new();
     for tex_id in touched_textures {
-        if let Some((surface, w, h, rgba)) = TEXTURES.with(tex_id as Id, |tex| {
-            if tex.iosurface != 0 {
-                Some((tex.iosurface, tex.image.width, tex.image.height, tex.image.rgba.clone()))
-            } else {
-                None
-            }
-        }).flatten() {
+        if let Some((surface, w, h, rgba)) = TEXTURES
+            .with(tex_id as Id, |tex| {
+                if tex.iosurface != 0 {
+                    Some((
+                        tex.iosurface,
+                        tex.image.width,
+                        tex.image.height,
+                        tex.image.rgba.clone(),
+                    ))
+                } else {
+                    None
+                }
+            })
+            .flatten()
+        {
             if !updated_surfaces.contains(&surface) {
                 crate::surface::write_image_to_surface(surface as Id, w, h, &rgba);
                 updated_surfaces.push(surface);
@@ -1370,25 +1424,45 @@ extern "C" fn enc_set_scissor(this: Id, _cmd: Sel, rect: MTLScissorRect) {
 extern "C" fn enc_set_vertex_buffer(this: Id, _cmd: Sel, buffer: Id, offset: usize, index: usize) {
     RENDER_ENCODERS.with_mut(this, |e| {
         e.current.vertex_buffers.retain(|&(i, _, _)| i != index);
-        e.current.vertex_buffers.push((index, buffer as usize, offset));
+        e.current
+            .vertex_buffers
+            .push((index, buffer as usize, offset));
     });
 }
 extern "C" fn enc_set_vertex_buffer_offset(this: Id, _cmd: Sel, offset: usize, index: usize) {
     RENDER_ENCODERS.with_mut(this, |e| {
-        if let Some(entry) = e.current.vertex_buffers.iter_mut().find(|(i, _, _)| *i == index) {
+        if let Some(entry) = e
+            .current
+            .vertex_buffers
+            .iter_mut()
+            .find(|(i, _, _)| *i == index)
+        {
             entry.2 = offset;
         }
     });
 }
-extern "C" fn enc_set_fragment_buffer(this: Id, _cmd: Sel, buffer: Id, offset: usize, index: usize) {
+extern "C" fn enc_set_fragment_buffer(
+    this: Id,
+    _cmd: Sel,
+    buffer: Id,
+    offset: usize,
+    index: usize,
+) {
     RENDER_ENCODERS.with_mut(this, |e| {
         e.current.fragment_buffers.retain(|&(i, _, _)| i != index);
-        e.current.fragment_buffers.push((index, buffer as usize, offset));
+        e.current
+            .fragment_buffers
+            .push((index, buffer as usize, offset));
     });
 }
 extern "C" fn enc_set_fragment_buffer_offset(this: Id, _cmd: Sel, offset: usize, index: usize) {
     RENDER_ENCODERS.with_mut(this, |e| {
-        if let Some(entry) = e.current.fragment_buffers.iter_mut().find(|(i, _, _)| *i == index) {
+        if let Some(entry) = e
+            .current
+            .fragment_buffers
+            .iter_mut()
+            .find(|(i, _, _)| *i == index)
+        {
             entry.2 = offset;
         }
     });
@@ -1411,7 +1485,9 @@ extern "C" fn enc_set_vertex_buffers(
         for i in 0..count {
             let index = range.location + i;
             e.current.vertex_buffers.retain(|&(idx, _, _)| idx != index);
-            e.current.vertex_buffers.push((index, bufs[i] as usize, offs[i]));
+            e.current
+                .vertex_buffers
+                .push((index, bufs[i] as usize, offs[i]));
         }
     });
 }
@@ -1432,8 +1508,12 @@ extern "C" fn enc_set_fragment_buffers(
     RENDER_ENCODERS.with_mut(this, |e| {
         for i in 0..count {
             let index = range.location + i;
-            e.current.fragment_buffers.retain(|&(idx, _, _)| idx != index);
-            e.current.fragment_buffers.push((index, bufs[i] as usize, offs[i]));
+            e.current
+                .fragment_buffers
+                .retain(|&(idx, _, _)| idx != index);
+            e.current
+                .fragment_buffers
+                .push((index, bufs[i] as usize, offs[i]));
         }
     });
 }
@@ -1472,12 +1552,7 @@ extern "C" fn enc_set_fragment_bytes(
 extern "C" fn enc_set_fragment_texture(this: Id, _cmd: Sel, texture: Id, _index: usize) {
     RENDER_ENCODERS.with_mut(this, |e| e.current.fragment_texture = texture as usize);
 }
-extern "C" fn enc_set_fragment_textures(
-    this: Id,
-    _cmd: Sel,
-    textures: *const Id,
-    range: NSRange,
-) {
+extern "C" fn enc_set_fragment_textures(this: Id, _cmd: Sel, textures: *const Id, range: NSRange) {
     if textures.is_null() || range.length == 0 {
         return;
     }
@@ -1651,13 +1726,14 @@ extern "C" fn blit_copy_texture_to_texture(
         return;
     };
     COMMAND_BUFFERS.with_mut(cb as Id, |s| {
-        s.commands.push(RecordedCommand::Blit(BlitOp::CopyTextureToTexture {
-            src: src as usize,
-            src_origin: (src_origin.x, src_origin.y),
-            size: (src_size.width, src_size.height),
-            dst: dst as usize,
-            dst_origin: (dst_origin.x, dst_origin.y),
-        }));
+        s.commands
+            .push(RecordedCommand::Blit(BlitOp::CopyTextureToTexture {
+                src: src as usize,
+                src_origin: (src_origin.x, src_origin.y),
+                size: (src_size.width, src_size.height),
+                dst: dst as usize,
+                dst_origin: (dst_origin.x, dst_origin.y),
+            }));
     });
 }
 extern "C" fn blit_copy_buffer_to_buffer(
@@ -1673,13 +1749,14 @@ extern "C" fn blit_copy_buffer_to_buffer(
         return;
     };
     COMMAND_BUFFERS.with_mut(cb as Id, |s| {
-        s.commands.push(RecordedCommand::Blit(BlitOp::CopyBufferToBuffer {
-            src: src as usize,
-            src_offset,
-            dst: dst as usize,
-            dst_offset,
-            size,
-        }));
+        s.commands
+            .push(RecordedCommand::Blit(BlitOp::CopyBufferToBuffer {
+                src: src as usize,
+                src_offset,
+                dst: dst as usize,
+                dst_offset,
+                size,
+            }));
     });
 }
 extern "C" fn blit_copy_texture_to_buffer(
@@ -1699,14 +1776,15 @@ extern "C" fn blit_copy_texture_to_buffer(
         return;
     };
     COMMAND_BUFFERS.with_mut(cb as Id, |s| {
-        s.commands.push(RecordedCommand::Blit(BlitOp::CopyTextureToBuffer {
-            src: src as usize,
-            origin: (src_origin.x, src_origin.y),
-            size: (src_size.width, src_size.height),
-            dst: dst as usize,
-            dst_offset,
-            dst_bytes_per_row,
-        }));
+        s.commands
+            .push(RecordedCommand::Blit(BlitOp::CopyTextureToBuffer {
+                src: src as usize,
+                origin: (src_origin.x, src_origin.y),
+                size: (src_size.width, src_size.height),
+                dst: dst as usize,
+                dst_offset,
+                dst_bytes_per_row,
+            }));
     });
 }
 extern "C" fn blit_copy_buffer_to_texture(
@@ -1729,23 +1807,18 @@ extern "C" fn blit_copy_buffer_to_texture(
         return;
     };
     COMMAND_BUFFERS.with_mut(cb as Id, |s| {
-        s.commands.push(RecordedCommand::Blit(BlitOp::CopyBufferToTexture {
-            src: src as usize,
-            src_offset,
-            src_bytes_per_row,
-            origin: (dst_origin.x, dst_origin.y),
-            size: (src_size.width, src_size.height),
-            dst: dst as usize,
-        }));
+        s.commands
+            .push(RecordedCommand::Blit(BlitOp::CopyBufferToTexture {
+                src: src as usize,
+                src_offset,
+                src_bytes_per_row,
+                origin: (dst_origin.x, dst_origin.y),
+                size: (src_size.width, src_size.height),
+                dst: dst as usize,
+            }));
     });
 }
-extern "C" fn blit_fill_buffer(
-    this: Id,
-    _cmd: Sel,
-    buffer: Id,
-    range: NSRange,
-    value: u8,
-) {
+extern "C" fn blit_fill_buffer(this: Id, _cmd: Sel, buffer: Id, range: NSRange, value: u8) {
     let Some(cb) = BLIT_ENCODERS.with(this, |b| b.command_buffer) else {
         return;
     };
@@ -1776,9 +1849,18 @@ pub(crate) fn register_encoder_classes() {
         size,
         &[
             ("init", command_queue_new as *const () as usize),
-            ("commandBuffer", command_queue_command_buffer as *const () as usize),
-            ("commandBufferWithDescriptor:", command_queue_command_buffer as *const () as usize),
-            ("commandBufferWithUnretainedReferences", command_queue_command_buffer as *const () as usize),
+            (
+                "commandBuffer",
+                command_queue_command_buffer as *const () as usize,
+            ),
+            (
+                "commandBufferWithDescriptor:",
+                command_queue_command_buffer as *const () as usize,
+            ),
+            (
+                "commandBufferWithUnretainedReferences",
+                command_queue_command_buffer as *const () as usize,
+            ),
             ("device", command_queue_device as *const () as usize),
             ("label", command_queue_label as *const () as usize),
             ("setLabel:", command_queue_set_label as *const () as usize),
@@ -1794,23 +1876,50 @@ pub(crate) fn register_encoder_classes() {
             ("label", cb_label as *const () as usize),
             ("enqueue", cb_enqueue as *const () as usize),
             ("commit", cb_commit as *const () as usize),
-            ("waitUntilCompleted", cb_wait_until_completed as *const () as usize),
-            ("waitUntilScheduled", cb_wait_until_scheduled as *const () as usize),
+            (
+                "waitUntilCompleted",
+                cb_wait_until_completed as *const () as usize,
+            ),
+            (
+                "waitUntilScheduled",
+                cb_wait_until_scheduled as *const () as usize,
+            ),
             ("status", cb_status as *const () as usize),
             ("error", cb_error as *const () as usize),
             ("device", cb_device as *const () as usize),
-            ("addCompletedHandler:", cb_add_completed_handler as *const () as usize),
-            ("addScheduledHandler:", cb_add_completed_handler as *const () as usize),
-            ("renderCommandEncoderWithDescriptor:", cb_render_encoder as *const () as usize),
+            (
+                "addCompletedHandler:",
+                cb_add_completed_handler as *const () as usize,
+            ),
+            (
+                "addScheduledHandler:",
+                cb_add_completed_handler as *const () as usize,
+            ),
+            (
+                "renderCommandEncoderWithDescriptor:",
+                cb_render_encoder as *const () as usize,
+            ),
             ("blitCommandEncoder", cb_blit_encoder as *const () as usize),
-            ("computeCommandEncoder", cb_compute_encoder as *const () as usize),
-            ("presentDrawable:", cb_present_drawable as *const () as usize),
-            ("presentDrawable:atTime:", cb_present_drawable_at_time as *const () as usize),
+            (
+                "computeCommandEncoder",
+                cb_compute_encoder as *const () as usize,
+            ),
+            (
+                "presentDrawable:",
+                cb_present_drawable as *const () as usize,
+            ),
+            (
+                "presentDrawable:atTime:",
+                cb_present_drawable_at_time as *const () as usize,
+            ),
             (
                 "presentDrawable:afterMinimumDuration:",
                 cb_present_drawable_at_time as *const () as usize,
             ),
-            ("setRetainedReferences:", enc_noop_uint as *const () as usize),
+            (
+                "setRetainedReferences:",
+                enc_noop_uint as *const () as usize,
+            ),
         ],
         &[],
     );
@@ -1903,12 +2012,27 @@ pub(crate) fn register_encoder_classes() {
         size,
         &[
             ("endEncoding", blit_noop as *const () as usize),
-            ("setComputePipelineState:", blit_noop_id as *const () as usize),
-            ("setBuffer:offset:atIndex:", blit_noop_uint as *const () as usize),
+            (
+                "setComputePipelineState:",
+                blit_noop_id as *const () as usize,
+            ),
+            (
+                "setBuffer:offset:atIndex:",
+                blit_noop_uint as *const () as usize,
+            ),
             ("setTexture:atIndex:", blit_noop_uint as *const () as usize),
-            ("setBytes:length:atIndex:", blit_noop_uint as *const () as usize),
-            ("dispatchThreadgroups:threadsPerThreadgroup:", blit_noop_uint as *const () as usize),
-            ("dispatchThreads:threadsPerThreadgroup:", blit_noop_uint as *const () as usize),
+            (
+                "setBytes:length:atIndex:",
+                blit_noop_uint as *const () as usize,
+            ),
+            (
+                "dispatchThreadgroups:threadsPerThreadgroup:",
+                blit_noop_uint as *const () as usize,
+            ),
+            (
+                "dispatchThreads:threadsPerThreadgroup:",
+                blit_noop_uint as *const () as usize,
+            ),
             ("setLabel:", blit_noop_id as *const () as usize),
         ],
         &[],

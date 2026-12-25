@@ -70,7 +70,12 @@ pub fn register_guest_dyld_image(
     is_main_executable: bool,
 ) {
     let c_path = CString::new(path).unwrap_or_else(|_| CString::new("<invalid>").unwrap());
-    if std::env::var_os("UNLOVED_DUMP_IMAGES").is_some() { eprintln!("[IMG] 0x{:x}..0x{:x} hdr=0x{:x} {}", start_addr, end_addr, header_addr, path); }
+    if std::env::var_os("UNLOVED_DUMP_IMAGES").is_some() {
+        eprintln!(
+            "[IMG] 0x{:x}..0x{:x} hdr=0x{:x} {}",
+            start_addr, end_addr, header_addr, path
+        );
+    }
     let callbacks = {
         let mut guard = dyld_state().lock().unwrap();
         if let Some(existing) = guard

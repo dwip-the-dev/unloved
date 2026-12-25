@@ -10,7 +10,9 @@ use std::sync::{Mutex, OnceLock};
 use tracing::{info, warn};
 use unloved_corefoundation::cfstring_to_rust;
 use unloved_objc::msg_send::unloved_objc_msgSend;
-use unloved_objc::{objc_alloc_instance, register_native_class, sel_register_name, Id, ObjcObject, Sel};
+use unloved_objc::{
+    objc_alloc_instance, register_native_class, sel_register_name, Id, ObjcObject, Sel,
+};
 
 const NS_MODAL_RESPONSE_CANCEL: isize = 0;
 const NS_MODAL_RESPONSE_OK: isize = 1;
@@ -61,7 +63,9 @@ fn panels() -> &'static Mutex<HashMap<usize, PanelState>> {
 
 fn with_panel<R>(this: Id, f: impl FnOnce(&mut PanelState) -> R) -> Option<R> {
     let mut map = panels().lock().ok()?;
-    let st = map.entry(this as usize).or_insert_with(|| PanelState::new(false));
+    let st = map
+        .entry(this as usize)
+        .or_insert_with(|| PanelState::new(false));
     Some(f(st))
 }
 
@@ -128,10 +132,10 @@ fn build_kdialog_args(state: &PanelState) -> Vec<String> {
         }
         args.push(start_dir);
     }
-    if let Some(ref title) = state.message.as_ref().or(state.prompt.as_ref()) {
+    if let Some(title) = state.message.as_ref().or(state.prompt.as_ref()) {
         if !title.is_empty() {
             args.push("--title".to_string());
-            args.push((*title).clone());
+            args.push(title.clone());
         }
     }
     args
@@ -167,10 +171,15 @@ fn build_zenity_args(state: &PanelState) -> Vec<String> {
 }
 
 fn run_linux_file_dialog(state: &PanelState) -> Option<Vec<String>> {
-    let kdialog = Command::new("kdialog").args(build_kdialog_args(state)).output();
+    let kdialog = Command::new("kdialog")
+        .args(build_kdialog_args(state))
+        .output();
     let out = match kdialog {
         Ok(output) => output,
-        Err(_) => match Command::new("zenity").args(build_zenity_args(state)).output() {
+        Err(_) => match Command::new("zenity")
+            .args(build_zenity_args(state))
+            .output()
+        {
             Ok(output) => output,
             Err(err) => {
                 warn!("Neither kdialog nor zenity is available for NSOpenPanel/NSSavePanel: {err}");
@@ -351,18 +360,12 @@ pub fn register_file_panel_classes() {
             "setAllowedContentTypes:",
             panel_noop_id as *const () as usize,
         ),
-        (
-            "setAllowedFileTypes:",
-            panel_noop_id as *const () as usize,
-        ),
+        ("setAllowedFileTypes:", panel_noop_id as *const () as usize),
         (
             "setShowsHiddenFiles:",
             panel_noop_bool as *const () as usize,
         ),
-        (
-            "setShowsTagField:",
-            panel_noop_bool as *const () as usize,
-        ),
+        ("setShowsTagField:", panel_noop_bool as *const () as usize),
         ("setTitle:", panel_set_message as *const () as usize),
         ("runModal", panel_run_modal as *const () as usize),
         (

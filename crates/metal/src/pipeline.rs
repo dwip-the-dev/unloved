@@ -69,8 +69,8 @@ impl Default for BlendState {
     fn default() -> Self {
         Self {
             enabled: false,
-            src_rgb: 1,  // MTLBlendFactorOne
-            dst_rgb: 0,  // MTLBlendFactorZero
+            src_rgb: 1, // MTLBlendFactorOne
+            dst_rgb: 0, // MTLBlendFactorZero
             src_alpha: 1,
             dst_alpha: 0,
         }
@@ -256,7 +256,10 @@ pub(crate) fn create_library(source: &str) -> Id {
 
 extern "C" fn library_new_function(this: Id, _cmd: Sel, name: Id) -> Id {
     let name = cfstring_to_string(name);
-    if let Some(existing) = LIBRARIES.with(this, |l| l.functions.get(&name).copied()).flatten() {
+    if let Some(existing) = LIBRARIES
+        .with(this, |l| l.functions.get(&name).copied())
+        .flatten()
+    {
         return existing as Id;
     }
     let func = alloc_instance_of("MTLFunction");
@@ -275,7 +278,9 @@ extern "C" fn library_new_function(this: Id, _cmd: Sel, name: Id) -> Id {
 
 extern "C" fn library_function_names(this: Id, _cmd: Sel) -> Id {
     let names: Vec<Id> = LIBRARIES
-        .with(this, |l| l.functions.keys().map(|k| cfstring_ref(k)).collect())
+        .with(this, |l| {
+            l.functions.keys().map(|k| cfstring_ref(k)).collect()
+        })
         .unwrap_or_default();
     let ptrs: Vec<*const std::ffi::c_void> = names.iter().map(|&n| n as *const _).collect();
     unsafe {
@@ -302,9 +307,7 @@ extern "C" fn library_set_label(this: Id, _cmd: Sel, label: Id) {
 }
 
 extern "C" fn function_name_getter(this: Id, _cmd: Sel) -> Id {
-    let name = FUNCTIONS
-        .with(this, |f| f.name.clone())
-        .unwrap_or_default();
+    let name = FUNCTIONS.with(this, |f| f.name.clone()).unwrap_or_default();
     cfstring_ref(&name)
 }
 
@@ -315,7 +318,11 @@ pub(crate) fn create_pipeline_state(descriptor: Id) -> Id {
         .unwrap_or_default();
     let stride = {
         let s = vertex_layout0_stride(desc.vertex_descriptor as Id);
-        if s == 0 { 16 } else { s }
+        if s == 0 {
+            16
+        } else {
+            s
+        }
     };
     let blend_state = desc
         .color_attachments
@@ -442,14 +449,18 @@ pub(crate) static SAMPLERS: Store<String> = Store::new();
 pub(crate) static DEPTH_STENCIL_STATES: Store<String> = Store::new();
 
 extern "C" fn sampler_label(this: Id, _cmd: Sel) -> Id {
-    SAMPLERS.with(this, |l| cfstring_ref(l)).unwrap_or(ptr::null_mut())
+    SAMPLERS
+        .with(this, |l| cfstring_ref(l))
+        .unwrap_or(ptr::null_mut())
 }
 extern "C" fn sampler_set_label(this: Id, _cmd: Sel, label: Id) {
     let text = cfstring_to_string(label);
     SAMPLERS.insert(this, text);
 }
 extern "C" fn depth_label(this: Id, _cmd: Sel) -> Id {
-    DEPTH_STENCIL_STATES.with(this, |l| cfstring_ref(l)).unwrap_or(ptr::null_mut())
+    DEPTH_STENCIL_STATES
+        .with(this, |l| cfstring_ref(l))
+        .unwrap_or(ptr::null_mut())
 }
 extern "C" fn depth_set_label(this: Id, _cmd: Sel, label: Id) {
     let text = cfstring_to_string(label);
@@ -463,8 +474,14 @@ pub(crate) fn register_pipeline_classes() {
         Some("NSObject"),
         size,
         &[
-            ("newFunctionWithName:", library_new_function as *const () as usize),
-            ("functionNames", library_function_names as *const () as usize),
+            (
+                "newFunctionWithName:",
+                library_new_function as *const () as usize,
+            ),
+            (
+                "functionNames",
+                library_function_names as *const () as usize,
+            ),
             ("label", library_label as *const () as usize),
             ("setLabel:", library_set_label as *const () as usize),
         ],
@@ -474,9 +491,7 @@ pub(crate) fn register_pipeline_classes() {
         "MTLFunction",
         Some("NSObject"),
         size,
-        &[
-            ("name", function_name_getter as *const () as usize),
-        ],
+        &[("name", function_name_getter as *const () as usize)],
         &[],
     );
     register_native_class(

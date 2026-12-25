@@ -1,0 +1,17 @@
+[package]
+name = "unloved-dmg"
+description = "Pure-Rust UDIF (.dmg) and HFS+/HFSX disk image reader and .app extractor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
+quick-xml = "0.37"
+serde.workspace = true
+thiserror.workspace = true
+tracing.workspace = true

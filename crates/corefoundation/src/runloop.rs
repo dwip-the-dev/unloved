@@ -208,7 +208,10 @@ pub extern "C" fn rl_source_create(
     reg.next_id += 16;
     reg.sources.insert(id, src);
     if std::env::var_os("UNLOVED_TRACE_CF").is_some() {
-        tracing::info!("CFRunLoopSourceCreate -> {id:#x} perform={:?}", perform.map(|f| f as *const () as usize));
+        tracing::info!(
+            "CFRunLoopSourceCreate -> {id:#x} perform={:?}",
+            perform.map(|f| f as *const () as usize)
+        );
     }
     id as *mut c_void
 }
@@ -237,7 +240,10 @@ pub extern "C" fn rl_source_signal(src_ptr: *mut c_void) {
             .collect()
     };
     if std::env::var_os("UNLOVED_TRACE_CF").is_some() {
-        tracing::info!("CFRunLoopSourceSignal {src_id:#x} target_rls={}", target_rls.len());
+        tracing::info!(
+            "CFRunLoopSourceSignal {src_id:#x} target_rls={}",
+            target_rls.len()
+        );
     }
     for rl in target_rls {
         if let Ok(mut inner) = rl.inner.lock() {
@@ -366,7 +372,10 @@ pub extern "C" fn rl_add_source(rl_ptr: CFRunLoopRef, src_ptr: *mut c_void, mode
         )
     };
     if std::env::var_os("UNLOVED_TRACE_CF").is_some() {
-        tracing::info!("CFRunLoopAddSource rl={rl_id:#x} src={src_id:#x} ok={}", rl.is_some() && src.is_some());
+        tracing::info!(
+            "CFRunLoopAddSource rl={rl_id:#x} src={src_id:#x} ok={}",
+            rl.is_some() && src.is_some()
+        );
     }
     let (Some(rl), Some(src)) = (rl, src) else {
         return;
@@ -623,7 +632,10 @@ pub fn pump_main_runloop() {
         let sources_fired = fire_signaled_sources(&rl);
         let (fired, _) = fire_expired_timers(&rl);
         if std::env::var_os("UNLOVED_TRACE_PUMP").is_some() {
-            tracing::info!("pump call: rl={:?} dispatch={dispatch_ran} sources={sources_fired} timers={fired}", main_runloop_id());
+            tracing::info!(
+                "pump call: rl={:?} dispatch={dispatch_ran} sources={sources_fired} timers={fired}",
+                main_runloop_id()
+            );
         }
         if std::env::var_os("UNLOVED_TRACE_PUMP").is_some()
             && (dispatch_ran > 0 || fired || sources_fired)

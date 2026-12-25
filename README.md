@@ -4,7 +4,7 @@
 
 > *Built for Linux. Designed for compatibility. Made for the applications that were never meant to run here.*
 
-If [Darling](https://github.com/darlinghq/darling) is the polite, decade-long committee meeting trying to run `ls` inside a chroot with a fake XNU kernel module, **Unloved** is the sleep-deprived cousin who skipped the philosophy seminar, wrote a 23-crate Rust compatibility runtime, booted an unmodified macOS **Flutter + Swift + Metal + AppKit** desktop app on Wayland, picked a real file with `kdialog`, and sent it over HTTPS mTLS to an Android phone in **67 milliseconds**.
+If [Darling](https://github.com/darlinghq/darling) is the polite, decade-long committee meeting trying to run `ls` inside a chroot with a fake XNU kernel module, **Unloved** is the sleep-deprived cousin who skipped the philosophy seminar, wrote a 24-crate Rust compatibility runtime, booted an unmodified macOS **Flutter + Swift + Metal + AppKit** desktop app on Wayland, picked a real file with `kdialog`, and sent it over HTTPS mTLS to an Android phone in **67 milliseconds**.
 
 *(No hate to Darling — honestly, huge respect to anyone brave enough to stare into the abyss of Apple's ABI for ten years. We just really didn't want to compile a 40-gigabyte sysroot or build a kernel module just to see a button turn teal.)*
 
@@ -12,10 +12,11 @@ If [Darling](https://github.com/darlinghq/darling) is the polite, decade-long co
 
 ## Wait… Does It Actually Work?
 
-**Yes.** In **v0.1**, an unmodified x86_64 macOS **LocalSend.app** bundle runs directly on Linux via:
+**Yes.** Run an unmodified x86_64 macOS **LocalSend.app** bundle — or straight from **LocalSend-1.19.1.dmg** (v0.2) — directly on Linux:
 
 ```bash
 ./target/release/unloved run /path/to/LocalSend.app
+./target/release/unloved run /path/to/LocalSend-1.19.1.dmg
 ```
 
 Verified on Linux `x86_64` (Wayland, Intel HD Graphics 510 / Vulkan via `wgpu`):
@@ -32,9 +33,10 @@ Verified on Linux `x86_64` (Wayland, Intel HD Graphics 510 / Vulkan via `wgpu`):
 
 Unloved is **not** a macOS virtual machine and **not** a complete copy of macOS. There is no Darwin kernel module, no stolen Apple SDK, and no QEMU hiding behind a curtain.
 
-Instead, Unloved is a **modular user-space HLE (High-Level Emulation) compatibility runtime** organized as a 23-crate Cargo workspace:
+Instead, Unloved is a **modular user-space HLE (High-Level Emulation) compatibility runtime** organized as a 24-crate Cargo workspace:
 
-1. **Mach-O Parsing & Loading (`macho`, `loader`, `linker`)**
+1. **DMG, Mach-O Parsing & Loading (`dmg`, `macho`, `loader`, `linker`)**
+   - Pure-Rust UDIF (`.dmg`) reader (`koly` trailer, XML `blkx` plist, `mish` block runs with `raw`/`zero`/`ignore`/`zlib`) and read-only HFS+/HFSX extractor (extents overflow B-tree, catalog B-tree, symlinks, POSIX exec bits, safe path checks, and XDG extraction cache — zero `7z`, zero `mount`, zero root).
    - Parses 64-bit Mach-O executables, dylibs, Universal/Fat binaries, and `.app` bundles (via `goblin`).
    - Maps segments into the host Linux process, performs dyld rebases/binds/chained fixups, runs `LC_INIT_OFFSETS` / `__mod_init_func`, resolves `LC_REEXPORT_DYLIB`, and handles guest `dlopen` / `dlsym` with tagged handles (so Mach-O pointers never accidentally wander into glibc's `dlsym`).
    - Redirects macOS system library dependencies (`/System/Library/Frameworks/*`, `/usr/lib/*`) to Unloved's own Rust HLE implementations.
@@ -60,6 +62,7 @@ Instead, Unloved is a **modular user-space HLE (High-Level Emulation) compatibil
 
 ```text
 crates/
+├── dmg/             Pure-Rust UDIF (.dmg) + HFS+/HFSX reader, extractor & cache
 ├── macho/           Mach-O / Fat binary / .app parser (safe, no code execution)
 ├── loader/          Segment mapping and executable preparation
 ├── linker/          Dynamic linking, fixups, guest dlopen/dlsym, HLE binding
@@ -106,15 +109,21 @@ cargo build --release -p unloved-cli
 ### Usage
 
 ```bash
-# Run a macOS .app bundle
+# Run a macOS .app bundle or .dmg image directly
 ./target/release/unloved run /path/to/LocalSend.app
+./target/release/unloved run /path/to/LocalSend-1.19.1.dmg
 
-# Inspect a Mach-O binary, Universal binary, or .app bundle
+# Select a specific bundle inside a multi-app .dmg or force re-extraction
+./target/release/unloved run /path/to/App.dmg --app LocalSend.app --no-cache
+
+# Inspect a Mach-O binary, Universal binary, .app bundle, or .dmg image
 ./target/release/unloved inspect /path/to/Application.app
+./target/release/unloved inspect /path/to/LocalSend-1.19.1.dmg
 ./target/release/unloved inspect /path/to/universal_binary --all-slices
 
 # List dynamic library dependencies
 ./target/release/unloved deps /path/to/Application.app
+./target/release/unloved deps /path/to/LocalSend-1.19.1.dmg
 
 # Show host & runtime info
 ./target/release/unloved system-info
@@ -162,4 +171,9 @@ cargo test --workspace
 
 ## License
 
-Dual-licensed under [MIT](LICENSE) or Apache-2.0.
+Dual-licensed under either of:
+
+- [MIT License](LICENSE-MIT)
+- [Apache License, Version 2.0](LICENSE-APACHE)
+
+at your option. See [LICENSE](LICENSE) and [SECURITY.md](SECURITY.md) for details.

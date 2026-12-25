@@ -485,9 +485,8 @@ pub unsafe extern "C" fn darwin_recvfrom(
 ) -> isize {
     if src_addr.is_null() || addrlen.is_null() {
         // SAFETY: Caller provides valid `buf`.
-        let rc = unsafe {
-            libc::recvfrom(sockfd, buf, len, flags, ptr::null_mut(), ptr::null_mut())
-        };
+        let rc =
+            unsafe { libc::recvfrom(sockfd, buf, len, flags, ptr::null_mut(), ptr::null_mut()) };
         if rc < 0 {
             sync_darwin_errno_from_host();
         }
@@ -895,7 +894,8 @@ pub unsafe extern "C" fn darwin_kevent(
                 }
                 if (ev.flags & DARWIN_EV_ADD) != 0 {
                     let clear = (ev.flags & DARWIN_EV_CLEAR) != 0;
-                    let (efd, token) = if let Some(entry) = st.user_events.get_mut(&(kq, ev.ident)) {
+                    let (efd, token) = if let Some(entry) = st.user_events.get_mut(&(kq, ev.ident))
+                    {
                         entry.udata = ev.udata as usize;
                         entry.clear_on_read = clear;
                         (entry.efd, entry.token)
@@ -1175,16 +1175,16 @@ pub unsafe extern "C" fn darwin_kevent(
                         fflags = linux_errno_to_darwin(so_err) as u32;
                     }
                 }
-                let interest = st
-                    .fd_interests
-                    .get(&(tkq, fd))
-                    .map(|(_, i)| *i)
-                    .unwrap_or(FdInterest {
-                        read: true,
-                        ..Default::default()
-                    });
-                let ready_read = interest.read
-                    && ((ep.events & (libc::EPOLLIN as u32)) != 0 || has_hup_or_err);
+                let interest =
+                    st.fd_interests
+                        .get(&(tkq, fd))
+                        .map(|(_, i)| *i)
+                        .unwrap_or(FdInterest {
+                            read: true,
+                            ..Default::default()
+                        });
+                let ready_read =
+                    interest.read && ((ep.events & (libc::EPOLLIN as u32)) != 0 || has_hup_or_err);
                 let ready_write = interest.write
                     && ((ep.events & (libc::EPOLLOUT as u32)) != 0 || has_hup_or_err);
                 if ready_read && emitted < out_slice.len() {

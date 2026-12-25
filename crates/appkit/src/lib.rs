@@ -30,7 +30,9 @@ use unloved_objc::msg_send::unloved_objc_msgSend;
 use unloved_objc::{
     objc_alloc_instance, register_native_class, sel_register_name, Id, ObjcObject, Sel,
 };
-use unloved_window::{detect_display_backend, run_window_interactive, InputEvent, MouseButtonKind, WindowSpec};
+use unloved_window::{
+    detect_display_backend, run_window_interactive, InputEvent, MouseButtonKind, WindowSpec,
+};
 
 /// Errors produced by AppKit compatibility APIs.
 #[derive(Debug, Error)]
@@ -237,145 +239,143 @@ extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
     let mut left_down = false;
     let mut right_down = false;
     let mut other_down = false;
-    let win_height_shared = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
-        win_height_init.to_bits(),
-    ));
+    let win_height_shared =
+        std::sync::Arc::new(std::sync::atomic::AtomicU64::new(win_height_init.to_bits()));
     let win_height_render = std::sync::Arc::clone(&win_height_shared);
     let win_width_shared = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(
         f64::from(spec.width).to_bits(),
     ));
     let win_width_render = std::sync::Arc::clone(&win_width_shared);
 
-    let on_render: unloved_window::InteractiveRenderCallback = Box::new(move |fb, force_present| {
-        let fb_w = fb.width() as f64;
-        let fb_h = fb.height() as f64;
-        win_width_render.store(fb_w.to_bits(), std::sync::atomic::Ordering::Relaxed);
-        win_height_render.store(fb_h.to_bits(), std::sync::atomic::Ordering::Relaxed);
-        // Keep the guest window and root content view frame synchronized with the
-        // actual Linux surface size so AppKit hit-testing and Y-flipping match pixels.
-        if force_present && content_view != 0 {
-            let needs_resize = state()
-                .lock()
-                .ok()
-                .is_none_or(|st| {
+    let on_render: unloved_window::InteractiveRenderCallback =
+        Box::new(move |fb, force_present| {
+            let fb_w = fb.width() as f64;
+            let fb_h = fb.height() as f64;
+            win_width_render.store(fb_w.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            win_height_render.store(fb_h.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            // Keep the guest window and root content view frame synchronized with the
+            // actual Linux surface size so AppKit hit-testing and Y-flipping match pixels.
+            if force_present && content_view != 0 {
+                let needs_resize = state().lock().ok().is_none_or(|st| {
                     st.view_data.get(&content_view).is_none_or(|v| {
                         (v.frame.size.width - fb_w).abs() > 0.5
                             || (v.frame.size.height - fb_h).abs() > 0.5
                     })
                 });
-            if needs_resize {
-                info!(
-                    "Syncing root content_view {:#x} frame to {}x{}",
-                    content_view, fb_w, fb_h
-                );
-                if let Ok(mut st) = state().lock() {
-                    if let Some(w) = st.window_data.get_mut(&win_id) {
-                        w.frame.size = CGSize {
-                            width: fb_w,
-                            height: fb_h,
-                        };
-                    }
-                }
-                propagate_view_frame(
-                    content_view,
-                    CGRect {
-                        origin: CGPoint { x: 0.0, y: 0.0 },
-                        size: CGSize {
-                            width: fb_w,
-                            height: fb_h,
-                        },
-                    },
-                    true,
-                );
-            }
-        }
-        flutter_runloop::flush_pending_tasks();
-        unloved_corefoundation::runloop::pump_main_runloop();
-        let mut got_new_metal = false;
-        if let Some(frame) = unloved_metal::layer::take_presented_frame_if_newer(&mut last_metal_gen)
-        {
-            if !logged_metal_frame {
-                info!(
-                    "Received presented Metal frame {}x{} ({} bytes)",
-                    frame.width,
-                    frame.height,
-                    frame.rgba.len()
-                );
-                logged_metal_frame = true;
-            }
-            last_frame = Some(frame);
-            got_new_metal = true;
-            metal_frames_seen = metal_frames_seen.saturating_add(1);
-        }
-        // Only copy the framebuffer and run drawRect: when a new frame arrived
-        // or the host surface requested a full redraw (startup/resize).
-        if !got_new_metal && !force_present {
-            return false;
-        }
-        if let Some(ref frame) = last_frame {
-            let w = fb.width().min(frame.width);
-            let h = fb.height().min(frame.height);
-            let fb_width = fb.width();
-            let src = &frame.rgba;
-            let src_stride = frame.width * 4;
-            let dst = fb.pixels_mut();
-            for y in 0..h {
-                let row_src = &src[y * src_stride..y * src_stride + w * 4];
-                let row_dst = &mut dst[y * fb_width..y * fb_width + w];
-                for (px_dst, px_src) in row_dst.iter_mut().zip(row_src.chunks_exact(4)) {
-                    *px_dst = (u32::from(px_src[0]) << 16)
-                        | (u32::from(px_src[1]) << 8)
-                        | u32::from(px_src[2]);
-                }
-            }
-        } else {
-            fb.clear(RgbaColor {
-                r: 245,
-                g: 246,
-                b: 250,
-                a: 255,
-            });
-        }
-        if content_view != 0 {
-            let mut cg_ctx = CGContext::from_borrowed_framebuffer(fb);
-            set_current_cg_context(&raw mut cg_ctx);
-            let rect = CGRect {
-                origin: CGPoint { x: 0.0, y: 0.0 },
-                size: CGSize {
-                    width: fb.width() as f64,
-                    height: fb.height() as f64,
-                },
-            };
-            tracing::debug!("calling guest drawRect:");
-            draw_fn(content_view as Id, draw_sel, rect);
-            tracing::debug!("guest drawRect: returned");
-            set_current_cg_context(ptr::null_mut());
-        }
-        if let Some(ref p) = dump_frame_path {
-            let dump_every = std::env::var("UNLOVED_DUMP_EVERY")
-                .ok()
-                .and_then(|v| v.parse::<u32>().ok());
-            let should_dump = (!dumped_blank && last_frame.is_none())
-                || (got_new_metal
-                    && (matches!(metal_frames_seen, 1 | 2 | 3 | 5 | 10 | 20 | 40 | 80)
-                        || dump_every.is_some_and(|n| n > 0 && metal_frames_seen % n == 0)));
-            if should_dump {
-                if let Err(err) = fb.write_ppm(p) {
-                    warn!("Failed to dump framebuffer to {}: {err}", p.display());
-                } else {
+                if needs_resize {
                     info!(
-                        "Dumped framebuffer snapshot #{} to {}",
-                        metal_frames_seen,
-                        p.display()
+                        "Syncing root content_view {:#x} frame to {}x{}",
+                        content_view, fb_w, fb_h
+                    );
+                    if let Ok(mut st) = state().lock() {
+                        if let Some(w) = st.window_data.get_mut(&win_id) {
+                            w.frame.size = CGSize {
+                                width: fb_w,
+                                height: fb_h,
+                            };
+                        }
+                    }
+                    propagate_view_frame(
+                        content_view,
+                        CGRect {
+                            origin: CGPoint { x: 0.0, y: 0.0 },
+                            size: CGSize {
+                                width: fb_w,
+                                height: fb_h,
+                            },
+                        },
+                        true,
                     );
                 }
-                if last_frame.is_none() {
-                    dumped_blank = true;
+            }
+            flutter_runloop::flush_pending_tasks();
+            unloved_corefoundation::runloop::pump_main_runloop();
+            let mut got_new_metal = false;
+            if let Some(frame) =
+                unloved_metal::layer::take_presented_frame_if_newer(&mut last_metal_gen)
+            {
+                if !logged_metal_frame {
+                    info!(
+                        "Received presented Metal frame {}x{} ({} bytes)",
+                        frame.width,
+                        frame.height,
+                        frame.rgba.len()
+                    );
+                    logged_metal_frame = true;
+                }
+                last_frame = Some(frame);
+                got_new_metal = true;
+                metal_frames_seen = metal_frames_seen.saturating_add(1);
+            }
+            // Only copy the framebuffer and run drawRect: when a new frame arrived
+            // or the host surface requested a full redraw (startup/resize).
+            if !got_new_metal && !force_present {
+                return false;
+            }
+            if let Some(ref frame) = last_frame {
+                let w = fb.width().min(frame.width);
+                let h = fb.height().min(frame.height);
+                let fb_width = fb.width();
+                let src = &frame.rgba;
+                let src_stride = frame.width * 4;
+                let dst = fb.pixels_mut();
+                for y in 0..h {
+                    let row_src = &src[y * src_stride..y * src_stride + w * 4];
+                    let row_dst = &mut dst[y * fb_width..y * fb_width + w];
+                    for (px_dst, px_src) in row_dst.iter_mut().zip(row_src.chunks_exact(4)) {
+                        *px_dst = (u32::from(px_src[0]) << 16)
+                            | (u32::from(px_src[1]) << 8)
+                            | u32::from(px_src[2]);
+                    }
+                }
+            } else {
+                fb.clear(RgbaColor {
+                    r: 245,
+                    g: 246,
+                    b: 250,
+                    a: 255,
+                });
+            }
+            if content_view != 0 {
+                let mut cg_ctx = CGContext::from_borrowed_framebuffer(fb);
+                set_current_cg_context(&raw mut cg_ctx);
+                let rect = CGRect {
+                    origin: CGPoint { x: 0.0, y: 0.0 },
+                    size: CGSize {
+                        width: fb.width() as f64,
+                        height: fb.height() as f64,
+                    },
+                };
+                tracing::debug!("calling guest drawRect:");
+                draw_fn(content_view as Id, draw_sel, rect);
+                tracing::debug!("guest drawRect: returned");
+                set_current_cg_context(ptr::null_mut());
+            }
+            if let Some(ref p) = dump_frame_path {
+                let dump_every = std::env::var("UNLOVED_DUMP_EVERY")
+                    .ok()
+                    .and_then(|v| v.parse::<u32>().ok());
+                let should_dump = (!dumped_blank && last_frame.is_none())
+                    || (got_new_metal
+                        && (matches!(metal_frames_seen, 1 | 2 | 3 | 5 | 10 | 20 | 40 | 80)
+                            || dump_every.is_some_and(|n| n > 0 && metal_frames_seen % n == 0)));
+                if should_dump {
+                    if let Err(err) = fb.write_ppm(p) {
+                        warn!("Failed to dump framebuffer to {}: {err}", p.display());
+                    } else {
+                        info!(
+                            "Dumped framebuffer snapshot #{} to {}",
+                            metal_frames_seen,
+                            p.display()
+                        );
+                    }
+                    if last_frame.is_none() {
+                        dumped_blank = true;
+                    }
                 }
             }
-        }
-        true
-    });
+            true
+        });
 
     let on_input: unloved_window::InputCallback = Box::new(move |ev| {
         let win_h = f64::from_bits(win_height_shared.load(std::sync::atomic::Ordering::Relaxed));
@@ -419,9 +419,8 @@ extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
                 // Ensure the target view and its immediate subviews match the window size if
                 // left at a stale initial size (e.g. NIB 400x500 placeholder).
                 if ev_type == 1 || ev_type == 5 || ev_type == 6 {
-                    let win_w = f64::from_bits(
-                        win_width_shared.load(std::sync::atomic::Ordering::Relaxed),
-                    );
+                    let win_w =
+                        f64::from_bits(win_width_shared.load(std::sync::atomic::Ordering::Relaxed));
                     let cur_sz = state()
                         .lock()
                         .ok()
@@ -429,7 +428,10 @@ extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
                     if cur_sz.is_some_and(|s| s.width < win_w - 1.0 || s.height < win_h - 1.0) {
                         tracing::debug!(
                             "Expanding stale target view {:#x} from {:?} to {}x{}",
-                            target, cur_sz, win_w, win_h
+                            target,
+                            cur_sz,
+                            win_w,
+                            win_h
                         );
                         let full = CGRect {
                             origin: CGPoint { x: 0.0, y: 0.0 },
@@ -449,7 +451,8 @@ extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
                                 .lock()
                                 .ok()
                                 .and_then(|st| st.view_data.get(&sub).map(|v| v.frame.size));
-                            if sub_sz.is_none_or(|s| s.width < win_w - 1.0 || s.height < win_h - 1.0)
+                            if sub_sz
+                                .is_none_or(|s| s.width < win_w - 1.0 || s.height < win_h - 1.0)
                             {
                                 propagate_view_frame(sub, full, true);
                             }
@@ -783,7 +786,12 @@ extern "C" fn nsapp_windows(_this: Id, _cmd: Sel) -> Id {
     let wins: Vec<*const std::ffi::c_void> = state()
         .lock()
         .ok()
-        .map(|st| st.windows.iter().map(|&w| w as *const std::ffi::c_void).collect())
+        .map(|st| {
+            st.windows
+                .iter()
+                .map(|&w| w as *const std::ffi::c_void)
+                .collect()
+        })
         .unwrap_or_default();
     unsafe {
         unloved_corefoundation::cf_array_create(
@@ -822,14 +830,8 @@ fn register_nsapplication() {
             ("setDelegate:", nsapp_set_delegate as *const () as usize),
             ("delegate", nsapp_delegate as *const () as usize),
             ("mainMenu", nsapp_main_menu as *const () as usize),
-            (
-                "mainWindow",
-                nsapp_main_or_key_window as *const () as usize,
-            ),
-            (
-                "keyWindow",
-                nsapp_main_or_key_window as *const () as usize,
-            ),
+            ("mainWindow", nsapp_main_or_key_window as *const () as usize),
+            ("keyWindow", nsapp_main_or_key_window as *const () as usize),
             ("windows", nsapp_windows as *const () as usize),
             (
                 "setActivationPolicy:",
@@ -1282,9 +1284,15 @@ fn register_nswindow() {
         &[
             ("stringForType:", nspasteboard_nil_id as *const () as usize),
             ("clearContents", nspasteboard_clear as *const () as usize),
-            ("setString:forType:", nspasteboard_set_str as *const () as usize),
+            (
+                "setString:forType:",
+                nspasteboard_set_str as *const () as usize,
+            ),
         ],
-        &[("generalPasteboard", nspasteboard_general as *const () as usize)],
+        &[(
+            "generalPasteboard",
+            nspasteboard_general as *const () as usize,
+        )],
     );
     register_native_class(
         "NSWindow",
@@ -1351,9 +1359,18 @@ fn register_nswindow() {
             ("setLevel:", nswindow_noop_id as *const () as usize),
             ("setMinSize:", nswindow_noop_size as *const () as usize),
             ("setMaxSize:", nswindow_noop_size as *const () as usize),
-            ("setFrameUsingName:", nswindow_false_id as *const () as usize),
-            ("setFrameAutosaveName:", nswindow_true_id as *const () as usize),
-            ("saveFrameUsingName:", nswindow_noop_id as *const () as usize),
+            (
+                "setFrameUsingName:",
+                nswindow_false_id as *const () as usize,
+            ),
+            (
+                "setFrameAutosaveName:",
+                nswindow_true_id as *const () as usize,
+            ),
+            (
+                "saveFrameUsingName:",
+                nswindow_noop_id as *const () as usize,
+            ),
             ("center", nswindow_center as *const () as usize),
             ("frame", nswindow_frame as *const () as usize),
             ("screen", nswindow_screen as *const () as usize),
@@ -1459,9 +1476,12 @@ extern "C" fn nsview_subviews(this: Id, _cmd: Sel) -> Id {
         .lock()
         .ok()
         .and_then(|st| {
-            st.view_data
-                .get(&(this as usize))
-                .map(|v| v.subviews.iter().map(|&p| p as *const std::ffi::c_void).collect())
+            st.view_data.get(&(this as usize)).map(|v| {
+                v.subviews
+                    .iter()
+                    .map(|&p| p as *const std::ffi::c_void)
+                    .collect()
+            })
         })
         .unwrap_or_default();
     unsafe {
@@ -1835,10 +1855,7 @@ fn register_nsview() {
             ),
             ("frame", nsview_frame as *const () as usize),
             ("setFrame:", nsview_set_frame as *const () as usize),
-            (
-                "setFrameSize:",
-                nsview_set_frame_size as *const () as usize,
-            ),
+            ("setFrameSize:", nsview_set_frame_size as *const () as usize),
             (
                 "setFrameOrigin:",
                 nsview_set_frame_origin as *const () as usize,
@@ -1861,10 +1878,7 @@ fn register_nsview() {
                 "acceptsFirstResponder",
                 nsview_accepts_first_responder as *const () as usize,
             ),
-            (
-                "nextResponder",
-                nsview_next_responder as *const () as usize,
-            ),
+            ("nextResponder", nsview_next_responder as *const () as usize),
             (
                 "convertRectToBacking:",
                 nsview_convert_rect_to_backing as *const () as usize,
@@ -1921,7 +1935,10 @@ fn register_nsview() {
                 "registerForDraggedTypes:",
                 nsview_noop_arg as *const () as usize,
             ),
-            ("unregisterDraggedTypes", nsview_noop_arg as *const () as usize),
+            (
+                "unregisterDraggedTypes",
+                nsview_noop_arg as *const () as usize,
+            ),
         ],
         &[],
     );
@@ -2061,8 +2078,14 @@ fn register_nscolor() {
         &[],
         &[
             ("sRGBColorSpace", nscolorspace_srgb as *const () as usize),
-            ("deviceRGBColorSpace", nscolorspace_srgb as *const () as usize),
-            ("genericRGBColorSpace", nscolorspace_srgb as *const () as usize),
+            (
+                "deviceRGBColorSpace",
+                nscolorspace_srgb as *const () as usize,
+            ),
+            (
+                "genericRGBColorSpace",
+                nscolorspace_srgb as *const () as usize,
+            ),
         ],
     );
     register_native_class(
@@ -2090,7 +2113,10 @@ fn register_nscolor() {
                 "greenComponent",
                 nscolor_green_component as *const () as usize,
             ),
-            ("blueComponent", nscolor_blue_component as *const () as usize),
+            (
+                "blueComponent",
+                nscolor_blue_component as *const () as usize,
+            ),
             (
                 "alphaComponent",
                 nscolor_alpha_component as *const () as usize,
@@ -2119,7 +2145,10 @@ fn register_nscolor() {
                 "controlAccentColor",
                 nscolor_control_accent as *const () as usize,
             ),
-            ("systemBlueColor", nscolor_control_accent as *const () as usize),
+            (
+                "systemBlueColor",
+                nscolor_control_accent as *const () as usize,
+            ),
             ("labelColor", nscolor_black as *const () as usize),
             ("secondaryLabelColor", nscolor_black as *const () as usize),
             (

@@ -8,11 +8,11 @@ use std::ffi::c_void;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use unloved_corefoundation::{CfPayload, CFTypeRef};
+use unloved_corefoundation::{CFTypeRef, CfPayload};
 use unloved_objc::Id;
 
-use crate::image::{decode_pixel, PIXEL_FORMAT_BGRA8_UNORM};
 use crate::image::PresentedFrame;
+use crate::image::{decode_pixel, PIXEL_FORMAT_BGRA8_UNORM};
 use crate::layer::publish_frame;
 use crate::store::Store;
 use crate::types::MTLRegion;
@@ -49,7 +49,9 @@ pub extern "C" fn iosurface_create(properties: CFTypeRef) -> *mut c_void {
     let mut bpe = 4usize;
     let mut bpr: Option<usize> = None;
     let mut pixel_format = PIXEL_FORMAT_BGRA8_UNORM;
-    if let Some(CfPayload::Dictionary(map)) = unsafe { unloved_corefoundation::cf_payload_ref(properties) } {
+    if let Some(CfPayload::Dictionary(map)) =
+        unsafe { unloved_corefoundation::cf_payload_ref(properties) }
+    {
         for (key, &value) in map {
             let payload = unsafe { unloved_corefoundation::cf_payload_ref(value as CFTypeRef) };
             let number = match payload {
@@ -124,10 +126,7 @@ pub fn publish_iosurface(surface: usize) -> bool {
     for row in 0..state.height {
         for col in 0..state.width {
             let offset = row * state.bytes_per_row + col * bpp;
-            let px = state
-                .pixels
-                .get(offset..offset + bpp)
-                .unwrap_or(&[]);
+            let px = state.pixels.get(offset..offset + bpp).unwrap_or(&[]);
             rgba.extend_from_slice(&decode_pixel(state.pixel_format, px));
         }
     }
@@ -199,7 +198,11 @@ pub(crate) fn iosurface_get_height_for_test(surface: *const c_void) -> usize {
 #[cfg(test)]
 pub(crate) fn iosurface_base_for_test(surface: *mut c_void) -> Option<*mut c_void> {
     let p = iosurface_get_base_address(surface);
-    if p.is_null() { None } else { Some(p) }
+    if p.is_null() {
+        None
+    } else {
+        Some(p)
+    }
 }
 
 extern "C" fn iosurface_get_width(surface: *const c_void) -> usize {
@@ -229,7 +232,9 @@ extern "C" fn iosurface_get_bytes_per_element(surface: *const c_void) -> usize {
 extern "C" fn iosurface_get_base_address(surface: *mut c_void) -> *mut c_void {
     SURFACES
         .with_mut(surface as Id, |s| s.pixels.as_mut_ptr().cast::<c_void>())
-        .or_else(|| PIXEL_BUFFERS.with_mut(surface as Id, |s| s.pixels.as_mut_ptr().cast::<c_void>()))
+        .or_else(|| {
+            PIXEL_BUFFERS.with_mut(surface as Id, |s| s.pixels.as_mut_ptr().cast::<c_void>())
+        })
         .unwrap_or(ptr::null_mut())
 }
 extern "C" fn iosurface_get_id(surface: *const c_void) -> u32 {
@@ -265,7 +270,10 @@ extern "C" fn iosurface_get_height_of_plane(surface: *const c_void, _plane: usiz
 extern "C" fn iosurface_get_bytes_per_row_of_plane(surface: *const c_void, _plane: usize) -> usize {
     iosurface_get_bytes_per_row(surface)
 }
-extern "C" fn iosurface_get_base_address_of_plane(surface: *mut c_void, _plane: usize) -> *mut c_void {
+extern "C" fn iosurface_get_base_address_of_plane(
+    surface: *mut c_void,
+    _plane: usize,
+) -> *mut c_void {
     iosurface_get_base_address(surface)
 }
 extern "C" fn iosurface_get_plane_count(_surface: *const c_void) -> usize {
@@ -286,7 +294,8 @@ extern "C" fn iosurface_align_property(_prop: *const c_void, value: usize) -> us
 extern "C" fn iosurface_is_in_use(_surface: *const c_void) -> bool {
     false
 }
-extern "C" fn iosurface_set_value(_surface: *mut c_void, _key: *const c_void, _val: *const c_void) {}
+extern "C" fn iosurface_set_value(_surface: *mut c_void, _key: *const c_void, _val: *const c_void) {
+}
 extern "C" fn iosurface_set_name(_surface: *mut c_void, _name: *const c_void) {}
 extern "C" fn iosurface_increment_use_count(_surface: *mut c_void) {}
 extern "C" fn iosurface_decrement_use_count(_surface: *mut c_void) {}
@@ -435,7 +444,9 @@ extern "C" fn cv_pixel_buffer_get_pixel_format_type(pb: *const c_void) -> u32 {
     }
 }
 extern "C" fn cv_pixel_buffer_get_bytes_per_row(pb: *const c_void) -> usize {
-    PIXEL_BUFFERS.with(pb as Id, |s| s.bytes_per_row).unwrap_or(0)
+    PIXEL_BUFFERS
+        .with(pb as Id, |s| s.bytes_per_row)
+        .unwrap_or(0)
 }
 extern "C" fn cv_pixel_buffer_get_base_address(pb: *mut c_void) -> *mut c_void {
     PIXEL_BUFFERS
@@ -581,8 +592,12 @@ pub(crate) fn resolve_surface_symbol(name: &str) -> Option<usize> {
         "IOSurfaceGetPropertyMaximum" => iosurface_get_property_maximum as *const () as usize,
         "IOSurfaceGetWidthOfPlane" => iosurface_get_width_of_plane as *const () as usize,
         "IOSurfaceGetHeightOfPlane" => iosurface_get_height_of_plane as *const () as usize,
-        "IOSurfaceGetBytesPerRowOfPlane" => iosurface_get_bytes_per_row_of_plane as *const () as usize,
-        "IOSurfaceGetBaseAddressOfPlane" => iosurface_get_base_address_of_plane as *const () as usize,
+        "IOSurfaceGetBytesPerRowOfPlane" => {
+            iosurface_get_bytes_per_row_of_plane as *const () as usize
+        }
+        "IOSurfaceGetBaseAddressOfPlane" => {
+            iosurface_get_base_address_of_plane as *const () as usize
+        }
         "IOSurfaceGetPlaneCount" => iosurface_get_plane_count as *const () as usize,
         "IOSurfaceGetSeed" => iosurface_get_seed as *const () as usize,
         "IOSurfaceLock" => iosurface_lock as *const () as usize,
@@ -603,12 +618,18 @@ pub(crate) fn resolve_surface_symbol(name: &str) -> Option<usize> {
         "CVPixelBufferGetWidth" => cv_pixel_buffer_get_width as *const () as usize,
         "CVPixelBufferGetHeight" => cv_pixel_buffer_get_height as *const () as usize,
         "CVPixelBufferGetWidthOfPlane" => cv_pixel_buffer_get_width_of_plane as *const () as usize,
-        "CVPixelBufferGetHeightOfPlane" => cv_pixel_buffer_get_height_of_plane as *const () as usize,
-        "CVPixelBufferGetPixelFormatType" => cv_pixel_buffer_get_pixel_format_type as *const () as usize,
+        "CVPixelBufferGetHeightOfPlane" => {
+            cv_pixel_buffer_get_height_of_plane as *const () as usize
+        }
+        "CVPixelBufferGetPixelFormatType" => {
+            cv_pixel_buffer_get_pixel_format_type as *const () as usize
+        }
         "CVPixelBufferGetBytesPerRow" => cv_pixel_buffer_get_bytes_per_row as *const () as usize,
         "CVPixelBufferGetBaseAddress" => cv_pixel_buffer_get_base_address as *const () as usize,
         "CVPixelBufferLockBaseAddress" => cv_pixel_buffer_lock_base_address as *const () as usize,
-        "CVPixelBufferUnlockBaseAddress" => cv_pixel_buffer_unlock_base_address as *const () as usize,
+        "CVPixelBufferUnlockBaseAddress" => {
+            cv_pixel_buffer_unlock_base_address as *const () as usize
+        }
         "CVPixelBufferGetIOSurface" => cv_pixel_buffer_get_io_surface as *const () as usize,
         "CVGetHostClockFrequency" => cv_get_host_clock_frequency as *const () as usize,
         "CVMetalTextureCacheCreate" => cv_metal_texture_cache_create as *const () as usize,

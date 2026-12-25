@@ -22,8 +22,7 @@ use unloved_objc::{
     sel_register_name, Id, ObjcObject, Sel,
 };
 
-const FLUTTER_RUN_LOOP_CLASS_CSTR: &std::ffi::CStr =
-    c"_TtC20InternalFlutterSwift14FlutterRunLoop";
+const FLUTTER_RUN_LOOP_CLASS_CSTR: &std::ffi::CStr = c"_TtC20InternalFlutterSwift14FlutterRunLoop";
 
 #[repr(C)]
 struct VoidBlock {
@@ -48,9 +47,8 @@ fn enqueue(block: Id, delay_secs: f64) {
         return;
     }
     // SAFETY: `block` is a live Objective-C block handed to us by the guest.
-    let copied = unsafe {
-        unloved_darwin::dispatch::darwin_block_copy(block.cast::<c_void>())
-    } as usize;
+    let copied =
+        unsafe { unloved_darwin::dispatch::darwin_block_copy(block.cast::<c_void>()) } as usize;
     if copied == 0 {
         return;
     }
@@ -65,7 +63,10 @@ fn enqueue(block: Id, delay_secs: f64) {
     };
     let mut q = queue().lock().unwrap();
     // Always order by deadline so delayed tasks at the front never starve immediate tasks.
-    let pos = q.iter().position(|t| t.fire_at > task.fire_at).unwrap_or(q.len());
+    let pos = q
+        .iter()
+        .position(|t| t.fire_at > task.fire_at)
+        .unwrap_or(q.len());
     q.insert(pos, task);
 }
 
@@ -149,7 +150,10 @@ pub fn install_flutter_runloop_overrides() {
         // SAFETY: `cls` is a live class, `imp` is a valid extern "C" function.
         class_add_method(cls, sel, imp, ptr::null());
     };
-    add("performBlock:", run_loop_perform_block as *const () as usize);
+    add(
+        "performBlock:",
+        run_loop_perform_block as *const () as usize,
+    );
     add(
         "performAfterDelay:block:",
         run_loop_perform_after_delay as *const () as usize,

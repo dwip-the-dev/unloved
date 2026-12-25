@@ -161,11 +161,7 @@ pub unsafe extern "C" fn darwin_read(fd: c_int, buf: *mut c_void, count: usize) 
 ///
 /// # Safety
 /// `iov` must be readable for `iovcnt` valid `iovec` descriptors.
-pub unsafe extern "C" fn darwin_readv(
-    fd: c_int,
-    iov: *const libc::iovec,
-    iovcnt: c_int,
-) -> isize {
+pub unsafe extern "C" fn darwin_readv(fd: c_int, iov: *const libc::iovec, iovcnt: c_int) -> isize {
     let rc = unsafe { libc::readv(fd, iov, iovcnt) };
     if rc < 0 {
         sync_darwin_errno_from_host();
@@ -177,11 +173,7 @@ pub unsafe extern "C" fn darwin_readv(
 ///
 /// # Safety
 /// `iov` must be readable for `iovcnt` valid `iovec` descriptors.
-pub unsafe extern "C" fn darwin_writev(
-    fd: c_int,
-    iov: *const libc::iovec,
-    iovcnt: c_int,
-) -> isize {
+pub unsafe extern "C" fn darwin_writev(fd: c_int, iov: *const libc::iovec, iovcnt: c_int) -> isize {
     let rc = unsafe { libc::writev(fd, iov, iovcnt) };
     if rc < 0 {
         sync_darwin_errno_from_host();
@@ -231,13 +223,8 @@ fn open_virtual_memfd(bytes: &[u8]) -> c_int {
     }
     let mut written = 0usize;
     while written < bytes.len() {
-        let rc = unsafe {
-            libc::write(
-                fd,
-                bytes[written..].as_ptr().cast(),
-                bytes.len() - written,
-            )
-        };
+        let rc =
+            unsafe { libc::write(fd, bytes[written..].as_ptr().cast(), bytes.len() - written) };
         if rc <= 0 {
             unsafe { libc::close(fd) };
             return -1;
@@ -252,10 +239,7 @@ fn open_virtual_memfd(bytes: &[u8]) -> c_int {
 ///
 /// # Safety
 /// `path` and `mode` must be valid NUL-terminated C strings.
-pub unsafe extern "C" fn darwin_fopen(
-    path: *const c_char,
-    mode: *const c_char,
-) -> *mut libc::FILE {
+pub unsafe extern "C" fn darwin_fopen(path: *const c_char, mode: *const c_char) -> *mut libc::FILE {
     if let Some(bytes) = virtual_file_bytes(path) {
         let fd = open_virtual_memfd(bytes);
         if fd >= 0 {
@@ -387,7 +371,7 @@ pub unsafe extern "C" fn darwin_stat(path: *const c_char, buf: *mut DarwinStat) 
         st.st_nlink = 1;
         st.st_size = bytes.len() as i64;
         st.st_blksize = 4096;
-        st.st_blocks = ((bytes.len() + 511) / 512) as i64;
+        st.st_blocks = bytes.len().div_ceil(512) as i64;
         unsafe { *buf = st };
         return 0;
     }

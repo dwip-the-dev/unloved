@@ -463,8 +463,14 @@ mod tests {
         assert_eq!(ct_font_get_size(f), 20.0);
         let ascent = ct_font_get_ascent(f);
         let descent = ct_font_get_descent(f);
-        assert!(ascent > 10.0 && ascent < 30.0, "unexpected ascent: {ascent}");
-        assert!(descent > 1.0 && descent < 15.0, "unexpected descent: {descent}");
+        assert!(
+            ascent > 10.0 && ascent < 30.0,
+            "unexpected ascent: {ascent}"
+        );
+        assert!(
+            descent > 1.0 && descent < 15.0,
+            "unexpected descent: {descent}"
+        );
 
         let line = ct_line_create_with_attributed_string(cfstring_from_str("LocalSend"));
         assert_eq!(ct_line_get_glyph_count(line), 9);

@@ -1,0 +1,37 @@
+name: Bug Report
+description: Report a crash, hang, rendering glitch, DMG error, or wrong behavior in Unloved.
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: What happened?
+      description: A concise summary of the bug and what you expected instead.
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Steps to reproduce
+      placeholder: |
+        1. ./target/release/unloved run /path/to/App.dmg
+        2. Click ...
+    validations:
+      required: true
+  - type: textarea
+    id: env
+    attributes:
+      label: Host Environment
+      placeholder: |
+        - Distro & kernel:
+        - Desktop / session (Wayland/X11):
+        - GPU & driver:
+        - Unloved version / commit:
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Logs (`--verbose` if possible)
+      render: text

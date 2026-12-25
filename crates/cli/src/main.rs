@@ -11,6 +11,7 @@ use serde::Serialize;
 use tracing::{info, warn};
 use unloved_configuration::UnlovedConfig;
 use unloved_diagnostics::init_logging;
+use unloved_dmg::{extract_dmg_app, inspect_dmg, is_dmg_path, DmgInfo};
 use unloved_linker::compatibility::analyze_compatibility;
 use unloved_macho::{parse_file, MachFile};
 use unloved_runtime::run_executable;
@@ -40,9 +41,9 @@ struct Cli {
 
 #[derive(Debug, Subcommand)]
 enum Commands {
-    /// Inspect a Mach-O binary, Universal/Fat binary, or macOS .app bundle
+    /// Inspect a Mach-O binary, Universal/Fat binary, .app bundle, or .dmg image
     Inspect {
-        /// Path to a Mach-O executable, dylib, or .app bundle
+        /// Path to a Mach-O executable, dylib, .app bundle, or .dmg image
         target: PathBuf,
 
         /// Inspect all slices inside a Universal/Fat binary
@@ -60,17 +61,25 @@ enum Commands {
         /// Output inspection result as JSON
         #[arg(long)]
         json: bool,
+
+        /// Select a specific .app bundle when inspecting a .dmg
+        #[arg(long, value_name = "NAME")]
+        app: Option<String>,
     },
 
-    /// Display dynamic library dependencies for a Mach-O binary or .app bundle
+    /// Display dynamic library dependencies for a Mach-O binary, .app bundle, or .dmg image
     Deps {
-        /// Path to a Mach-O executable, dylib, or .app bundle
+        /// Path to a Mach-O executable, dylib, .app bundle, or .dmg image
         target: PathBuf,
+
+        /// Select a specific .app bundle when inspecting a .dmg
+        #[arg(long, value_name = "NAME")]
+        app: Option<String>,
     },
 
-    /// Analyze symbol & framework compatibility gaps for a Mach-O binary or .app bundle
+    /// Analyze symbol & framework compatibility gaps for a Mach-O binary, .app bundle, or .dmg image
     Compatibility {
-        /// Path to a Mach-O executable, dylib, or .app bundle
+        /// Path to a Mach-O executable, dylib, .app bundle, or .dmg image
         target: PathBuf,
 
         /// Output compatibility report as JSON
@@ -80,12 +89,24 @@ enum Commands {
         /// Print all missing symbols instead of category summaries
         #[arg(long)]
         all_symbols: bool,
+
+        /// Select a specific .app bundle when inspecting a .dmg
+        #[arg(long, value_name = "NAME")]
+        app: Option<String>,
     },
 
-    /// Execute a supported macOS Mach-O executable or .app bundle
+    /// Execute a supported macOS Mach-O executable, .app bundle, or .dmg image
     Run {
-        /// Path to a Mach-O executable or .app bundle
+        /// Path to a Mach-O executable, .app bundle, or .dmg image
         target: PathBuf,
+
+        /// Select a specific .app bundle when running a .dmg
+        #[arg(long, value_name = "NAME")]
+        app: Option<String>,
+
+        /// Force re-extraction of a .dmg image instead of reusing the cache
+        #[arg(long)]
+        no_cache: bool,
 
         /// Arguments passed to the guest application
         #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
@@ -98,8 +119,9 @@ enum Commands {
 
 #[derive(Debug, Serialize)]
 struct JsonInspection<'a> {
+    dmg: Option<&'a DmgInfo>,
     bundle: Option<&'a AppBundleInfo>,
-    macho: &'a MachFile,
+    macho: Option<&'a MachFile>,
 }
 
 fn main() -> Result<()> {
@@ -117,6 +139,7 @@ fn main() -> Result<()> {
             segments,
             symbols,
             json,
+            app,
         } => cmd_inspect(
             &target,
             InspectOptions {
@@ -125,15 +148,22 @@ fn main() -> Result<()> {
                 show_symbols: symbols,
             },
             json,
+            app.as_deref(),
         ),
-        Commands::Deps { target } => cmd_deps(&target),
+        Commands::Deps { target, app } => cmd_deps(&target, app.as_deref()),
         Commands::Compatibility {
             target,
             json,
             all_symbols,
-        } => cmd_compatibility(&target, json, all_symbols),
-        Commands::Run { target, args } => {
-            let code = cmd_run(&target, &args)?;
+            app,
+        } => cmd_compatibility(&target, json, all_symbols, app.as_deref()),
+        Commands::Run {
+            target,
+            app,
+            no_cache,
+            args,
+        } => {
+            let code = cmd_run(&target, app.as_deref(), no_cache, &args)?;
             if code != 0 {
                 std::process::exit(code);
             }
@@ -146,19 +176,137 @@ fn main() -> Result<()> {
     }
 }
 
-fn resolve_target(target: &Path) -> Result<(Option<AppBundleInfo>, PathBuf)> {
+fn resolve_target(
+    target: &Path,
+    app_name: Option<&str>,
+    no_cache: bool,
+) -> Result<(Option<DmgInfo>, Option<AppBundleInfo>, PathBuf)> {
     if target.is_dir() {
         let bundle = inspect_app_bundle(target)?;
         let exec = bundle.main_executable.clone();
-        Ok((Some(bundle), exec))
+        Ok((None, Some(bundle), exec))
+    } else if is_dmg_path(target) {
+        let dmg_info = inspect_dmg(target)
+            .with_context(|| format!("failed to inspect DMG image at {}", target.display()))?;
+        let extracted = extract_dmg_app(target, app_name, no_cache)
+            .with_context(|| format!("failed to extract app bundle from {}", target.display()))?;
+        if extracted.cache_hit {
+            info!(
+                "Using cached DMG app '{}' at {}",
+                extracted.app_name,
+                extracted.app_path.display()
+            );
+        } else {
+            info!(
+                "Extracted DMG app '{}' to {}",
+                extracted.app_name,
+                extracted.app_path.display()
+            );
+        }
+        let bundle = inspect_app_bundle(&extracted.app_path)?;
+        let exec = bundle.main_executable.clone();
+        Ok((Some(dmg_info), Some(bundle), exec))
     } else {
-        Ok((None, target.to_path_buf()))
+        Ok((None, None, target.to_path_buf()))
     }
 }
 
-fn cmd_inspect(target: &Path, opts: InspectOptions, json: bool) -> Result<()> {
+fn print_dmg_header(info: &DmgInfo) {
+    println!("UNLOVED DMG INSPECTOR");
+    println!("Image: {}", info.path.display());
+    println!("Container: {}", info.format);
+    if let Some(ref t) = info.trailer {
+        println!(
+            "UDIF: version={}, sectors={}, data_fork={} bytes, xml_plist={} bytes",
+            t.version, t.sector_count, t.data_fork_length, t.xml_length
+        );
+    }
+    println!(
+        "Volume: {} (v{}, block_size={}, files={}, folders={}{})",
+        info.volume.format,
+        info.volume.version,
+        info.volume.block_size,
+        info.volume.file_count,
+        info.volume.folder_count,
+        info.volume
+            .label
+            .as_deref()
+            .map(|l| format!(", label='{l}'"))
+            .unwrap_or_default()
+    );
+    if !info.partitions.is_empty() {
+        println!("Partitions:");
+        for p in &info.partitions {
+            let codecs = if p.codecs.is_empty() {
+                "none".to_string()
+            } else {
+                p.codecs.join(", ")
+            };
+            println!(
+                "  [{:>2}] {} ({} bytes, codecs: {})",
+                p.id, p.name, p.size_bytes, codecs
+            );
+        }
+    }
+    if !info.app_bundles.is_empty() {
+        println!("App Bundles: {}", info.app_bundles.join(", "));
+    }
+    println!();
+}
+
+fn cmd_inspect(
+    target: &Path,
+    opts: InspectOptions,
+    json: bool,
+    app_name: Option<&str>,
+) -> Result<()> {
     info!("Unloved Mach-O Inspector v{}", env!("CARGO_PKG_VERSION"));
-    let (bundle, binary_path) = resolve_target(target)?;
+    if is_dmg_path(target) {
+        let dmg_info = inspect_dmg(target)
+            .with_context(|| format!("failed to inspect DMG image at {}", target.display()))?;
+        if dmg_info.app_bundles.is_empty() {
+            if json {
+                let payload = JsonInspection {
+                    dmg: Some(&dmg_info),
+                    bundle: None,
+                    macho: None,
+                };
+                println!("{}", serde_json::to_string_pretty(&payload)?);
+            } else {
+                print_dmg_header(&dmg_info);
+                println!("No .app bundles found inside DMG.");
+            }
+            return Ok(());
+        }
+        let extracted = extract_dmg_app(target, app_name, false)?;
+        let bundle = inspect_app_bundle(&extracted.app_path)?;
+        let parsed = parse_file(&bundle.main_executable).with_context(|| {
+            format!(
+                "failed to parse Mach-O binary at {}",
+                bundle.main_executable.display()
+            )
+        })?;
+        if json {
+            let payload = JsonInspection {
+                dmg: Some(&dmg_info),
+                bundle: Some(&bundle),
+                macho: Some(&parsed),
+            };
+            println!("{}", serde_json::to_string_pretty(&payload)?);
+            return Ok(());
+        }
+        print_dmg_header(&dmg_info);
+        print_bundle_header(&bundle);
+        let label = bundle
+            .main_executable
+            .file_name()
+            .map(|s| s.to_string_lossy().into_owned())
+            .unwrap_or_else(|| bundle.main_executable.display().to_string());
+        print_mach_file(&label, &parsed, &opts);
+        return Ok(());
+    }
+
+    let (dmg, bundle, binary_path) = resolve_target(target, app_name, false)?;
     let parsed = parse_file(&binary_path)
         .with_context(|| format!("failed to parse Mach-O binary at {}", binary_path.display()))?;
 
@@ -172,8 +320,9 @@ fn cmd_inspect(target: &Path, opts: InspectOptions, json: bool) -> Result<()> {
 
     if json {
         let payload = JsonInspection {
+            dmg: dmg.as_ref(),
             bundle: bundle.as_ref(),
-            macho: &parsed,
+            macho: Some(&parsed),
         };
         println!("{}", serde_json::to_string_pretty(&payload)?);
         return Ok(());
@@ -191,8 +340,8 @@ fn cmd_inspect(target: &Path, opts: InspectOptions, json: bool) -> Result<()> {
     Ok(())
 }
 
-fn cmd_deps(target: &Path) -> Result<()> {
-    let (bundle, binary_path) = resolve_target(target)?;
+fn cmd_deps(target: &Path, app_name: Option<&str>) -> Result<()> {
+    let (_dmg, bundle, binary_path) = resolve_target(target, app_name, false)?;
     let parsed = parse_file(&binary_path)
         .with_context(|| format!("failed to parse Mach-O binary at {}", binary_path.display()))?;
 
@@ -210,8 +359,13 @@ fn cmd_deps(target: &Path) -> Result<()> {
     Ok(())
 }
 
-fn cmd_compatibility(target: &Path, json: bool, all_symbols: bool) -> Result<()> {
-    let (_bundle, binary_path) = resolve_target(target)?;
+fn cmd_compatibility(
+    target: &Path,
+    json: bool,
+    all_symbols: bool,
+    app_name: Option<&str>,
+) -> Result<()> {
+    let (_dmg, _bundle, binary_path) = resolve_target(target, app_name, false)?;
     let report = analyze_compatibility(&binary_path).with_context(|| {
         format!(
             "failed to analyze compatibility for {}",
@@ -279,8 +433,8 @@ fn cmd_compatibility(target: &Path, json: bool, all_symbols: bool) -> Result<()>
     Ok(())
 }
 
-fn cmd_run(target: &Path, args: &[String]) -> Result<i32> {
-    let (_bundle, binary_path) = resolve_target(target)?;
+fn cmd_run(target: &Path, app_name: Option<&str>, no_cache: bool, args: &[String]) -> Result<i32> {
+    let (_dmg, _bundle, binary_path) = resolve_target(target, app_name, no_cache)?;
     let code = run_executable(&binary_path, args)?;
     Ok(code)
 }
