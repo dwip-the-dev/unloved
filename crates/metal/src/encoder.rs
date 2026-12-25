@@ -1303,10 +1303,13 @@ extern "C" fn cb_error(_this: Id, _cmd: Sel) -> Id {
     ptr::null_mut()
 }
 extern "C" fn cb_device(this: Id, _cmd: Sel) -> Id {
-    COMMAND_BUFFERS
+    match COMMAND_BUFFERS
         .with(this, |s| s.device as Id)
         .filter(|p| !p.is_null())
-        .unwrap_or_else(|| crate::mtl_create_system_default_device())
+    {
+        Some(dev) => dev,
+        None => crate::mtl_create_system_default_device(),
+    }
 }
 extern "C" fn cb_add_completed_handler(this: Id, _cmd: Sel, block: *mut c_void) {
     if block.is_null() {
