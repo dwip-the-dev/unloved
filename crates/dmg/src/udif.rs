@@ -415,7 +415,11 @@ fn parse_blkx_plist(xml: &[u8]) -> Result<Vec<UdifPartition>, DmgError> {
             }
             Ok(Event::Text(e)) => {
                 if collecting_tag.is_some() {
-                    text_buf.push_str(&e.unescape().unwrap_or_default());
+                    let decoded = e.decode().unwrap_or_default();
+                    match quick_xml::escape::unescape(&decoded) {
+                        Ok(unescaped) => text_buf.push_str(&unescaped),
+                        Err(_) => text_buf.push_str(&decoded),
+                    }
                 }
             }
             Ok(Event::End(e)) => {
