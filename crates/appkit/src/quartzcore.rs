@@ -417,11 +417,14 @@ extern "C" fn nsevent_window_number(this: Id, _cmd: Sel) -> isize {
 }
 
 extern "C" fn nsevent_timestamp(this: Id, _cmd: Sel) -> f64 {
-    event_store()
+    match event_store()
         .lock()
         .ok()
         .and_then(|st| st.get(&(this as usize)).map(|e| e.timestamp))
-        .unwrap_or_else(|| ca_current_media_time())
+    {
+        Some(ts) => ts,
+        None => ca_current_media_time(),
+    }
 }
 
 extern "C" fn nsevent_modifier_flags(this: Id, _cmd: Sel) -> u64 {
