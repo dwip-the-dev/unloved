@@ -2,7 +2,7 @@
 //! swapchain and the Linux window compositor.
 
 use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 
 use unloved_objc::{register_native_class, Id, ObjcObject, Sel};
@@ -89,6 +89,9 @@ pub(crate) static DRAWABLES: Store<DrawableState> = Store::new();
 /// The latest frame published to the Linux window (RGBA8).
 static LAST_FRAME: Mutex<Option<PresentedFrame>> = Mutex::new(None);
 
+/// Monotonic generation counter incremented every time a new frame is published.
+static FRAME_GENERATION: AtomicU64 = AtomicU64::new(0);
+
 /// Returns the most recently presented frame, if any.
 ///
 /// This is intentionally non-destructive: the window compositor samples it
@@ -98,9 +101,29 @@ pub fn take_presented_frame() -> Option<PresentedFrame> {
     LAST_FRAME.lock().unwrap().clone()
 }
 
+/// Returns a clone of the most recently presented frame only when its
+/// generation is strictly newer than `last_gen`, updating `last_gen`.
+///
+/// Avoids cloning multi-megabyte framebuffers on ticks where no new Metal frame
+/// has been published.
+#[must_use]
+pub fn take_presented_frame_if_newer(last_gen: &mut u64) -> Option<PresentedFrame> {
+    let cur = FRAME_GENERATION.load(Ordering::Acquire);
+    if cur == *last_gen {
+        return None;
+    }
+    let guard = LAST_FRAME.lock().unwrap();
+    let frame = guard.clone();
+    if frame.is_some() {
+        *last_gen = cur;
+    }
+    frame
+}
+
 /// Publishes an RGBA frame as the latest presented frame.
 pub fn publish_frame(frame: PresentedFrame) {
     *LAST_FRAME.lock().unwrap() = Some(frame);
+    FRAME_GENERATION.fetch_add(1, Ordering::Release);
 }
 
 /// Publishes the texture of a `CAMetalDrawable` to the window.
@@ -137,12 +160,12 @@ pub fn set_buffer_bytes(buffer: Id, bytes: Vec<u8>) {
 /// texture directly.
 pub fn set_texture_frame(texture: Id, frame: PresentedFrame) {
     TEXTURES.with_or_default(texture, |t| {
-        t.image = Image {
+        t.image = std::sync::Arc::new(Image {
             width: frame.width,
             height: frame.height,
             pixel_format: t.image.pixel_format,
             rgba: frame.rgba,
-        };
+        });
     });
 }
 
@@ -312,7 +335,7 @@ extern "C" fn layer_next_drawable(this: Id, _cmd: Sel) -> Id {
         );
     }
     let texture = create_texture(TextureState {
-        image: Image::new(width, height, state.pixel_format),
+        image: std::sync::Arc::new(Image::new(width, height, state.pixel_format)),
         usage: 0,
         storage_mode: 0,
         mipmap_levels: 1,
@@ -500,7 +523,7 @@ mod tests {
         assert_eq!(TEXTURES.with(texture, |t| t.image.width), Some(32));
         assert_eq!(TEXTURES.with(texture, |t| t.image.height), Some(16));
         // Presenting publishes the texture contents as the latest frame.
-        TEXTURES.with_mut(texture, |t| t.image.clear([1, 2, 3, 255]));
+        TEXTURES.with_mut(texture, |t| std::sync::Arc::make_mut(&mut t.image).clear([1, 2, 3, 255]));
         drawable_present(drawable, ptr::null_mut());
         let frame = take_presented_frame().expect("frame published");
         assert_eq!((frame.width, frame.height), (32, 16));

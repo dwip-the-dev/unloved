@@ -1725,8 +1725,16 @@ extern "C" fn guest_macho_dlopen(
     let Ok((image, bytes)) = read_x86_64_macho_file(&p) else {
         return std::ptr::null_mut();
     };
-    let Ok(mapped) = MappedImage::load(&image, &bytes) else {
+    let Ok(mut mapped) = MappedImage::load(&image, &bytes) else {
         return std::ptr::null_mut();
+    };
+    let resolver = SymbolResolver::new();
+    let link_summary = match link_image(&image, &bytes, &mut mapped, &resolver) {
+        Ok(s) => s,
+        Err(err) => {
+            warn!("guest dlopen failed to link '{}': {err}", raw);
+            LinkSummary::default()
+        }
     };
     let Ok(exports) = extract_exports(&image, &bytes, mapped.slide()) else {
         return std::ptr::null_mut();
@@ -1756,8 +1764,17 @@ extern "C" fn guest_macho_dlopen(
             unloved_darwin::dyld::register_guest_global_symbol(name, addr);
         }
     }
-    info!("guest dlopen mapped '{}' ({} exports)", raw, exports.len());
-    let handle = canonical.to_string_lossy().len() | 0x0000_d200_0000_0000;
+    info!(
+        "guest dlopen mapped '{}' ({} exports, {} rebased, {} bound)",
+        raw,
+        exports.len(),
+        link_summary.rebased_pointers,
+        link_summary.bound_symbols
+    );
+    static NEXT_HANDLE_ID: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(1);
+    let handle =
+        0x0000_d200_0000_0000 | NEXT_HANDLE_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     guest_dl_handle_registry()
         .lock()
         .unwrap()
@@ -1774,8 +1791,24 @@ extern "C" fn guest_macho_dlsym(
         return std::ptr::null_mut();
     }
     let name = unsafe { std::ffi::CStr::from_ptr(symbol) }.to_string_lossy();
-    unloved_darwin::dyld::lookup_guest_global_symbol(&name)
-        .map_or(std::ptr::null_mut(), |addr| addr as *mut std::ffi::c_void)
+    if let Some(addr) = unloved_darwin::dyld::lookup_guest_global_symbol(&name) {
+        return addr as *mut std::ffi::c_void;
+    }
+    // Fall back to Unloved's HLE frameworks and runtime libraries so Dart FFI
+    // and plugin `dlsym(RTLD_DEFAULT, ...)` lookups find Foundation/AppKit/Darwin APIs.
+    let hle = resolve_foundation_symbol(&name)
+        .or_else(|| resolve_corefoundation_symbol(&name))
+        .or_else(|| resolve_appkit_symbol(&name))
+        .or_else(|| resolve_coregraphics_symbol(&name))
+        .or_else(|| resolve_coretext_symbol(&name))
+        .or_else(|| resolve_metal_symbol(&name))
+        .or_else(|| resolve_security_symbol(&name))
+        .or_else(|| resolve_objc_symbol(&name))
+        .or_else(|| resolve_swift_symbol(&name))
+        .or_else(|| resolve_network_symbol(&name))
+        .or_else(|| resolve_mach_symbol(&name))
+        .or_else(|| resolve_libsystem_symbol(&name));
+    hle.map_or(std::ptr::null_mut(), |addr| addr as *mut std::ffi::c_void)
 }
 
 /// Installs the guest Mach-O `dlopen`/`dlsym` hooks for this process and

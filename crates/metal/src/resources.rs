@@ -2,6 +2,7 @@
 
 use std::ffi::c_void;
 use std::ptr;
+use std::sync::Arc;
 
 use unloved_objc::{register_native_class, Id, ObjcObject, Sel};
 
@@ -13,7 +14,7 @@ use crate::{alloc_instance_of, cfstring_ref};
 /// State backing an `MTLTexture`.
 #[derive(Clone, Debug)]
 pub(crate) struct TextureState {
-    pub(crate) image: Image,
+    pub(crate) image: Arc<Image>,
     pub(crate) usage: usize,
     pub(crate) storage_mode: usize,
     pub(crate) mipmap_levels: usize,
@@ -26,7 +27,7 @@ pub(crate) struct TextureState {
 impl Default for TextureState {
     fn default() -> Self {
         Self {
-            image: Image::new(1, 1, PIXEL_FORMAT_RGBA8_UNORM),
+            image: Arc::new(Image::new(1, 1, PIXEL_FORMAT_RGBA8_UNORM)),
             usage: 0,
             storage_mode: 0,
             mipmap_levels: 1,
@@ -111,11 +112,11 @@ extern "C" fn texture_replace_region(
     this: Id,
     _cmd: Sel,
     region: MTLRegion,
-    _mipmap_level: usize,
+    mipmap_level: usize,
     bytes: *const c_void,
     bytes_per_row: usize,
 ) {
-    if bytes.is_null() || bytes_per_row == 0 {
+    if mipmap_level > 0 || bytes.is_null() || bytes_per_row == 0 {
         return;
     }
     let bpp = TEXTURES
@@ -132,9 +133,22 @@ extern "C" fn texture_replace_region(
     let height = region.size.height.min(4096);
     let _ = bpp;
     TEXTURES.with_or_default(this, |t| {
-        t.image
+        Arc::make_mut(&mut t.image)
             .replace_region(region.origin.x, region.origin.y, width, height, src, bytes_per_row);
     });
+}
+
+extern "C" fn texture_replace_region_slice(
+    this: Id,
+    cmd: Sel,
+    region: MTLRegion,
+    mipmap_level: usize,
+    _slice: usize,
+    bytes: *const c_void,
+    bytes_per_row: usize,
+    _bytes_per_image: usize,
+) {
+    texture_replace_region(this, cmd, region, mipmap_level, bytes, bytes_per_row);
 }
 
 extern "C" fn texture_get_bytes(
@@ -178,12 +192,12 @@ extern "C" fn texture_new_view(
 ) -> Id {
     let state = TEXTURES
         .with(this, |t| TextureState {
-            image: Image {
+            image: Arc::new(Image {
                 width: t.image.width,
                 height: t.image.height,
                 pixel_format,
                 rgba: t.image.rgba.clone(),
-            },
+            }),
             ..t.clone()
         })
         .unwrap_or_default();
@@ -285,7 +299,7 @@ pub(crate) fn register_resource_classes() {
             ),
             (
                 "replaceRegion:mipmapLevel:slice:withBytes:bytesPerRow:bytesPerImage:",
-                texture_replace_region as *const () as usize,
+                texture_replace_region_slice as *const () as usize,
             ),
             ("getBytes:bytesPerRow:region:", texture_get_bytes as *const () as usize),
             (
@@ -337,7 +351,7 @@ mod tests {
     fn texture_round_trips_through_replace_and_get_bytes() {
         crate::ensure_metal_initialized();
         let mut state = TextureState::default();
-        state.image = Image::new(4, 4, PIXEL_FORMAT_BGRA8_UNORM);
+        state.image = Arc::new(Image::new(4, 4, PIXEL_FORMAT_BGRA8_UNORM));
         let tex = create_texture(state);
         let src: Vec<u8> = (0..64).collect();
         texture_replace_region(

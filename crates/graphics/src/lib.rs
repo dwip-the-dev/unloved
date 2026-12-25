@@ -172,13 +172,12 @@ impl Framebuffer {
     /// Copies pixels into a `softbuffer` destination slice.
     /// Converts the XRGB pixels into tightly packed RGBA8 bytes for GPU upload.
     pub fn copy_rgba8_into(&self, dst: &mut Vec<u8>) {
-        dst.clear();
-        dst.reserve(self.pixels.len() * 4);
-        for px in &self.pixels {
-            dst.push(((px >> 16) & 0xff) as u8);
-            dst.push(((px >> 8) & 0xff) as u8);
-            dst.push((px & 0xff) as u8);
-            dst.push(0xff);
+        dst.resize(self.pixels.len() * 4, 0xff);
+        for (&px, chunk) in self.pixels.iter().zip(dst.chunks_exact_mut(4)) {
+            chunk[0] = ((px >> 16) & 0xff) as u8;
+            chunk[1] = ((px >> 8) & 0xff) as u8;
+            chunk[2] = (px & 0xff) as u8;
+            chunk[3] = 0xff;
         }
     }
 

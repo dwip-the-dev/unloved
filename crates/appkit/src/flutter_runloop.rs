@@ -69,16 +69,20 @@ fn enqueue(block: Id, delay_secs: f64) {
     q.insert(pos, task);
 }
 
-/// Runs every due task on the calling thread (the main thread).
+/// Runs due tasks on the calling thread (the main thread).
 ///
+/// Caps work per call so self-rescheduling tasks yield back to the window
+/// event loop, `pump_main_runloop()`, and frame presentation.
 /// Returns how many task blocks were executed.
 pub fn flush_pending_tasks() -> usize {
+    let now = Instant::now();
     let mut ran = 0usize;
-    loop {
+    const MAX_TASKS_PER_FLUSH: usize = 64;
+    while ran < MAX_TASKS_PER_FLUSH {
         let next = {
             let mut q = queue().lock().unwrap();
             match q.front() {
-                Some(t) if t.fire_at <= Instant::now() => q.pop_front(),
+                Some(t) if t.fire_at <= now => q.pop_front(),
                 _ => None,
             }
         };
@@ -90,6 +94,7 @@ pub fn flush_pending_tasks() -> usize {
         if let Some(invoke) = blk.invoke {
             unsafe { invoke(task.block as *mut c_void) };
         }
+        unsafe { unloved_darwin::dispatch::darwin_block_release(task.block as *mut c_void) };
         ran += 1;
     }
     ran
@@ -154,7 +159,10 @@ pub fn install_flutter_runloop_overrides() {
         run_loop_poll_once as *const () as usize,
     );
 
-    // The class methods live on the metaclass.
+    // Only override `mainRunLoop` if we want to redirect ObjC callers; leave
+    // `ensureMainLoopInitialized` intact so Flutter's internal Swift global
+    // `_mainRunLoop` is initialized for direct Swift callers on the raster thread.
+    let _ = run_loop_ensure_initialized;
     let meta = unsafe { unloved_objc::objc_get_meta_class(FLUTTER_RUN_LOOP_CLASS_CSTR.as_ptr()) };
     if !meta.is_null() {
         let add_meta = |name: &str, imp: usize| {
@@ -163,10 +171,6 @@ pub fn install_flutter_runloop_overrides() {
             // SAFETY: `meta` is a live metaclass.
             class_add_method(meta, sel, imp, ptr::null());
         };
-        add_meta(
-            "ensureMainLoopInitialized",
-            run_loop_ensure_initialized as *const () as usize,
-        );
         add_meta("mainRunLoop", run_loop_token as *const () as usize);
     }
 

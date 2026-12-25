@@ -306,8 +306,245 @@ extern "C" fn nsvc_is_view_loaded(this: Id, _cmd: Sel) -> bool {
     vc_views().lock().unwrap().contains_key(&(this as usize))
 }
 
+#[derive(Clone, Debug)]
+pub struct EventState {
+    pub event_type: usize,
+    pub location_in_window: unloved_coregraphics::CGPoint,
+    pub window: usize,
+    pub window_number: isize,
+    pub timestamp: f64,
+    pub modifier_flags: u64,
+    pub button_number: isize,
+    pub click_count: isize,
+    pub scrolling_delta_x: f64,
+    pub scrolling_delta_y: f64,
+    pub has_precise_scrolling_deltas: bool,
+    pub key_code: u16,
+    pub characters: String,
+    pub characters_ignoring_modifiers: String,
+    pub is_a_repeat: bool,
+}
+
+impl Default for EventState {
+    fn default() -> Self {
+        Self {
+            event_type: 0,
+            location_in_window: unloved_coregraphics::CGPoint { x: 0.0, y: 0.0 },
+            window: 0,
+            window_number: 1,
+            timestamp: 0.0,
+            modifier_flags: 0,
+            button_number: 0,
+            click_count: 1,
+            scrolling_delta_x: 0.0,
+            scrolling_delta_y: 0.0,
+            has_precise_scrolling_deltas: false,
+            key_code: 0,
+            characters: String::new(),
+            characters_ignoring_modifiers: String::new(),
+            is_a_repeat: false,
+        }
+    }
+}
+
+fn event_store() -> &'static Mutex<HashMap<usize, EventState>> {
+    static EVENTS: OnceLock<Mutex<HashMap<usize, EventState>>> = OnceLock::new();
+    EVENTS.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn mouse_loc_store() -> &'static Mutex<(f64, f64)> {
+    static LOC: OnceLock<Mutex<(f64, f64)>> = OnceLock::new();
+    LOC.get_or_init(|| Mutex::new((0.0, 0.0)))
+}
+
+/// Updates the screen-space cursor position reported by `[NSEvent mouseLocation]`.
+pub fn set_mouse_location(x: f64, y: f64) {
+    if let Ok(mut loc) = mouse_loc_store().lock() {
+        *loc = (x, y);
+    }
+}
+
+/// Allocates a real `NSEvent` instance populated with `state`.
+pub fn create_nsevent(state: EventState) -> Id {
+    let cls = unsafe { unloved_objc::objc_get_class(c"NSEvent".as_ptr()) };
+    if cls.is_null() {
+        return ptr::null_mut();
+    }
+    let obj = unloved_objc::objc_alloc_instance(cls);
+    if !obj.is_null() {
+        if let Ok(mut st) = event_store().lock() {
+            st.insert(obj as usize, state);
+        }
+    }
+    obj
+}
+
+extern "C" fn nsevent_mouse_location(_cls: Id, _cmd: Sel) -> unloved_coregraphics::CGPoint {
+    let (x, y) = mouse_loc_store().lock().map(|l| *l).unwrap_or((0.0, 0.0));
+    unloved_coregraphics::CGPoint { x, y }
+}
+
+extern "C" fn nsevent_type(this: Id, _cmd: Sel) -> usize {
+    event_store()
+        .lock()
+        .ok()
+        .and_then(|st| st.get(&(this as usize)).map(|e| e.event_type))
+        .unwrap_or(0)
+}
+
+extern "C" fn nsevent_location_in_window(this: Id, _cmd: Sel) -> unloved_coregraphics::CGPoint {
+    event_store()
+        .lock()
+        .ok()
+        .and_then(|st| st.get(&(this as usize)).map(|e| e.location_in_window))
+        .unwrap_or(unloved_coregraphics::CGPoint { x: 0.0, y: 0.0 })
+}
+
+extern "C" fn nsevent_window(this: Id, _cmd: Sel) -> Id {
+    event_store()
+        .lock()
+        .ok()
+        .and_then(|st| st.get(&(this as usize)).map(|e| e.window as Id))
+        .unwrap_or(ptr::null_mut())
+}
+
+extern "C" fn nsevent_window_number(this: Id, _cmd: Sel) -> isize {
+    event_store()
+        .lock()
+        .ok()
+        .and_then(|st| st.get(&(this as usize)).map(|e| e.window_number))
+        .unwrap_or(1)
+}
+
+extern "C" fn nsevent_timestamp(this: Id, _cmd: Sel) -> f64 {
+    event_store()
+        .lock()
+        .ok()
+        .and_then(|st| st.get(&(this as usize)).map(|e| e.timestamp))
+        .unwrap_or_else(|| ca_current_media_time())
+}
+
+extern "C" fn nsevent_modifier_flags(this: Id, _cmd: Sel) -> u64 {
+    event_store()
+        .lock()
+        .ok()
+        .and_then(|st| st.get(&(this as usize)).map(|e| e.modifier_flags))
+        .unwrap_or(0)
+}
+
+extern "C" fn nsevent_button_number(this: Id, _cmd: Sel) -> isize {
+    event_store()
+        .lock()
+        .ok()
+        .and_then(|st| st.get(&(this as usize)).map(|e| e.button_number))
+        .unwrap_or(0)
+}
+
+extern "C" fn nsevent_click_count(this: Id, _cmd: Sel) -> isize {
+    event_store()
+        .lock()
+        .ok()
+        .and_then(|st| st.get(&(this as usize)).map(|e| e.click_count))
+        .unwrap_or(1)
+}
+
+extern "C" fn nsevent_scrolling_delta_x(this: Id, _cmd: Sel) -> f64 {
+    event_store()
+        .lock()
+        .ok()
+        .and_then(|st| st.get(&(this as usize)).map(|e| e.scrolling_delta_x))
+        .unwrap_or(0.0)
+}
+
+extern "C" fn nsevent_scrolling_delta_y(this: Id, _cmd: Sel) -> f64 {
+    event_store()
+        .lock()
+        .ok()
+        .and_then(|st| st.get(&(this as usize)).map(|e| e.scrolling_delta_y))
+        .unwrap_or(0.0)
+}
+
+extern "C" fn nsevent_has_precise_scroll(this: Id, _cmd: Sel) -> bool {
+    event_store()
+        .lock()
+        .ok()
+        .and_then(|st| {
+            st.get(&(this as usize))
+                .map(|e| e.has_precise_scrolling_deltas)
+        })
+        .unwrap_or(false)
+}
+
+extern "C" fn nsevent_key_code(this: Id, _cmd: Sel) -> u16 {
+    event_store()
+        .lock()
+        .ok()
+        .and_then(|st| st.get(&(this as usize)).map(|e| e.key_code))
+        .unwrap_or(0)
+}
+
+extern "C" fn nsevent_characters(this: Id, _cmd: Sel) -> Id {
+    let s = event_store()
+        .lock()
+        .ok()
+        .and_then(|st| st.get(&(this as usize)).map(|e| e.characters.clone()))
+        .unwrap_or_default();
+    cfstring_from_str(&s).cast_mut().cast()
+}
+
+extern "C" fn nsevent_characters_no_mods(this: Id, _cmd: Sel) -> Id {
+    let s = event_store()
+        .lock()
+        .ok()
+        .and_then(|st| {
+            st.get(&(this as usize))
+                .map(|e| e.characters_ignoring_modifiers.clone())
+        })
+        .unwrap_or_default();
+    cfstring_from_str(&s).cast_mut().cast()
+}
+
+extern "C" fn nsevent_is_repeat(this: Id, _cmd: Sel) -> bool {
+    event_store()
+        .lock()
+        .ok()
+        .and_then(|st| st.get(&(this as usize)).map(|e| e.is_a_repeat))
+        .unwrap_or(false)
+}
+
+extern "C" fn nsevent_zero_usize(_this: Id, _cmd: Sel) -> usize {
+    0
+}
+
+extern "C" fn nsevent_zero_f64(_this: Id, _cmd: Sel) -> f64 {
+    0.0
+}
+
 extern "C" fn nsevent_add_local_monitor(_cls: Id, _cmd: Sel, _mask: u64, _handler: Id) -> Id {
     ptr::null_mut()
+}
+
+extern "C" fn nsevent_enter_exit_event(
+    _cls: Id,
+    _cmd: Sel,
+    event_type: usize,
+    location: unloved_coregraphics::CGPoint,
+    modifier_flags: u64,
+    timestamp: f64,
+    window_number: isize,
+    _context: Id,
+    _event_number: isize,
+    _tracking_number: isize,
+    _user_data: *mut std::ffi::c_void,
+) -> Id {
+    create_nsevent(EventState {
+        event_type,
+        location_in_window: location,
+        modifier_flags,
+        timestamp,
+        window_number,
+        ..EventState::default()
+    })
 }
 
 extern "C" fn objc_singleton(cls: Id, _cmd: Sel) -> Id {
@@ -355,6 +592,33 @@ static CALAYER_CONTENTS: std::sync::OnceLock<
     std::sync::Mutex<std::collections::HashMap<usize, usize>>,
 > = std::sync::OnceLock::new();
 
+static CALAYER_CONTENTS_SCALE: std::sync::OnceLock<
+    std::sync::Mutex<std::collections::HashMap<usize, f64>>,
+> = std::sync::OnceLock::new();
+
+extern "C" fn calayer_set_contents_scale(this: Id, _cmd: Sel, scale: f64) {
+    let val = if scale.is_finite() && scale > 0.0 {
+        scale
+    } else {
+        1.0
+    };
+    CALAYER_CONTENTS_SCALE
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap()
+        .insert(this as usize, val);
+}
+
+extern "C" fn calayer_get_contents_scale(this: Id, _cmd: Sel) -> f64 {
+    CALAYER_CONTENTS_SCALE
+        .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+        .lock()
+        .unwrap()
+        .get(&(this as usize))
+        .copied()
+        .unwrap_or(1.0)
+}
+
 extern "C" fn calayer_class_layer(cls: Id, _cmd: Sel) -> Id {
     unloved_objc::objc_alloc_instance(cls.cast())
 }
@@ -393,6 +657,10 @@ pub fn register_quartzcore_and_extended_appkit() {
         &[
             ("openURL:", objc_ret_false as *const () as usize),
             ("openFile:", objc_ret_false as *const () as usize),
+            (
+                "accessibilityDisplayShouldReduceMotion",
+                objc_ret_false as *const () as usize,
+            ),
         ],
         &[("sharedWorkspace", objc_singleton as *const () as usize)],
     );
@@ -469,11 +737,68 @@ pub fn register_quartzcore_and_extended_appkit() {
         "NSEvent",
         Some("NSObject"),
         obj_sz,
-        &[("description", objc_noop_id as *const () as usize)],
-        &[(
-            "addLocalMonitorForEventsMatchingMask:handler:",
-            nsevent_add_local_monitor as *const () as usize,
-        )],
+        &[
+            ("description", objc_noop_id as *const () as usize),
+            ("type", nsevent_type as *const () as usize),
+            (
+                "locationInWindow",
+                nsevent_location_in_window as *const () as usize,
+            ),
+            ("window", nsevent_window as *const () as usize),
+            ("windowNumber", nsevent_window_number as *const () as usize),
+            ("timestamp", nsevent_timestamp as *const () as usize),
+            (
+                "modifierFlags",
+                nsevent_modifier_flags as *const () as usize,
+            ),
+            ("buttonNumber", nsevent_button_number as *const () as usize),
+            ("clickCount", nsevent_click_count as *const () as usize),
+            (
+                "scrollingDeltaX",
+                nsevent_scrolling_delta_x as *const () as usize,
+            ),
+            (
+                "scrollingDeltaY",
+                nsevent_scrolling_delta_y as *const () as usize,
+            ),
+            ("deltaX", nsevent_scrolling_delta_x as *const () as usize),
+            ("deltaY", nsevent_scrolling_delta_y as *const () as usize),
+            (
+                "hasPreciseScrollingDeltas",
+                nsevent_has_precise_scroll as *const () as usize,
+            ),
+            ("keyCode", nsevent_key_code as *const () as usize),
+            ("characters", nsevent_characters as *const () as usize),
+            (
+                "charactersIgnoringModifiers",
+                nsevent_characters_no_mods as *const () as usize,
+            ),
+            ("isARepeat", nsevent_is_repeat as *const () as usize),
+            ("phase", nsevent_zero_usize as *const () as usize),
+            ("momentumPhase", nsevent_zero_usize as *const () as usize),
+            ("magnification", nsevent_zero_f64 as *const () as usize),
+            ("pressure", nsevent_zero_f64 as *const () as usize),
+            ("eventNumber", nsevent_zero_usize as *const () as usize),
+            ("subtype", nsevent_zero_usize as *const () as usize),
+            (
+                "isDirectionInvertedFromDevice",
+                objc_ret_false as *const () as usize,
+            ),
+        ],
+        &[
+            (
+                "addLocalMonitorForEventsMatchingMask:handler:",
+                nsevent_add_local_monitor as *const () as usize,
+            ),
+            (
+                "enterExitEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:trackingNumber:userData:",
+                nsevent_enter_exit_event as *const () as usize,
+            ),
+            (
+                "mouseLocation",
+                nsevent_mouse_location as *const () as usize,
+            ),
+        ],
     );
 
     register_native_class(
@@ -527,7 +852,14 @@ pub fn register_quartzcore_and_extended_appkit() {
             ("removeFromSuperlayer", objc_noop_void as *const () as usize),
             ("setFrame:", objc_noop_void as *const () as usize),
             ("setBounds:", objc_noop_void as *const () as usize),
-            ("setContentsScale:", objc_noop_void as *const () as usize),
+            (
+                "setContentsScale:",
+                calayer_set_contents_scale as *const () as usize,
+            ),
+            (
+                "contentsScale",
+                calayer_get_contents_scale as *const () as usize,
+            ),
             ("setZPosition:", objc_noop_void as *const () as usize),
             ("setBackgroundColor:", objc_noop_void as *const () as usize),
             ("setNeedsDisplay:", objc_noop_void as *const () as usize),
@@ -642,23 +974,104 @@ extern "C" fn ns_noop_bool_arg(_this: Id, _cmd: Sel, _val: bool) {}
         ],
     );
 
+    extern "C" fn nsstatusbar_system(cls: Id, _cmd: Sel) -> Id {
+        static BAR: OnceLock<usize> = OnceLock::new();
+        *BAR.get_or_init(|| unloved_objc::objc_alloc_instance(cls.cast()) as usize) as Id
+    }
+    extern "C" fn nsstatusbar_item(_this: Id, _cmd: Sel, _length: f64) -> Id {
+        let cls = unsafe { unloved_objc::objc_get_class(c"NSStatusItem".as_ptr()) };
+        unloved_objc::objc_alloc_instance(cls)
+    }
+    extern "C" fn nsstatusitem_button(_this: Id, _cmd: Sel) -> Id {
+        let cls = unsafe { unloved_objc::objc_get_class(c"NSButton".as_ptr()) };
+        unloved_objc::objc_alloc_instance(cls)
+    }
+    extern "C" fn nsstatusitem_set_menu(_this: Id, _cmd: Sel, _menu: Id) {}
+    extern "C" fn nsimage_alloc_ret(cls: Id, _cmd: Sel, _arg: Id) -> Id {
+        unloved_objc::objc_alloc_instance(cls.cast())
+    }
+    extern "C" fn nsimage_init_ret(this: Id, _cmd: Sel, _arg: Id) -> Id {
+        this
+    }
+    extern "C" fn nsimage_size(_this: Id, _cmd: Sel) -> unloved_coregraphics::CGSize {
+        unloved_coregraphics::CGSize {
+            width: 22.0,
+            height: 22.0,
+        }
+    }
+    extern "C" fn nsimage_set_size(_this: Id, _cmd: Sel, _size: unloved_coregraphics::CGSize) {}
+    register_native_class(
+        "NSImage",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            ("initWithData:", nsimage_init_ret as *const () as usize),
+            ("initWithContentsOfFile:", nsimage_init_ret as *const () as usize),
+            ("initWithContentsOfURL:", nsimage_init_ret as *const () as usize),
+            ("size", nsimage_size as *const () as usize),
+            ("setSize:", nsimage_set_size as *const () as usize),
+            ("setTemplate:", ns_noop_bool_arg as *const () as usize),
+            ("isTemplate", objc_noop_id as *const () as usize),
+            ("description", objc_noop_id as *const () as usize),
+        ],
+        &[
+            ("imageNamed:", nsimage_alloc_ret as *const () as usize),
+            ("imageWithSystemSymbolName:accessibilityDescription:", nsimage_alloc_ret as *const () as usize),
+        ],
+    );
+    register_native_class(
+        "NSButton",
+        Some("NSView"),
+        obj_sz,
+        &[
+            ("setImage:", objc_noop_void as *const () as usize),
+            ("setTitle:", objc_noop_void as *const () as usize),
+            ("setToolTip:", objc_noop_void as *const () as usize),
+            ("setTarget:", objc_noop_void as *const () as usize),
+            ("setAction:", objc_noop_void as *const () as usize),
+            ("setImagePosition:", objc_noop_void as *const () as usize),
+            ("setImageScaling:", objc_noop_void as *const () as usize),
+            ("setEnabled:", ns_noop_bool_arg as *const () as usize),
+        ],
+        &[],
+    );
+    extern "C" fn nsstatusitem_set_length(_this: Id, _cmd: Sel, _length: f64) {}
+    register_native_class(
+        "NSStatusItem",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            ("button", nsstatusitem_button as *const () as usize),
+            ("setMenu:", nsstatusitem_set_menu as *const () as usize),
+            ("setVisible:", ns_noop_bool_arg as *const () as usize),
+            ("setLength:", nsstatusitem_set_length as *const () as usize),
+            ("popUpStatusItemMenu:", objc_noop_void as *const () as usize),
+        ],
+        &[],
+    );
+    register_native_class(
+        "NSStatusBar",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            ("statusItemWithLength:", nsstatusbar_item as *const () as usize),
+            ("removeStatusItem:", objc_noop_void as *const () as usize),
+        ],
+        &[("systemStatusBar", nsstatusbar_system as *const () as usize)],
+    );
+
     for cls in [
         "CAShapeLayer",
         "CATextLayer",
         "CATransaction",
         "NSAccessibilityElement",
-        "NSCursor",
         "NSGraphicsContext",
-        "NSImage",
         "NSImageView",
         "NSMenu",
         "NSMenuItem",
-        "NSOpenPanel",
         "NSPanel",
         "NSPasteboard",
         "NSProgressIndicator",
-        "NSSavePanel",
-        "NSStatusBar",
         "NSTextField",
         "NSTextFieldCell",
         "NSTextInputContext",
@@ -679,6 +1092,63 @@ extern "C" fn ns_noop_bool_arg(_this: Id, _cmd: Sel, _val: bool) {}
             &[],
         );
     }
+    register_native_class(
+        "SMAppService",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            ("status", nsevent_zero_usize as *const () as usize),
+            ("registerAndReturnError:", objc_ret_false as *const () as usize),
+            (
+                "unregisterAndReturnError:",
+                objc_ret_false as *const () as usize,
+            ),
+        ],
+        &[("mainAppService", objc_singleton as *const () as usize)],
+    );
+    register_native_class(
+        "NSCursor",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            ("set", objc_noop_void as *const () as usize),
+            ("push", objc_noop_void as *const () as usize),
+            ("description", objc_noop_id as *const () as usize),
+        ],
+        &[
+            ("pop", objc_noop_void as *const () as usize),
+            ("arrowCursor", objc_singleton as *const () as usize),
+            ("pointingHandCursor", objc_singleton as *const () as usize),
+            ("IBeamCursor", objc_singleton as *const () as usize),
+            (
+                "IBeamCursorForVerticalLayout",
+                objc_singleton as *const () as usize,
+            ),
+            ("crosshairCursor", objc_singleton as *const () as usize),
+            ("openHandCursor", objc_singleton as *const () as usize),
+            ("closedHandCursor", objc_singleton as *const () as usize),
+            (
+                "operationNotAllowedCursor",
+                objc_singleton as *const () as usize,
+            ),
+            ("contextualMenuCursor", objc_singleton as *const () as usize),
+            ("dragCopyCursor", objc_singleton as *const () as usize),
+            ("dragLinkCursor", objc_singleton as *const () as usize),
+            (
+                "disappearingItemCursor",
+                objc_singleton as *const () as usize,
+            ),
+            ("resizeLeftCursor", objc_singleton as *const () as usize),
+            ("resizeRightCursor", objc_singleton as *const () as usize),
+            (
+                "resizeLeftRightCursor",
+                objc_singleton as *const () as usize,
+            ),
+            ("resizeUpCursor", objc_singleton as *const () as usize),
+            ("resizeDownCursor", objc_singleton as *const () as usize),
+            ("resizeUpDownCursor", objc_singleton as *const () as usize),
+        ],
+    );
 }
 
 pub fn resolve_quartzcore_or_extended_appkit(normalized: &str) -> Option<usize> {

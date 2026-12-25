@@ -645,6 +645,12 @@ pub fn resolve_math_and_runtime_symbol(normalized: &str) -> Option<usize> {
         "localeconv_l" => host_rtld_sym("localeconv")?,
         "fopen" | "fopen$DARWIN_EXTSN" => crate::fs::darwin_fopen as *const () as usize,
         "asl_log" => darwin_os_signpost_emit as *const () as usize,
+        "strtod_l" => darwin_strtod_l as *const () as usize,
+        "strtof_l" => darwin_strtof_l as *const () as usize,
+        "strtold_l" => darwin_strtod_l as *const () as usize,
+        "strtoll_l" => darwin_strtoll_l as *const () as usize,
+        "strtoull_l" => darwin_strtoull_l as *const () as usize,
+        "freelocale" => darwin_freelocale as *const () as usize,
         "ldexp" | "frexp" | "modf" | "modff" | "nextafter" | "nextafterf" | "scalbn"
         | "scalbnf" | "nan" | "nanf" | "remainder" | "remainderf" | "remainderl" | "sinl"
         | "cosl" | "tanhf" | "ceill" | "floorl" | "roundl" | "llround" | "llroundf" | "truncl"
@@ -652,16 +658,16 @@ pub fn resolve_math_and_runtime_symbol(normalized: &str) -> Option<usize> {
         | "ilogbf" | "fmal" | "fmodl" | "asprintf" | "vasprintf" | "vfprintf" | "vsnprintf"
         | "sscanf" | "fclose" | "fseek" | "fseeko" | "ftell" | "ftello" | "getc"
         | "getline" | "ungetc" | "getwc" | "ungetwc" | "flockfile" | "funlockfile" | "putc"
-        | "rewind" | "memchr" | "nanosleep" | "sysconf" | "strerror_r" | "strtod" | "strtof"
-        | "strtold" | "strtoll" | "strtoull" | "strtod_l" | "strtof_l" | "strtold_l"
-        | "strtoll_l" | "strtoull_l" | "strcoll_l" | "strxfrm_l" | "strftime_l" | "newlocale"
-        | "freelocale" | "setlocale" | "uselocale" | "wcscoll_l" | "wcsxfrm_l" | "wcslen"
+        | "rewind" | "memchr" | "nanosleep" | "sysconf" | "strtod" | "strtof"
+        | "strtold" | "strtoll" | "strtoull" | "strcoll_l" | "strxfrm_l" | "strftime_l" | "newlocale"
+        | "setlocale" | "uselocale" | "wcscoll_l" | "wcsxfrm_l" | "wcslen"
         | "wcstod" | "wcstof" | "wcstol" | "wcstold" | "wcstoll" | "wcstoul" | "wcstoull"
         | "wmemchr" | "wmemcmp" | "wmemcpy" | "wmemmove" | "wmemset" | "swprintf" | "catopen"
         | "catgets" | "catclose" | "dlerror" | "backtrace" | "sigaction" | "signal"
         | "sigaltstack" | "waitpid" | "posix_spawn" | "vsyslog" | "environ" | "__progname" => {
             return host_rtld_sym(normalized);
         }
+        "strerror_r" => darwin_strerror_r as *const () as usize,
         "dlopen" => darwin_dlopen as *const () as usize,
         "dlsym" => darwin_dlsym as *const () as usize,
 
@@ -670,6 +676,38 @@ pub fn resolve_math_and_runtime_symbol(normalized: &str) -> Option<usize> {
 
     let _unused: (c_uint,) = (0,);
     Some(addr)
+}
+
+/// Darwin/XSI `strerror_r(3)`: writes the error message for a Darwin errno into
+/// `strerrbuf` and returns `0` on success (unlike glibc's GNU `strerror_r`,
+/// which returns `char*`).
+///
+/// # Safety
+/// `strerrbuf` must be writable for `buflen` bytes.
+pub unsafe extern "C" fn darwin_strerror_r(
+    errnum: c_int,
+    strerrbuf: *mut std::ffi::c_char,
+    buflen: usize,
+) -> c_int {
+    if strerrbuf.is_null() || buflen == 0 {
+        return libc::EINVAL;
+    }
+    let linux_err = crate::errno::darwin_errno_to_linux(errnum);
+    let msg_ptr = unsafe { libc::strerror(linux_err) };
+    if msg_ptr.is_null() {
+        return libc::EINVAL;
+    }
+    let msg = unsafe { std::ffi::CStr::from_ptr(msg_ptr) }.to_bytes();
+    let copy_len = msg.len().min(buflen - 1);
+    unsafe {
+        std::ptr::copy_nonoverlapping(msg.as_ptr(), strerrbuf.cast::<u8>(), copy_len);
+        *strerrbuf.add(copy_len) = 0;
+    }
+    if msg.len() >= buflen {
+        libc::ERANGE
+    } else {
+        0
+    }
 }
 
 pub type GuestDlopenFn = extern "C" fn(*const std::ffi::c_char, c_int) -> *mut c_void;
@@ -949,8 +987,84 @@ pub unsafe extern "C" fn darwin_sscanf_l() {
 #[cfg(not(target_arch = "x86_64"))]
 pub unsafe extern "C" fn darwin_sscanf_l() {}
 
+fn c_locale() -> libc::locale_t {
+    static LOC: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *LOC.get_or_init(|| unsafe {
+        libc::newlocale(libc::LC_ALL_MASK, c"C".as_ptr(), ptr::null_mut()) as usize
+    }) as libc::locale_t
+}
+
+#[inline]
+fn resolve_locale(loc: libc::locale_t) -> libc::locale_t {
+    if loc.is_null() { c_locale() } else { loc }
+}
+
+/// # Safety
+/// Arguments must obey C `strtod_l(nptr, endptr, loc)`.
+pub unsafe extern "C" fn darwin_strtod_l(
+    nptr: *const c_char,
+    endptr: *mut *mut c_char,
+    loc: libc::locale_t,
+) -> f64 {
+    unsafe { strtod_l(nptr, endptr, resolve_locale(loc)) }
+}
+
+/// # Safety
+/// Arguments must obey C `strtof_l(nptr, endptr, loc)`.
+pub unsafe extern "C" fn darwin_strtof_l(
+    nptr: *const c_char,
+    endptr: *mut *mut c_char,
+    loc: libc::locale_t,
+) -> f32 {
+    unsafe { strtof_l(nptr, endptr, resolve_locale(loc)) }
+}
+
+/// # Safety
+/// Arguments must obey C `strtoll_l(nptr, endptr, base, loc)`.
+pub unsafe extern "C" fn darwin_strtoll_l(
+    nptr: *const c_char,
+    endptr: *mut *mut c_char,
+    base: c_int,
+    loc: libc::locale_t,
+) -> i64 {
+    unsafe { strtoll_l(nptr, endptr, base, resolve_locale(loc)) }
+}
+
+/// # Safety
+/// Arguments must obey C `strtoull_l(nptr, endptr, base, loc)`.
+pub unsafe extern "C" fn darwin_strtoull_l(
+    nptr: *const c_char,
+    endptr: *mut *mut c_char,
+    base: c_int,
+    loc: libc::locale_t,
+) -> u64 {
+    unsafe { strtoull_l(nptr, endptr, base, resolve_locale(loc)) }
+}
+
+/// # Safety
+/// `loc` must be null or a valid `locale_t` from `newlocale`.
+pub unsafe extern "C" fn darwin_freelocale(loc: libc::locale_t) {
+    if !loc.is_null() && loc != c_locale() {
+        unsafe { libc::freelocale(loc) };
+    }
+}
+
 unsafe extern "C" {
     fn asprintf(strp: *mut *mut c_char, fmt: *const c_char, ...) -> c_int;
+    fn strtod_l(nptr: *const c_char, endptr: *mut *mut c_char, loc: libc::locale_t) -> f64;
+    fn strtof_l(nptr: *const c_char, endptr: *mut *mut c_char, loc: libc::locale_t) -> f32;
+    fn strtoll_l(
+        nptr: *const c_char,
+        endptr: *mut *mut c_char,
+        base: c_int,
+        loc: libc::locale_t,
+    ) -> i64;
+    fn strtoull_l(
+        nptr: *const c_char,
+        endptr: *mut *mut c_char,
+        base: c_int,
+        loc: libc::locale_t,
+    ) -> u64;
 }
 
 /// Drops the Darwin `locale_t` parameter (`rsi`) for `asprintf_l(strp, loc, fmt, ...)`.

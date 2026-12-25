@@ -407,6 +407,38 @@ pub extern "C" fn swift_url_bridge_to_objc(url_obj: Id) -> Id {
     swift_retain(url_obj.cast()).cast()
 }
 
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    r#"
+    .globl unloved_swift_url_file_url_with_path_thunk
+    .type unloved_swift_url_file_url_with_path_thunk, @function
+unloved_swift_url_file_url_with_path_thunk:
+    push rbx
+    mov rbx, rax
+    call {inner_init}
+    test rbx, rbx
+    je 1f
+    mov [rbx], rax
+1:
+    pop rbx
+    ret
+
+    .globl unloved_swift_url_bridge_to_objc_thunk
+    .type unloved_swift_url_bridge_to_objc_thunk, @function
+unloved_swift_url_bridge_to_objc_thunk:
+    mov rdi, [r13]
+    jmp {inner_bridge}
+    "#,
+    inner_init = sym swift_url_file_url_with_path,
+    inner_bridge = sym swift_url_bridge_to_objc,
+);
+
+#[cfg(target_arch = "x86_64")]
+extern "C" {
+    fn unloved_swift_url_file_url_with_path_thunk();
+    fn unloved_swift_url_bridge_to_objc_thunk();
+}
+
 pub extern "C" fn swift_date_now() -> f64 {
     let mut ts = libc::timespec {
         tv_sec: 0,
@@ -589,7 +621,8 @@ pub extern "C" fn swift_sequence_reduce(
     if out_ptr.is_null() || initial_result.is_null() {
         return;
     }
-    let size = if result_md.is_null() {
+    let md_addr = result_md as usize;
+    let size = if md_addr < 0x0000_0001_0000_0000 || md_addr >= 0x0000_8000_0000_0000 || (md_addr & 7) != 0 {
         8
     } else {
         let vwt = unsafe {
@@ -597,10 +630,11 @@ pub extern "C" fn swift_sequence_reduce(
                 .cast::<*const crate::abi::ValueWitnessTable>()
                 .offset(-1)
         };
-        if vwt.is_null() {
+        let vwt_addr = vwt as usize;
+        if vwt_addr < 0x0000_0001_0000_0000 || vwt_addr >= 0x0000_8000_0000_0000 || (vwt_addr & 7) != 0 {
             8
         } else {
-            unsafe { (*vwt).size.max(1) }
+            unsafe { (*vwt).size.clamp(1, 4096) }
         }
     };
     unsafe { ptr::copy_nonoverlapping(initial_result.cast::<u8>(), out_ptr.cast::<u8>(), size) };
@@ -740,6 +774,8 @@ pub fn resolve_overlay_symbol(normalized: &str) -> Option<usize> {
         "$s10Foundation4DataVN" => MD_DATA.metadata_ptr() as usize,
         "$s10Foundation4DateVN" => MD_DATE.metadata_ptr() as usize,
         "$s10Foundation4UUIDVN" => MD_UUID.metadata_ptr() as usize,
+        // `_$sypN` is referenced as full metadata (address-point - 8); callers add 8 to reach `kind`.
+        "$sypN" => (&raw const crate::abi::MD_FALLBACK_ANY) as usize,
 
         // Generic / type metadata accessors (`Ma`)
         "$sSaMa" => ma_array as *const () as usize,
@@ -843,10 +879,24 @@ pub fn resolve_overlay_symbol(normalized: &str) -> Option<usize> {
             swift_assertion_failure_string as *const () as usize
         }
         "$s10Foundation3URLV15fileURLWithPathACSSh_tcfC" => {
-            swift_url_file_url_with_path as *const () as usize
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_swift_url_file_url_with_path_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                swift_url_file_url_with_path as *const () as usize
+            }
         }
         "$s10Foundation3URLV19_bridgeToObjectiveCSo5NSURLCyF" => {
-            swift_url_bridge_to_objc as *const () as usize
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_swift_url_bridge_to_objc_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                swift_url_bridge_to_objc as *const () as usize
+            }
         }
         "$s10Foundation4DateVACycfC" => swift_date_now as *const () as usize,
         "$s10Foundation4DateV21timeIntervalSince1970Sdvg" => {

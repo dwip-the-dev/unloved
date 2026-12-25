@@ -13,8 +13,11 @@ use unloved_objc::{register_native_class, Id, ObjcObject, Sel};
 
 use crate::descriptors::{snapshot_pass, PassSnapshot};
 use crate::image::Image;
-use crate::pipeline::PIPELINES;
-use crate::raster::{fill_primitives, full_viewport, ndc_to_pixel, BlendMode};
+use crate::pipeline::{FragmentKind, PipelineState, PIPELINES};
+use crate::raster::{
+    fill_primitives, fill_shaded_triangle, fill_solid_rect, full_viewport, ndc_to_pixel,
+    BlendMode, RRectClip, ShaderVertex, TextureMode,
+};
 use crate::resources::{buffer_bytes, BUFFERS, TEXTURES};
 use crate::store::Store;
 use crate::types::{
@@ -121,12 +124,17 @@ pub(crate) enum BlitOp {
     },
 }
 
+#[derive(Clone, Debug)]
+pub(crate) enum RecordedCommand {
+    Pass(RecordedPass),
+    Blit(BlitOp),
+}
+
 #[derive(Clone, Debug, Default)]
 pub(crate) struct CommandBufferState {
     pub(crate) device: usize,
     pub(crate) label: String,
-    pub(crate) passes: Vec<RecordedPass>,
-    pub(crate) blits: Vec<BlitOp>,
+    pub(crate) commands: Vec<RecordedCommand>,
     pub(crate) presented_drawables: Vec<usize>,
     pub(crate) completed_handlers: Vec<usize>,
     pub(crate) status: usize,
@@ -162,10 +170,10 @@ struct CompletionBlock {
 // ---- command buffer execution ----
 
 fn clear_targets(pass: &PassSnapshot) {
-    for &(texture, action, _store, clear) in &pass.color {
-        if action == load_action::CLEAR {
+    for &(texture, level, action, _store, clear) in &pass.color {
+        if level == 0 && action == load_action::CLEAR {
             let rgba = clear.to_rgba8();
-            TEXTURES.with_mut(texture as Id, |t| t.image.clear(rgba));
+            TEXTURES.with_mut(texture as Id, |t| std::sync::Arc::make_mut(&mut t.image).clear(rgba));
         }
     }
 }
@@ -389,34 +397,573 @@ fn draw_textured_bbox(
     }
 }
 
+fn resolve_vertex_source(draw: &DrawRecord, buffer_index: usize) -> Option<(Vec<u8>, usize)> {
+    if let Some(&(_, buffer, offset)) = draw
+        .vertex_buffers
+        .iter()
+        .find(|(idx, _, _)| *idx == buffer_index)
+    {
+        return buffer_bytes(buffer as Id).map(|b| (b, offset));
+    }
+    if let Some((_, inline)) = draw
+        .vertex_inline
+        .iter()
+        .find(|(idx, _)| *idx == buffer_index)
+    {
+        return Some((inline.clone(), 0));
+    }
+    None
+}
+
+fn read_f32_le(bytes: &[u8], off: usize) -> Option<f32> {
+    let slice = bytes.get(off..off + 4)?;
+    Some(f32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn read_attr_vec4(bytes: &[u8], off: usize, format: usize) -> Option<[f32; 4]> {
+    match format {
+        // MTLVertexFormatUChar4Normalized
+        9 => {
+            let s = bytes.get(off..off + 4)?;
+            Some([
+                f32::from(s[0]) / 255.0,
+                f32::from(s[1]) / 255.0,
+                f32::from(s[2]) / 255.0,
+                f32::from(s[3]) / 255.0,
+            ])
+        }
+        // MTLVertexFormatUChar4
+        46 => {
+            let s = bytes.get(off..off + 4)?;
+            Some([f32::from(s[0]), f32::from(s[1]), f32::from(s[2]), f32::from(s[3])])
+        }
+        // MTLVertexFormatUShort2
+        13 => {
+            let s = bytes.get(off..off + 4)?;
+            let x = u16::from_le_bytes([s[0], s[1]]);
+            let y = u16::from_le_bytes([s[2], s[3]]);
+            Some([f32::from(x), f32::from(y), 0.0, 1.0])
+        }
+        // MTLVertexFormatUShort2Normalized
+        14 => {
+            let s = bytes.get(off..off + 4)?;
+            let x = u16::from_le_bytes([s[0], s[1]]);
+            let y = u16::from_le_bytes([s[2], s[3]]);
+            Some([f32::from(x) / 65535.0, f32::from(y) / 65535.0, 0.0, 1.0])
+        }
+        // MTLVertexFormatUShort4
+        15 => {
+            let s = bytes.get(off..off + 8)?;
+            Some([
+                f32::from(u16::from_le_bytes([s[0], s[1]])),
+                f32::from(u16::from_le_bytes([s[2], s[3]])),
+                f32::from(u16::from_le_bytes([s[4], s[5]])),
+                f32::from(u16::from_le_bytes([s[6], s[7]])),
+            ])
+        }
+        // MTLVertexFormatUShort4Normalized
+        16 => {
+            let s = bytes.get(off..off + 8)?;
+            Some([
+                f32::from(u16::from_le_bytes([s[0], s[1]])) / 65535.0,
+                f32::from(u16::from_le_bytes([s[2], s[3]])) / 65535.0,
+                f32::from(u16::from_le_bytes([s[4], s[5]])) / 65535.0,
+                f32::from(u16::from_le_bytes([s[6], s[7]])) / 65535.0,
+            ])
+        }
+        // MTLVertexFormatHalf2
+        25 => {
+            let s = bytes.get(off..off + 4)?;
+            Some([
+                crate::image::f16_to_f32(u16::from_le_bytes([s[0], s[1]])),
+                crate::image::f16_to_f32(u16::from_le_bytes([s[2], s[3]])),
+                0.0,
+                1.0,
+            ])
+        }
+        // MTLVertexFormatHalf4
+        27 => {
+            let s = bytes.get(off..off + 8)?;
+            Some([
+                crate::image::f16_to_f32(u16::from_le_bytes([s[0], s[1]])),
+                crate::image::f16_to_f32(u16::from_le_bytes([s[2], s[3]])),
+                crate::image::f16_to_f32(u16::from_le_bytes([s[4], s[5]])),
+                crate::image::f16_to_f32(u16::from_le_bytes([s[6], s[7]])),
+            ])
+        }
+        // MTLVertexFormatFloat
+        28 => Some([read_f32_le(bytes, off)?, 0.0, 0.0, 1.0]),
+        // MTLVertexFormatFloat2
+        29 => Some([read_f32_le(bytes, off)?, read_f32_le(bytes, off + 4)?, 0.0, 1.0]),
+        // MTLVertexFormatFloat3
+        30 => Some([
+            read_f32_le(bytes, off)?,
+            read_f32_le(bytes, off + 4)?,
+            read_f32_le(bytes, off + 8)?,
+            1.0,
+        ]),
+        // MTLVertexFormatFloat4
+        31 => Some([
+            read_f32_le(bytes, off)?,
+            read_f32_le(bytes, off + 4)?,
+            read_f32_le(bytes, off + 8)?,
+            read_f32_le(bytes, off + 12)?,
+        ]),
+        _ => None,
+    }
+}
+
+fn read_f16_le(bytes: &[u8], off: usize) -> Option<f32> {
+    let slice = bytes.get(off..off + 2)?;
+    Some(crate::image::f16_to_f32(u16::from_le_bytes([slice[0], slice[1]])))
+}
+
+fn read_half4_le(bytes: &[u8], off: usize) -> Option<[f32; 4]> {
+    Some([
+        read_f16_le(bytes, off)?,
+        read_f16_le(bytes, off + 2)?,
+        read_f16_le(bytes, off + 4)?,
+        read_f16_le(bytes, off + 6)?,
+    ])
+}
+
+fn read_mat3x3_xy(bytes: &[u8], off: usize) -> Option<[f32; 6]> {
+    // MSL `float3x3` stores three 16-byte-aligned columns (`c0.xy`, `c1.xy`, `c2.xy`).
+    Some([
+        read_f32_le(bytes, off)?,
+        read_f32_le(bytes, off + 4)?,
+        read_f32_le(bytes, off + 16)?,
+        read_f32_le(bytes, off + 20)?,
+        read_f32_le(bytes, off + 32)?,
+        read_f32_le(bytes, off + 36)?,
+    ])
+}
+
+fn read_uniform_bytes(draw: &DrawRecord, buffer_index: usize) -> Option<Vec<u8>> {
+    read_vertex_uniform_bytes(draw, buffer_index)
+        .or_else(|| read_fragment_uniform_bytes(draw, buffer_index))
+}
+
+fn read_vertex_uniform_bytes(draw: &DrawRecord, buffer_index: usize) -> Option<Vec<u8>> {
+    if let Some((_, inline)) = draw
+        .vertex_inline
+        .iter()
+        .find(|(idx, _)| *idx == buffer_index)
+    {
+        return Some(inline.clone());
+    }
+    if let Some(&(_, buffer, offset)) = draw
+        .vertex_buffers
+        .iter()
+        .find(|(idx, _, _)| *idx == buffer_index)
+    {
+        if let Some(bytes) = buffer_bytes(buffer as Id) {
+            return bytes.get(offset..).map(<[u8]>::to_vec);
+        }
+    }
+    None
+}
+
+fn read_fragment_uniform_bytes(draw: &DrawRecord, buffer_index: usize) -> Option<Vec<u8>> {
+    if let Some((_, inline)) = draw
+        .fragment_inline
+        .iter()
+        .find(|(idx, _)| *idx == buffer_index)
+    {
+        return Some(inline.clone());
+    }
+    if let Some(&(_, buffer, offset)) = draw
+        .fragment_buffers
+        .iter()
+        .find(|(idx, _, _)| *idx == buffer_index)
+    {
+        if let Some(bytes) = buffer_bytes(buffer as Id) {
+            return bytes.get(offset..).map(<[u8]>::to_vec);
+        }
+    }
+    None
+}
+
+fn collect_draw_indices(draw: &DrawRecord) -> Vec<usize> {
+    let mut indices: Vec<usize> = Vec::new();
+    if let Some(idx) = draw.index {
+        let ibytes = buffer_bytes(idx.buffer as Id).unwrap_or_default();
+        let elem = if idx.index_type == 1 { 4 } else { 2 };
+        indices.reserve(idx.count);
+        for i in 0..idx.count {
+            let pos = idx.offset + i * elem;
+            let value = match idx.index_type {
+                1 => {
+                    if pos + 4 > ibytes.len() {
+                        break;
+                    }
+                    u32::from_le_bytes(ibytes[pos..pos + 4].try_into().unwrap()) as usize
+                }
+                _ => {
+                    if pos + 2 > ibytes.len() {
+                        break;
+                    }
+                    u16::from_le_bytes(ibytes[pos..pos + 2].try_into().unwrap()) as usize
+                }
+            };
+            indices.push(value);
+        }
+    } else {
+        indices.extend(draw.vertex_start..draw.vertex_start + draw.vertex_count);
+    }
+    indices
+}
+
+fn fetch_shader_vertices(
+    draw: &DrawRecord,
+    pipe: &PipelineState,
+    target_w: usize,
+    target_h: usize,
+) -> Vec<ShaderVertex> {
+    let Some(pos_attr) = pipe.vertex_attributes.first().filter(|a| a.format != 0) else {
+        return Vec::new();
+    };
+    let pos_buf_idx = pos_attr.buffer_index;
+    let pos_stride = pipe
+        .vertex_layouts
+        .get(pos_buf_idx)
+        .map_or(pipe.vertex_stride, |l| l.stride)
+        .max(8);
+    let Some((pos_bytes, pos_base)) = resolve_vertex_source(draw, pos_buf_idx) else {
+        return Vec::new();
+    };
+    let uniform0 = read_uniform_bytes(draw, 0);
+    let rt_adjust = if pipe.has_rt_adjust {
+        uniform0.as_ref().and_then(|u| {
+            Some([
+                read_f32_le(u, 0)?,
+                read_f32_le(u, 4)?,
+                read_f32_le(u, 8)?,
+                read_f32_le(u, 12)?,
+            ])
+        })
+    } else {
+        None
+    };
+    let atlas_inv = pipe.atlas_inv_offset.and_then(|off| {
+        uniform0
+            .as_ref()
+            .and_then(|u| Some([read_f32_le(u, off)?, read_f32_le(u, off + 4)?]))
+    });
+    let umatrix = pipe
+        .uniforms
+        .umatrix_offset
+        .and_then(|off| uniform0.as_ref().and_then(|u| read_mat3x3_xy(u, off)));
+
+    let color_attr = if pipe.attr1_is_uv {
+        None
+    } else {
+        pipe.vertex_attributes.get(1).filter(|a| a.format != 0)
+    };
+    let uv_attr = if pipe.attr1_is_uv {
+        pipe.vertex_attributes.get(1).filter(|a| a.format != 0)
+    } else {
+        pipe.vertex_attributes.get(2).filter(|a| a.format != 0)
+    };
+    let default_color = if pipe.attr1_is_uv {
+        [1.0, 1.0, 1.0, 1.0]
+    } else {
+        fragment_color(draw).map(|c| f32::from(c) / 255.0)
+    };
+    let viewport = draw.viewport.unwrap_or_else(|| MTLViewport {
+        origin_x: 0.0,
+        origin_y: 0.0,
+        width: target_w as f64,
+        height: target_h as f64,
+        znear: 0.0,
+        zfar: 1.0,
+    });
+    let viewport = if viewport.width <= 0.0 || viewport.height <= 0.0 {
+        full_viewport(&Image::new(target_w, target_h, 0))
+    } else {
+        viewport
+    };
+
+    let indices = collect_draw_indices(draw);
+    let mut out = Vec::with_capacity(indices.len());
+    for index in indices {
+        let p_off = pos_base + index.saturating_mul(pos_stride) + pos_attr.offset;
+        let Some(p) = read_attr_vec4(&pos_bytes, p_off, pos_attr.format) else {
+            continue;
+        };
+        if !p[0].is_finite() || !p[1].is_finite() {
+            continue;
+        }
+        let (ndc_x, ndc_y) = if let Some(rt) = rt_adjust {
+            (
+                f64::from(p[0] * rt[0] + rt[1]),
+                f64::from(p[1] * rt[2] + rt[3]),
+            )
+        } else {
+            (f64::from(p[0]), f64::from(p[1]))
+        };
+        let pos = ndc_to_pixel(&viewport, ndc_x, ndc_y);
+        let color = color_attr
+            .and_then(|ca| {
+                let off = pos_base + index.saturating_mul(pos_stride) + ca.offset;
+                if ca.buffer_index == pos_buf_idx {
+                    read_attr_vec4(&pos_bytes, off, ca.format)
+                } else {
+                    None
+                }
+            })
+            .unwrap_or(default_color);
+        let mut uv = [0.0f32; 2];
+        let mut circle_edge = [0.0f32; 4];
+        if let Some(a2) = uv_attr {
+            if a2.buffer_index == pos_buf_idx {
+                let off = pos_base + index.saturating_mul(pos_stride) + a2.offset;
+                if let Some(val) = read_attr_vec4(&pos_bytes, off, a2.format) {
+                    if pipe.fragment_kind == FragmentKind::CircleEdge || pipe.is_shadow_lut {
+                        circle_edge = val;
+                    } else if let Some(inv) = atlas_inv {
+                        uv = [val[0] * inv[0], val[1] * inv[1]];
+                    } else if let Some(m) = umatrix {
+                        uv = [
+                            m[0] * val[0] + m[2] * val[1] + m[4],
+                            m[1] * val[0] + m[3] * val[1] + m[5],
+                        ];
+                    } else {
+                        uv = [val[0], val[1]];
+                    }
+                }
+            }
+        }
+        out.push(ShaderVertex {
+            pos,
+            color,
+            uv,
+            circle_edge,
+        });
+    }
+    out
+}
+
 fn execute_draw(target: usize, draw: &DrawRecord) {
     if target == 0 {
         return;
     }
-    let (stride, blend) = PIPELINES
-        .with(draw.pipeline as Id, |p| (p.vertex_stride, p.blend))
-        .unwrap_or((16, BlendMode::Replace));
+    let pipe = PIPELINES.with(draw.pipeline as Id, Clone::clone);
     let (width, height) = TEXTURES
         .with(target as Id, |t| (t.image.width, t.image.height))
         .unwrap_or((0, 0));
     if width == 0 || height == 0 {
         return;
     }
-    let points = fetch_vertex_points(draw, stride, width, height);
-    if points.is_empty() {
-        return;
-    }
-    if draw.fragment_texture != 0 {
-        if let Some(src_img) = TEXTURES.with(draw.fragment_texture as Id, |t| t.image.clone()) {
+    if let Some(pipe) = pipe {
+        if pipe.vertex_attributes.iter().any(|a| a.format != 0) {
+            let verts = fetch_shader_vertices(draw, &pipe, width, height);
+            if verts.is_empty() {
+                return;
+            }
+            let is_circle_edge = pipe.fragment_kind == FragmentKind::CircleEdge;
+            let frag_u0 = read_fragment_uniform_bytes(draw, 0)
+                .or_else(|| read_vertex_uniform_bytes(draw, 0));
+            let tex_mode = match pipe.fragment_kind {
+                FragmentKind::AlphaMaskTexture => TextureMode::AlphaMask,
+                FragmentKind::ColorTexture => TextureMode::ColorDirect {
+                    mul_vertex_color: pipe.color_tex_mul_vertex,
+                },
+                FragmentKind::ShadowTexture => TextureMode::Shadow {
+                    use_lut: pipe.is_shadow_lut
+                        && pipe.vertex_attributes.get(2).is_some_and(|a| a.format == 30),
+                },
+                FragmentKind::ColorTextureBlend => {
+                    let ucolor = pipe
+                        .fragment_uniforms
+                        .ucolor_offset
+                        .or(pipe.uniforms.ucolor_offset)
+                        .and_then(|off| frag_u0.as_ref().and_then(|u| read_half4_le(u, off)))
+                        .unwrap_or([1.0, 1.0, 1.0, 1.0]);
+                    let ublend = pipe
+                        .fragment_uniforms
+                        .ublend_offset
+                        .or(pipe.uniforms.ublend_offset)
+                        .and_then(|off| frag_u0.as_ref().and_then(|u| read_half4_le(u, off)))
+                        .unwrap_or([0.0, 1.0, 0.0, 0.0]);
+                    TextureMode::ColorBlend {
+                        ucolor,
+                        ublend,
+                        mul_vertex_alpha: pipe.color_blend_mul_alpha,
+                    }
+                }
+                _ => TextureMode::None,
+            };
+            // Only bind `fragment_texture` when the pipeline's shader actually
+            // samples a texture; stale bindings on `SolidVertexColor` draws
+            // previously skipped the translucent premultiplied blend fallback.
+            let src_img = if !matches!(tex_mode, TextureMode::None) && draw.fragment_texture != 0 {
+                TEXTURES.with(draw.fragment_texture as Id, |t| std::sync::Arc::clone(&t.image))
+            } else {
+                None
+            };
+            let bs = pipe.blend_state;
+            let ir_off = pipe
+                .fragment_uniforms
+                .inner_rect_offset
+                .or(pipe.uniforms.inner_rect_offset);
+            let rrect_clip = ir_off.and_then(|ir_off| {
+                let u0 = frag_u0.as_ref()?;
+                let inner_rect = [
+                    read_f32_le(u0, ir_off)?,
+                    read_f32_le(u0, ir_off + 4)?,
+                    read_f32_le(u0, ir_off + 8)?,
+                    read_f32_le(u0, ir_off + 12)?,
+                ];
+                let radius_plus_half = pipe
+                    .fragment_uniforms
+                    .radius_plus_half_offset
+                    .or(pipe.uniforms.radius_plus_half_offset)
+                    .and_then(|off| read_f16_le(u0, off))
+                    .unwrap_or(0.5);
+                let rt_flip = pipe
+                    .fragment_uniforms
+                    .rt_flip_offset
+                    .or(pipe.uniforms.rt_flip_offset)
+                    .and_then(|off| Some([read_f32_le(u0, off)?, read_f32_le(u0, off + 4)?]))
+                    .unwrap_or([0.0, 1.0]);
+                Some(RRectClip {
+                    inner_rect,
+                    radius_plus_half,
+                    rt_flip,
+                })
+            });
+            // Fast path: axis-aligned solid-color quad (TRIANGLE_STRIP of 4 vertices).
+            if !is_circle_edge
+                && rrect_clip.is_none()
+                && matches!(tex_mode, TextureMode::None)
+                && draw.primitive == primitive_type::TRIANGLE_STRIP
+                && verts.len() == 4
+            {
+                let c0 = verts[0].color;
+                if verts[1].color == c0 && verts[2].color == c0 && verts[3].color == c0 {
+                    let mut min_x = f64::INFINITY;
+                    let mut max_x = f64::NEG_INFINITY;
+                    let mut min_y = f64::INFINITY;
+                    let mut max_y = f64::NEG_INFINITY;
+                    for v in &verts {
+                        min_x = min_x.min(v.pos.0);
+                        max_x = max_x.max(v.pos.0);
+                        min_y = min_y.min(v.pos.1);
+                        max_y = max_y.max(v.pos.1);
+                    }
+                    let eps = 0.01;
+                    let axis_aligned = verts.iter().all(|v| {
+                        ((v.pos.0 - min_x).abs() < eps || (v.pos.0 - max_x).abs() < eps)
+                            && ((v.pos.1 - min_y).abs() < eps || (v.pos.1 - max_y).abs() < eps)
+                    });
+                    if axis_aligned {
+                        TEXTURES.with_mut(target as Id, |t| {
+                            let dst = std::sync::Arc::make_mut(&mut t.image);
+                            fill_solid_rect(
+                                dst,
+                                min_x,
+                                min_y,
+                                max_x,
+                                max_y,
+                                c0,
+                                bs.enabled,
+                                bs.src_rgb,
+                                bs.dst_rgb,
+                                bs.src_alpha,
+                                bs.dst_alpha,
+                                draw.scissor,
+                            );
+                        });
+                        return;
+                    }
+                }
+            }
             TEXTURES.with_mut(target as Id, |t| {
-                draw_textured_bbox(&mut t.image, &src_img, &points, blend, draw.scissor);
+                let dst = std::sync::Arc::make_mut(&mut t.image);
+                match draw.primitive {
+                    primitive_type::TRIANGLE => {
+                        for tri in verts.chunks_exact(3) {
+                            fill_shaded_triangle(
+                                dst,
+                                [tri[0], tri[1], tri[2]],
+                                src_img.as_deref(),
+                                tex_mode,
+                                is_circle_edge,
+                                rrect_clip,
+                                bs.enabled,
+                                bs.src_rgb,
+                                bs.dst_rgb,
+                                bs.src_alpha,
+                                bs.dst_alpha,
+                                draw.scissor,
+                            );
+                        }
+                    }
+                    primitive_type::TRIANGLE_STRIP => {
+                        for i in 0..verts.len().saturating_sub(2) {
+                            let tri = if i % 2 == 0 {
+                                [verts[i], verts[i + 1], verts[i + 2]]
+                            } else {
+                                [verts[i + 1], verts[i], verts[i + 2]]
+                            };
+                            fill_shaded_triangle(
+                                dst,
+                                tri,
+                                src_img.as_deref(),
+                                tex_mode,
+                                is_circle_edge,
+                                rrect_clip,
+                                bs.enabled,
+                                bs.src_rgb,
+                                bs.dst_rgb,
+                                bs.src_alpha,
+                                bs.dst_alpha,
+                                draw.scissor,
+                            );
+                        }
+                    }
+                    _ => {
+                        for tri in verts.chunks_exact(3) {
+                            fill_shaded_triangle(
+                                dst,
+                                [tri[0], tri[1], tri[2]],
+                                src_img.as_deref(),
+                                tex_mode,
+                                is_circle_edge,
+                                rrect_clip,
+                                bs.enabled,
+                                bs.src_rgb,
+                                bs.dst_rgb,
+                                bs.src_alpha,
+                                bs.dst_alpha,
+                                draw.scissor,
+                            );
+                        }
+                    }
+                }
             });
             return;
         }
     }
+    let (stride, blend) = PIPELINES
+        .with(draw.pipeline as Id, |p| (p.vertex_stride, p.blend))
+        .unwrap_or((16, BlendMode::Replace));
+    let points = fetch_vertex_points(draw, stride, width, height);
     let color = fragment_color(draw);
+    if points.is_empty() {
+        return;
+    }
+    if draw.fragment_texture != 0 {
+        if let Some(src_img) = TEXTURES.with(draw.fragment_texture as Id, |t| std::sync::Arc::clone(&t.image)) {
+            TEXTURES.with_mut(target as Id, |t| {
+                draw_textured_bbox(std::sync::Arc::make_mut(&mut t.image), &src_img, &points, blend, draw.scissor);
+            });
+            return;
+        }
+    }
     TEXTURES.with_mut(target as Id, |t| {
-        fill_primitives(&mut t.image, draw.primitive, &points, color, blend, draw.scissor);
+        fill_primitives(std::sync::Arc::make_mut(&mut t.image), draw.primitive, &points, color, blend, draw.scissor);
     });
 }
 
@@ -429,17 +976,18 @@ fn execute_blit(op: &BlitOp) {
             dst,
             dst_origin,
         } => {
-            let Some(source) = TEXTURES.with(*src as Id, |t| t.image.clone()) else {
+            let Some(source) = TEXTURES.with(*src as Id, |t| std::sync::Arc::clone(&t.image)) else {
                 return;
             };
             TEXTURES.with_mut(*dst as Id, |t| {
+                let img = std::sync::Arc::make_mut(&mut t.image);
                 for row in 0..size.1 {
                     for col in 0..size.0 {
                         let px = source.pixel(src_origin.0 + col, src_origin.1 + row);
                         let (dx, dy) = (dst_origin.0 + col, dst_origin.1 + row);
-                        if dx < t.image.width && dy < t.image.height {
-                            let i = (dy * t.image.width + dx) * 4;
-                            t.image.rgba[i..i + 4].copy_from_slice(&px);
+                        if dx < img.width && dy < img.height {
+                            let i = (dy * img.width + dx) * 4;
+                            img.rgba[i..i + 4].copy_from_slice(&px);
                         }
                     }
                 }
@@ -473,7 +1021,7 @@ fn execute_blit(op: &BlitOp) {
             dst_offset,
             dst_bytes_per_row,
         } => {
-            let Some(source) = TEXTURES.with(*src as Id, |t| t.image.clone()) else {
+            let Some(source) = TEXTURES.with(*src as Id, |t| std::sync::Arc::clone(&t.image)) else {
                 return;
             };
             BUFFERS.with_mut(*dst as Id, |b| {
@@ -500,7 +1048,7 @@ fn execute_blit(op: &BlitOp) {
                 return;
             };
             TEXTURES.with_mut(*dst as Id, |t| {
-                let _ = t.image.replace_region(
+                let _ = std::sync::Arc::make_mut(&mut t.image).replace_region(
                     origin.0,
                     origin.1,
                     size.0,
@@ -535,34 +1083,58 @@ pub(crate) fn commit_command_buffer(cb: Id) {
         }
         s.committed = true;
         s.status = 2;
-        Some((s.passes.clone(), s.blits.clone(), s.presented_drawables.clone(), s.completed_handlers.clone()))
+        Some((s.commands.clone(), s.presented_drawables.clone(), s.completed_handlers.clone()))
     }) else {
         return;
     };
-    let Some((passes, blits, presented, handlers)) = state else {
+    let Some((commands, presented, handlers)) = state else {
         return;
     };
 
-    for pass in &passes {
-        clear_targets(&pass.pass);
-        let target = pass.pass.color.first().map_or(0, |c| c.0);
-        for draw in &pass.draws {
-            execute_draw(target, draw);
+    let mut touched_textures: Vec<usize> = Vec::new();
+    for cmd in &commands {
+        match cmd {
+            RecordedCommand::Pass(pass) => {
+                clear_targets(&pass.pass);
+                let Some(&(target, level, _, _, _)) = pass.pass.color.first() else {
+                    continue;
+                };
+                if level > 0 || target == 0 {
+                    continue;
+                }
+                touched_textures.push(target);
+                for draw in &pass.draws {
+                    execute_draw(target, draw);
+                }
+            }
+            RecordedCommand::Blit(op) => {
+                execute_blit(op);
+                match op {
+                    BlitOp::CopyTextureToTexture { dst, .. }
+                    | BlitOp::CopyBufferToTexture { dst, .. } => touched_textures.push(*dst),
+                    _ => {}
+                }
+            }
         }
     }
-    for op in &blits {
-        execute_blit(op);
-    }
-    // Sync textures backed by an IOSurface / CVPixelBuffer back into their
-    // CPU surface memory and republish so the window observes rendered pixels.
+    // Sync only textures backed by an IOSurface that were actually rendered or
+    // blitted in this command buffer, avoiding mid-frame republishes of stale
+    // or clear-only surfaces.
     let mut updated_surfaces: Vec<usize> = Vec::new();
-    TEXTURES.for_each(|_, tex| {
-        if tex.iosurface != 0 {
-            let surface = tex.iosurface as Id;
-            crate::surface::write_image_to_surface(surface, tex.image.width, tex.image.height, &tex.image.rgba);
-            updated_surfaces.push(tex.iosurface);
+    for tex_id in touched_textures {
+        if let Some((surface, w, h, rgba)) = TEXTURES.with(tex_id as Id, |tex| {
+            if tex.iosurface != 0 {
+                Some((tex.iosurface, tex.image.width, tex.image.height, tex.image.rgba.clone()))
+            } else {
+                None
+            }
+        }).flatten() {
+            if !updated_surfaces.contains(&surface) {
+                crate::surface::write_image_to_surface(surface as Id, w, h, &rgba);
+                updated_surfaces.push(surface);
+            }
         }
-    });
+    }
     for surface in updated_surfaces {
         let _ = crate::surface::publish_iosurface(surface);
     }
@@ -642,9 +1214,15 @@ extern "C" fn cb_commit(this: Id, _cmd: Sel) {
     static LOGGED_COMMIT: AtomicBool = AtomicBool::new(false);
     if !LOGGED_COMMIT.swap(true, Ordering::Relaxed) {
         let info = COMMAND_BUFFERS.with(this, |s| {
+            let passes = s
+                .commands
+                .iter()
+                .filter(|c| matches!(c, RecordedCommand::Pass(_)))
+                .count();
+            let blits = s.commands.len() - passes;
             (
-                s.passes.len(),
-                s.blits.len(),
+                passes,
+                blits,
                 s.presented_drawables.len(),
                 s.completed_handlers.len(),
             )
@@ -773,10 +1351,10 @@ extern "C" fn enc_end_encoding(this: Id, _cmd: Sel) {
         return;
     };
     COMMAND_BUFFERS.with_mut(state.command_buffer as Id, |cb| {
-        cb.passes.push(RecordedPass {
+        cb.commands.push(RecordedCommand::Pass(RecordedPass {
             pass: state.pass,
             draws: state.draws,
-        });
+        }));
     });
 }
 
@@ -1058,25 +1636,28 @@ extern "C" fn blit_copy_texture_to_texture(
     _cmd: Sel,
     src: Id,
     _src_slice: usize,
-    _src_level: usize,
+    src_level: usize,
     src_origin: crate::types::MTLOrigin,
     src_size: crate::types::MTLSize,
     dst: Id,
     _dst_slice: usize,
-    _dst_level: usize,
+    dst_level: usize,
     dst_origin: crate::types::MTLOrigin,
 ) {
+    if src_level > 0 || dst_level > 0 {
+        return;
+    }
     let Some(cb) = BLIT_ENCODERS.with(this, |b| b.command_buffer) else {
         return;
     };
     COMMAND_BUFFERS.with_mut(cb as Id, |s| {
-        s.blits.push(BlitOp::CopyTextureToTexture {
+        s.commands.push(RecordedCommand::Blit(BlitOp::CopyTextureToTexture {
             src: src as usize,
             src_origin: (src_origin.x, src_origin.y),
             size: (src_size.width, src_size.height),
             dst: dst as usize,
             dst_origin: (dst_origin.x, dst_origin.y),
-        });
+        }));
     });
 }
 extern "C" fn blit_copy_buffer_to_buffer(
@@ -1092,13 +1673,13 @@ extern "C" fn blit_copy_buffer_to_buffer(
         return;
     };
     COMMAND_BUFFERS.with_mut(cb as Id, |s| {
-        s.blits.push(BlitOp::CopyBufferToBuffer {
+        s.commands.push(RecordedCommand::Blit(BlitOp::CopyBufferToBuffer {
             src: src as usize,
             src_offset,
             dst: dst as usize,
             dst_offset,
             size,
-        });
+        }));
     });
 }
 extern "C" fn blit_copy_texture_to_buffer(
@@ -1118,14 +1699,14 @@ extern "C" fn blit_copy_texture_to_buffer(
         return;
     };
     COMMAND_BUFFERS.with_mut(cb as Id, |s| {
-        s.blits.push(BlitOp::CopyTextureToBuffer {
+        s.commands.push(RecordedCommand::Blit(BlitOp::CopyTextureToBuffer {
             src: src as usize,
             origin: (src_origin.x, src_origin.y),
             size: (src_size.width, src_size.height),
             dst: dst as usize,
             dst_offset,
             dst_bytes_per_row,
-        });
+        }));
     });
 }
 extern "C" fn blit_copy_buffer_to_texture(
@@ -1138,21 +1719,24 @@ extern "C" fn blit_copy_buffer_to_texture(
     src_size: crate::types::MTLSize,
     dst: Id,
     _dst_slice: usize,
-    _dst_level: usize,
+    dst_level: usize,
     dst_origin: crate::types::MTLOrigin,
 ) {
+    if dst_level > 0 {
+        return;
+    }
     let Some(cb) = BLIT_ENCODERS.with(this, |b| b.command_buffer) else {
         return;
     };
     COMMAND_BUFFERS.with_mut(cb as Id, |s| {
-        s.blits.push(BlitOp::CopyBufferToTexture {
+        s.commands.push(RecordedCommand::Blit(BlitOp::CopyBufferToTexture {
             src: src as usize,
             src_offset,
             src_bytes_per_row,
             origin: (dst_origin.x, dst_origin.y),
             size: (src_size.width, src_size.height),
             dst: dst as usize,
-        });
+        }));
     });
 }
 extern "C" fn blit_fill_buffer(
@@ -1166,12 +1750,12 @@ extern "C" fn blit_fill_buffer(
         return;
     };
     COMMAND_BUFFERS.with_mut(cb as Id, |s| {
-        s.blits.push(BlitOp::FillBuffer {
+        s.commands.push(RecordedCommand::Blit(BlitOp::FillBuffer {
             buffer: buffer as usize,
             location: range.location,
             length: range.length,
             value,
-        });
+        }));
     });
 }
 extern "C" fn blit_noop(_this: Id, _cmd: Sel) {}

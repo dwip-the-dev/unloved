@@ -59,7 +59,7 @@ pub fn register_block_runtime(
 /// Returns 1 for global block, 2 for stack block, 3 for malloc block, 0 otherwise.
 pub(crate) fn block_kind(obj: Id) -> u8 {
     let addr = obj as usize;
-    if addr < 0x0000_0001_0000_0000 || addr >= 0x0000_8000_0000_0000 || (addr & 7) != 0 {
+    if addr < 0x0000_4000_0000_0000 || addr >= 0x0000_8000_0000_0000 || (addr & 7) != 0 {
         return 0;
     }
     if is_tagged_pointer(addr) {
@@ -562,6 +562,19 @@ pub extern "C" fn objc_alloc_instance(cls: *mut ObjcClass) -> Id {
     raw
 }
 
+/// Returns `true` if `obj` is an Objective-C instance or class tracked in the registry.
+pub fn is_tracked_objc_object(obj: Id) -> bool {
+    let addr = obj as usize;
+    if addr == 0 {
+        return false;
+    }
+    registry()
+        .read()
+        .is_ok_and(|reg| reg.refcounts.contains_key(&addr) || reg.classes.contains_key(&addr))
+}
+
+/// # Safety
+/// `obj` must be a valid pointer or null.
 pub extern "C" fn objc_retain(obj: Id) -> Id {
     if obj.is_null() || is_tagged_pointer(obj as usize) {
         return obj;
@@ -752,16 +765,20 @@ pub unsafe extern "C" fn objc_get_meta_class(name: *const c_char) -> *mut ObjcCl
 
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn object_get_class(obj: Id) -> *mut ObjcClass {
+    let addr = obj as usize;
     if obj.is_null() {
         return ptr::null_mut();
     }
-    if is_tagged_pointer(obj as usize) {
+    if is_tagged_pointer(addr) {
         return registry()
             .read()
             .map(|r| r.ns_object_class as *mut ObjcClass)
             .unwrap_or(ptr::null_mut());
     }
-    // SAFETY: `obj` is non-null and not a tagged pointer.
+    if addr < 0x0000_0001_0000_0000 || addr >= 0x0000_8000_0000_0000 || (addr & 7) != 0 {
+        return ptr::null_mut();
+    }
+    // SAFETY: `obj` is canonical, aligned, and non-null.
     unsafe { (*obj).isa }
 }
 
@@ -1331,6 +1348,30 @@ unsafe fn extract_guest_methods(list_ptr: *const MethodList) -> Vec<(String, Imp
     out
 }
 
+/// Looks up an Objective-C method implementation without logging a warning
+/// when the selector is absent (suitable for probing responder chains).
+#[must_use]
+#[allow(clippy::not_unsafe_ptr_arg_deref)]
+pub fn objc_lookup_imp_quiet(receiver: Id, sel: Sel) -> usize {
+    if receiver.is_null() || sel.is_null() {
+        return 0;
+    }
+    let cls = object_get_class(receiver) as usize;
+    let Ok(reg) = registry().read() else {
+        return 0;
+    };
+    reg.lookup_imp(cls, sel as usize).unwrap_or(0)
+}
+
+thread_local! {
+    static TRACE_OBJC_THREAD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+/// Enables or disables per-thread Objective-C dispatch tracing.
+pub fn set_trace_objc_thread(enabled: bool) {
+    TRACE_OBJC_THREAD.with(|c| c.set(enabled));
+}
+
 /// Called from `unloved_objc_msgSend` (`global_asm!`) to resolve `(self, _cmd) -> IMP`.
 #[unsafe(no_mangle)]
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
@@ -1339,7 +1380,8 @@ pub extern "C" fn unloved_objc_resolve_imp(receiver: Id, sel: Sel) -> usize {
         return 0;
     }
     static TRACE_OBJC: OnceLock<bool> = OnceLock::new();
-    let trace = *TRACE_OBJC.get_or_init(|| std::env::var_os("UNLOVED_TRACE_OBJC").is_some());
+    let trace = *TRACE_OBJC.get_or_init(|| std::env::var_os("UNLOVED_TRACE_OBJC").is_some())
+        || TRACE_OBJC_THREAD.with(std::cell::Cell::get);
     let cls = object_get_class(receiver) as usize;
     let Ok(reg) = registry().read() else {
         return 0;
@@ -1358,6 +1400,15 @@ pub extern "C" fn unloved_objc_resolve_imp(receiver: Id, sel: Sel) -> usize {
     }
     // SAFETY: `sel` is a valid C string if registered, or falls back safely.
     let sel_name = unsafe { CStr::from_ptr(sel) }.to_string_lossy();
+    // Handle selectors whose pointer came from an un-interned guest literal
+    // rather than `sel_registerName`.
+    if let Some(&interned) = reg.selectors.get(sel_name.as_ref()) {
+        if interned != sel as usize {
+            if let Some(imp) = reg.lookup_imp(cls, interned) {
+                return imp;
+            }
+        }
+    }
     let cls_name = reg
         .classes
         .get(&cls)

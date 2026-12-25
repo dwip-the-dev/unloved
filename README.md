@@ -1,70 +1,156 @@
 # Unloved
 
-**A macOS Application Compatibility Runtime for Linux**
+**A macOS Application Compatibility Runtime for Linux — written in Rust, fueled by spite, and actually displaying pixels.**
 
 > *Built for Linux. Designed for compatibility. Made for the applications that were never meant to run here.*
 
-Unloved is an open-source systems compatibility runtime written in Rust that aims to run macOS applications natively on Linux without requiring a macOS installation or a full virtual machine.
+If [Darling](https://github.com/darlinghq/darling) is the polite, decade-long committee meeting trying to run `ls` inside a chroot with a fake XNU kernel module, **Unloved** is the sleep-deprived cousin who skipped the philosophy seminar, wrote a 23-crate Rust compatibility runtime, booted an unmodified macOS **Flutter + Swift + Metal + AppKit** desktop app on Wayland, picked a real file with `kdialog`, and sent it over HTTPS mTLS to an Android phone in **67 milliseconds**.
 
-## Current Status
+*(No hate to Darling — honestly, huge respect to anyone brave enough to stare into the abyss of Apple's ABI for ten years. We just really didn't want to compile a 40-gigabyte sysroot or build a kernel module just to see a button turn teal.)*
 
-**Phase 0 & Phase 1 (Active):**
-- Modular 19-crate Cargo workspace established.
-- Architecture, Darwin ABI research, and hybrid execution strategy documented.
-- **`unloved-macho`** and **`unloved inspect` / `unloved deps` / `unloved system-info`** implemented and tested for 64-bit Mach-O, Universal/Fat binaries, and `.app` application bundles.
-- Runtime execution (`unloved run`), dynamic linking, Darwin syscall translation, Objective-C, and GUI/Flutter compatibility are **not yet implemented** and return explicit `NotImplemented` diagnostics.
+---
 
-## Goals
+## Wait… Does It Actually Work?
 
-- Load and inspect 64-bit Mach-O and Universal/Fat binaries (`x86_64` initially, `arm64` planned).
-- Provide a Darwin/BSD and Mach compatibility layer backed by native Linux APIs.
-- Implement dynamic linking (`dyld` semantics) and Objective-C / Apple framework subsets incrementally.
-- Integrate with native Linux desktop environments (Wayland and X11 via `winit` and `wgpu`).
-- Use **LocalSend for macOS** (Flutter-based) as the first major graphical application benchmark.
-
-## Installation & Building
-
-Prerequisites: Linux (`x86_64`), Rust toolchain (`>= 1.80`).
+**Yes.** In **v0.1**, an unmodified x86_64 macOS **LocalSend.app** bundle runs directly on Linux via:
 
 ```bash
-cargo build --workspace
+./target/release/unloved run /path/to/LocalSend.app
+```
+
+Verified on Linux `x86_64` (Wayland, Intel HD Graphics 510 / Vulkan via `wgpu`):
+
+- Loads **26 Mach-O images** (92,373 rebases, 8,073 binds, 375 initializers) + `dlopen`s `App.framework` and `objective_c.framework`.
+- Boots the **Flutter Dart VM**, **Swift** runtime, **Objective-C** runtime, **NIBArchive** (`MainMenu.nib`), and **AppKit** event loop.
+- Renders smooth **Light & Dark Mode**, rounded cards, Skia shadow LUTs, glyph atlas uploads, dropdown menus, dialogs, and scrolling — zero blank screen, zero flicker.
+- Native **Linux file picker** via `NSOpenPanel` / `NSSavePanel` backed by `kdialog` (with `zenity` fallback).
+- Real **LAN discovery** (UDP/TCP `/register`), **PC → Phone** HTTPS mTLS transfers (`212593294.png` in **67 ms**), and **Phone → PC** multi-file transfers (two `.zip` files saved to `~/Downloads` in **18 ms**).
+
+---
+
+## How It Actually Works (The Serious Part)
+
+Unloved is **not** a macOS virtual machine and **not** a complete copy of macOS. There is no Darwin kernel module, no stolen Apple SDK, and no QEMU hiding behind a curtain.
+
+Instead, Unloved is a **modular user-space HLE (High-Level Emulation) compatibility runtime** organized as a 23-crate Cargo workspace:
+
+1. **Mach-O Parsing & Loading (`macho`, `loader`, `linker`)**
+   - Parses 64-bit Mach-O executables, dylibs, Universal/Fat binaries, and `.app` bundles (via `goblin`).
+   - Maps segments into the host Linux process, performs dyld rebases/binds/chained fixups, runs `LC_INIT_OFFSETS` / `__mod_init_func`, resolves `LC_REEXPORT_DYLIB`, and handles guest `dlopen` / `dlsym` with tagged handles (so Mach-O pointers never accidentally wander into glibc's `dlsym`).
+   - Redirects macOS system library dependencies (`/System/Library/Frameworks/*`, `/usr/lib/*`) to Unloved's own Rust HLE implementations.
+
+2. **Darwin, Mach & System Compatibility (`darwin`, `syscall`, `mach`, `networking`, `security`)**
+   - Implements the Darwin/BSD libc, POSIX, threading, `kqueue`/`kevent`, `socketpair`, filesystem, errno mapping, `CommonCrypto`, `Security.framework`, and Mach port/VM primitives applications actually call, backed by native Linux APIs.
+
+3. **Objective-C & Swift ABI (`objc`, `swift`, `corefoundation`, `foundation`)**
+   - Real Objective-C runtime with class/metaclass registration, selector interning, x86_64 assembly trampolines for `objc_msgSend` / `objc_msgSendSuper2` / `objc_msgSend_stret`, weak refs, and associated objects.
+   - Swift 5/6 runtime ABI support: metadata/value witness tables, ARC (`swift_retain`/`swift_release`), `String`/`Array`/`Dictionary`/`URL` bridging, `_SwiftValue` heap-boxing for non-inline structs, `swift_dynamicCast`, and `swiftcc` x86_64 thunks (indirect `rax` returns and `r13` `self`).
+   - CoreFoundation & Foundation subsets (`CFString`, `CFArray`, `CFDictionary`, `CFURL`, `CFRunLoop`, `NSBundle`, `NSFileManager`, `NSProcessInfo`, `NSURL`, `NSSearchPathForDirectoriesInDomains`, etc.).
+
+4. **Graphics, Text, Metal & Desktop Integration (`coregraphics`, `coretext`, `metal`, `appkit`, `graphics`, `window`)**
+   - **Metal (`unloved-metal`)**: CPU-backed object model implementing command buffers, render/blit encoders, MSL uniform/struct layout decoding, Skia shadow LUT evaluation, glyph-atlas buffer-to-texture blits, and `IOSurface` presentation.
+   - **CoreText & CoreGraphics**: Font table parsing (`ttf-parser`), glyph rasterization (`ab_glyph`), fallback font lookup, and bitmap contexts.
+   - **AppKit & Windowing**: Binary `NIBArchive` loader, `NSApplication`/`NSWindow`/`NSView`/`CALayer`/`NSEvent` hierarchy, `CVDisplayLink` driven by the window's presentation cadence, Flutter's Swift `FlutterRunLoop` host bridge, and native `NSOpenPanel`/`NSSavePanel` dialogs via `kdialog` / `zenity`.
+   - **Linux Presentation**: Native Wayland/X11 windows via `winit`, GPU presentation via `wgpu` (with `softbuffer` fallback).
+
+5. **Tooling (`runtime`, `execution`, `configuration`, `diagnostics`, `cli`)**
+   - Structured `tracing` diagnostics, Mach-O inspection, dependency reports, and compatibility classification.
+
+### Workspace Layout
+
+```text
+crates/
+├── macho/           Mach-O / Fat binary / .app parser (safe, no code execution)
+├── loader/          Segment mapping and executable preparation
+├── linker/          Dynamic linking, fixups, guest dlopen/dlsym, HLE binding
+├── execution/       Execution orchestration
+├── runtime/         Top-level runtime coordinator
+├── darwin/          BSD/POSIX/libSystem/dispatch/kevent compatibility
+├── syscall/         Syscall interface layer
+├── mach/            Mach ports, VM, and task abstractions
+├── objc/            Objective-C runtime + x86_64 msgSend asm trampolines
+├── swift/           Swift ABI, ARC, metadata, bridging & swiftcc thunks
+├── corefoundation/  CF types, CFRunLoop, CFURL, CFBundle
+├── foundation/      NSString/NSArray/NSDictionary/NSURL/NSFileManager/NSProcessInfo
+├── coregraphics/    Geometry, color spaces, bitmap contexts
+├── coretext/        SFNT/font metrics & fallback lookup
+├── metal/           Metal object model, encoders, MSL decoder & rasterizer
+├── appkit/          NIBArchive, NSApplication/NSWindow/NSView/NSEvent, kdialog panels
+├── security/        Security.framework & TLS/crypto glue
+├── networking/      Network.framework & host interface helpers
+├── graphics/        Shared framebuffer & vsync clock
+├── window/          winit + wgpu / softbuffer Linux window backend
+├── configuration/   Runtime config
+├── diagnostics/     Structured logging & reporting
+└── cli/             `unloved` command-line tool
+```
+
+---
+
+## Building & Running
+
+### Prerequisites
+
+- **OS:** Linux (`x86_64`, Wayland or X11)
+- **Toolchain:** Rust `>= 1.80` (`cargo`)
+- **Runtime (optional but recommended):** `kdialog` (or `zenity`) for native file open/save dialogs, Vulkan/OpenGL drivers for `wgpu` presentation.
+
+### Build
+
+```bash
+git clone https://github.com/dwip-the-dev/unloved.git
+cd unloved
+cargo build --release -p unloved-cli
+```
+
+### Usage
+
+```bash
+# Run a macOS .app bundle
+./target/release/unloved run /path/to/LocalSend.app
+
+# Inspect a Mach-O binary, Universal binary, or .app bundle
+./target/release/unloved inspect /path/to/Application.app
+./target/release/unloved inspect /path/to/universal_binary --all-slices
+
+# List dynamic library dependencies
+./target/release/unloved deps /path/to/Application.app
+
+# Show host & runtime info
+./target/release/unloved system-info
+
+# Version
+./target/release/unloved --version
+```
+
+### Tests
+
+```bash
 cargo test --workspace
 ```
 
-## Usage (Currently Implemented Commands)
+---
 
-```bash
-# Display version
-cargo run -p unloved-cli -- --version
+## v0.1 Compatibility Matrix
 
-# Inspect a Mach-O executable or dylib
-cargo run -p unloved-cli -- inspect path/to/binary
+| Target | Arch | Status | Notes |
+| --- | --- | --- | --- |
+| **LocalSend.app** (Flutter) | `x86_64` | **Functional** | UI, Light/Dark mode, scrolling, discovery, `kdialog` picker, PC ↔ Phone HTTPS transfers verified |
+| **Hello World Mach-O** | `x86_64` | **Functional** | Executes and exits cleanly |
+| **General macOS apps** | `x86_64` | Experimental | HLE surface is currently built out around what LocalSend & FlutterMacOS exercise |
+| **ARM64 / Apple Silicon slices** | `arm64` | Inspection only | Execution not yet implemented |
 
-# Inspect all slices of a Universal/Fat binary
-cargo run -p unloved-cli -- inspect path/to/universal_binary --all-slices
+---
 
-# Inspect a macOS .app bundle
-cargo run -p unloved-cli -- inspect path/to/Application.app
+## Honest Limitations
 
-# Inspect dynamic library dependencies
-cargo run -p unloved-cli -- deps path/to/binary_or_app
+- **Not a magic wand for every `.app` yet:** Unloved v0.1 proves the architecture with **LocalSend** (a real, complex Flutter + Swift + Metal + AppKit app). Random Photoshop or Xcode binaries will politely complain about missing symbols.
+- **No kernel sandbox:** Guest macOS code runs inside the host Linux user-space process. Treat untrusted binaries as untrusted.
+- **Minor non-fatal warnings in LocalSend:** A few unused Auto Layout / `NSMenu` selectors, `NSConstantArray` (`containsObject:` / `indexOfObject:`), and 6 optional `_objc_*` symbols in `objective_c.framework` still log warnings at startup/runtime without affecting core functionality.
+- **FairPlay / App Store encrypted binaries** (`cryptid != 0`) are detected and rejected.
+- **`x86_64` host/guest only** for execution right now (`arm64` inspection works; execution is future work).
 
-# Display host and subsystem status
-cargo run -p unloved-cli -- system-info
-```
-
-## Supported Architectures
-
-- **Host:** Linux `x86_64`
-- **Guest (Inspection):** 64-bit Mach-O (`x86_64`, `arm64`, Universal/Fat)
-- **Guest (Execution):** Not yet implemented (`x86_64` targeted in Phase 2; `arm64` planned for a future phase)
-
-## Limitations
-
-- Unloved is currently at **Phase 1 (Mach-O inspection)**. Executing macOS binaries (`unloved run`) is not yet available.
-- FairPlay / App Store encrypted binaries (`cryptid != 0`) are detected and reported as unsupported.
-- Binary `Info.plist` (`bplist00`) parsing is not yet implemented; XML `Info.plist` files are supported.
-- Unloved is **not** a security sandbox; see [ARCHITECTURE.md](ARCHITECTURE.md) for the trust model.
+---
 
 ## Documentation
 
@@ -72,4 +158,8 @@ cargo run -p unloved-cli -- system-info
 - [ROADMAP.md](ROADMAP.md) — Development phases and LocalSend milestones
 - [COMPATIBILITY.md](COMPATIBILITY.md) — Tested targets, subsystem support, and known gaps
 - [CONTRIBUTING.md](CONTRIBUTING.md) — Coding standards and test workflow
-- [docs/research/execution-strategy.md](docs/research/execution-strategy.md) — Phase 0 Darwin ABI & execution model analysis
+- [docs/research/execution-strategy.md](docs/research/execution-strategy.md) — Darwin ABI & execution model analysis
+
+## License
+
+Dual-licensed under [MIT](LICENSE) or Apache-2.0.

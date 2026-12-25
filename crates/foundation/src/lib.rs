@@ -137,6 +137,82 @@ extern "C" fn cf_release_imp(this: Id, _cmd: Sel) {
     cf_release(this.cast());
 }
 
+extern "C" fn nsstring_init_with_bytes(
+    _this: Id,
+    _cmd: Sel,
+    bytes: *const u8,
+    len: usize,
+    encoding: usize,
+) -> Id {
+    if bytes.is_null() || len == 0 {
+        return cfstring_from_str("").cast_mut().cast();
+    }
+    let slice = unsafe { std::slice::from_raw_parts(bytes, len) };
+    // NSUTF16LittleEndianStringEncoding = 0x94000100, NSUTF16StringEncoding = 10
+    let text = if encoding == 0x9400_0100 || encoding == 10 {
+        let u16s: Vec<u16> = slice
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else if encoding == 0x9000_0100 {
+        let u16s: Vec<u16> = slice
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        String::from_utf16_lossy(&u16s)
+    } else {
+        String::from_utf8_lossy(slice).into_owned()
+    };
+    cfstring_from_str(&text).cast_mut().cast()
+}
+
+extern "C" fn nsstring_init_with_bytes_no_copy(
+    this: Id,
+    cmd: Sel,
+    bytes: *mut u8,
+    len: usize,
+    encoding: usize,
+    free_when_done: bool,
+) -> Id {
+    let out = nsstring_init_with_bytes(this, cmd, bytes, len, encoding);
+    if free_when_done && !bytes.is_null() {
+        unsafe { libc::free(bytes.cast()) };
+    }
+    out
+}
+
+extern "C" fn nsstring_data_using_encoding(this: Id, _cmd: Sel, encoding: usize) -> Id {
+    let Some(s) = cfstring_to_rust(this.cast()) else {
+        return ptr::null_mut();
+    };
+    let bytes: Vec<u8> = match encoding {
+        // NSASCIIStringEncoding (1), NSUTF8StringEncoding (4), NSISOLatin1StringEncoding (5)
+        1 | 4 | 5 => s.into_bytes(),
+        // NSUnicodeStringEncoding (10) / NSUTF16LittleEndianStringEncoding (0x94000100)
+        10 | 0x9400_0100 => s.encode_utf16().flat_map(u16::to_le_bytes).collect(),
+        // NSUTF16BigEndianStringEncoding (0x90000100)
+        0x9000_0100 => s.encode_utf16().flat_map(u16::to_be_bytes).collect(),
+        // NSUTF32LittleEndianStringEncoding (0x9c000100) / NSUTF32StringEncoding (0x8c000100)
+        0x8c00_0100 | 0x9c00_0100 => s.chars().flat_map(|c| (c as u32).to_le_bytes()).collect(),
+        // NSUTF32BigEndianStringEncoding (0x98000100)
+        0x9800_0100 => s.chars().flat_map(|c| (c as u32).to_be_bytes()).collect(),
+        _ => s.into_bytes(),
+    };
+    unsafe { cf_data_create(ptr::null(), bytes.as_ptr(), bytes.len() as isize) }
+        .cast_mut()
+        .cast()
+}
+
+extern "C" fn nsstring_data_using_encoding_lossy(
+    this: Id,
+    cmd: Sel,
+    encoding: usize,
+    _lossy: bool,
+) -> Id {
+    nsstring_data_using_encoding(this, cmd, encoding)
+}
+
 extern "C" fn nsstring_string_with_format(_cls: Id, _cmd: Sel, fmt: Id) -> Id {
     if fmt.is_null() {
         return cfstring_from_str("").cast_mut().cast();
@@ -149,6 +225,14 @@ fn register_nsstring() {
         (
             "initWithUTF8String:",
             nsstring_init_with_utf8 as *const () as usize,
+        ),
+        (
+            "initWithBytes:length:encoding:",
+            nsstring_init_with_bytes as *const () as usize,
+        ),
+        (
+            "initWithBytesNoCopy:length:encoding:freeWhenDone:",
+            nsstring_init_with_bytes_no_copy as *const () as usize,
         ),
         ("UTF8String", nsstring_utf8_string as *const () as usize),
         ("length", nsstring_length as *const () as usize),
@@ -163,6 +247,14 @@ fn register_nsstring() {
         (
             "stringByAppendingString:",
             nsstring_string_by_appending_string as *const () as usize,
+        ),
+        (
+            "dataUsingEncoding:",
+            nsstring_data_using_encoding as *const () as usize,
+        ),
+        (
+            "dataUsingEncoding:allowLossyConversion:",
+            nsstring_data_using_encoding_lossy as *const () as usize,
         ),
         ("description", nsstring_description as *const () as usize),
         ("copy", cf_retain_imp as *const () as usize),
@@ -350,6 +442,65 @@ extern "C" fn nsarray_set_object_at_indexed_subscript(
     }
 }
 
+extern "C" fn nsarray_remove_object_at_index(this: Id, _cmd: Sel, idx: usize) {
+    if this.is_null() {
+        return;
+    }
+    if let Some(unloved_corefoundation::CfPayload::Array(v)) =
+        unsafe { unloved_corefoundation::cf_payload_mut(this.cast()) }
+    {
+        if idx < v.len() {
+            v.remove(idx);
+        }
+    }
+}
+
+extern "C" fn nsarray_remove_all_objects(this: Id, _cmd: Sel) {
+    if this.is_null() {
+        return;
+    }
+    if let Some(unloved_corefoundation::CfPayload::Array(v)) =
+        unsafe { unloved_corefoundation::cf_payload_mut(this.cast()) }
+    {
+        v.clear();
+    }
+}
+
+extern "C" fn nsarray_remove_last_object(this: Id, _cmd: Sel) {
+    if this.is_null() {
+        return;
+    }
+    if let Some(unloved_corefoundation::CfPayload::Array(v)) =
+        unsafe { unloved_corefoundation::cf_payload_mut(this.cast()) }
+    {
+        let _ = v.pop();
+    }
+}
+
+extern "C" fn nsarray_last_object(this: Id, _cmd: Sel) -> Id {
+    if this.is_null() {
+        return ptr::null_mut();
+    }
+    if let Some(unloved_corefoundation::CfPayload::Array(v)) =
+        unsafe { unloved_corefoundation::cf_payload_ref(this.cast()) }
+    {
+        return v.last().copied().unwrap_or(0) as Id;
+    }
+    ptr::null_mut()
+}
+
+extern "C" fn nsarray_insert_object_at_index(this: Id, _cmd: Sel, obj: Id, idx: usize) {
+    if this.is_null() {
+        return;
+    }
+    if let Some(unloved_corefoundation::CfPayload::Array(v)) =
+        unsafe { unloved_corefoundation::cf_payload_mut(this.cast()) }
+    {
+        let pos = idx.min(v.len());
+        v.insert(pos, obj as usize);
+    }
+}
+
 extern "C" fn nsarray_init_with_capacity(_this: Id, _cmd: Sel, _cap: usize) -> Id {
     cf_array_create_mutable(ptr::null(), 0, ptr::null()).cast()
 }
@@ -386,6 +537,23 @@ fn register_nsarray() {
             nsarray_object_at_index as *const () as usize,
         ),
         ("addObject:", nsarray_add_object as *const () as usize),
+        (
+            "insertObject:atIndex:",
+            nsarray_insert_object_at_index as *const () as usize,
+        ),
+        (
+            "removeObjectAtIndex:",
+            nsarray_remove_object_at_index as *const () as usize,
+        ),
+        (
+            "removeAllObjects",
+            nsarray_remove_all_objects as *const () as usize,
+        ),
+        (
+            "removeLastObject",
+            nsarray_remove_last_object as *const () as usize,
+        ),
+        ("lastObject", nsarray_last_object as *const () as usize),
         ("retain", cf_retain_imp as *const () as usize),
         ("release", cf_release_imp as *const () as usize),
     ];
@@ -454,6 +622,14 @@ extern "C" fn nsdict_object_for_key(this: Id, _cmd: Sel, key: Id) -> Id {
 
 extern "C" fn nsdict_set_object_for_key(this: Id, _cmd: Sel, obj: Id, key: Id) {
     cf_dictionary_set_value(this.cast(), key.cast(), obj.cast());
+}
+
+extern "C" fn nsdict_set_value_for_key(this: Id, _cmd: Sel, val: Id, key: Id) {
+    if val.is_null() {
+        unloved_corefoundation::cf_dictionary_remove_value(this.cast(), key.cast());
+    } else {
+        cf_dictionary_set_value(this.cast(), key.cast(), val.cast());
+    }
 }
 
 extern "C" fn nsdict_remove_object_for_key(this: Id, _cmd: Sel, key: Id) {
@@ -615,6 +791,11 @@ fn register_nsdictionary() {
             "setObject:forKey:",
             nsdict_set_object_for_key as *const () as usize,
         ),
+        (
+            "setValue:forKey:",
+            nsdict_set_value_for_key as *const () as usize,
+        ),
+        ("valueForKey:", nsdict_object_for_key as *const () as usize),
         (
             "setObject:forKeyedSubscript:",
             nsdict_set_object_for_key as *const () as usize,
@@ -1008,6 +1189,10 @@ fn register_nsnumber() {
             "longLongValue",
             nsnumber_integer_value as *const () as usize,
         ),
+        (
+            "unsignedLongLongValue",
+            nsnumber_integer_value as *const () as usize,
+        ),
         ("longValue", nsnumber_integer_value as *const () as usize),
         ("boolValue", nsnumber_bool_value as *const () as usize),
         ("doubleValue", nsnumber_double_value as *const () as usize),
@@ -1124,6 +1309,38 @@ extern "C" fn nsurl_path_extension(this: Id, _cmd: Sel) -> Id {
     cfstring_from_str(ext).cast_mut().cast()
 }
 
+extern "C" fn nsurl_appending_path_component(this: Id, _cmd: Sel, component: Id) -> Id {
+    let base_obj = nsurl_path(this, ptr::null());
+    let base = cfstring_to_rust(base_obj.cast()).unwrap_or_default();
+    let comp = cfstring_to_rust(component.cast()).unwrap_or_default();
+    let joined = std::path::Path::new(&base).join(comp.trim_start_matches('/'));
+    let cf = cfstring_from_str(&joined.to_string_lossy());
+    unloved_corefoundation::cf_url_create_with_file_system_path(ptr::null(), cf, 0, 0)
+        .cast_mut()
+        .cast()
+}
+
+extern "C" fn nsurl_appending_path_component_dir(
+    this: Id,
+    _cmd: Sel,
+    component: Id,
+    is_dir: bool,
+) -> Id {
+    let base_obj = nsurl_path(this, ptr::null());
+    let base = cfstring_to_rust(base_obj.cast()).unwrap_or_default();
+    let comp = cfstring_to_rust(component.cast()).unwrap_or_default();
+    let joined = std::path::Path::new(&base).join(comp.trim_start_matches('/'));
+    let cf = cfstring_from_str(&joined.to_string_lossy());
+    unloved_corefoundation::cf_url_create_with_file_system_path(
+        ptr::null(),
+        cf,
+        0,
+        u8::from(is_dir),
+    )
+    .cast_mut()
+    .cast()
+}
+
 fn register_nsurl() {
     register_native_class(
         "NSURL",
@@ -1133,6 +1350,14 @@ fn register_nsurl() {
             ("path", nsurl_path as *const () as usize),
             ("fileSystemRepresentation", nsurl_file_system_representation as *const () as usize),
             ("pathExtension", nsurl_path_extension as *const () as usize),
+            (
+                "URLByAppendingPathComponent:",
+                nsurl_appending_path_component as *const () as usize,
+            ),
+            (
+                "URLByAppendingPathComponent:isDirectory:",
+                nsurl_appending_path_component_dir as *const () as usize,
+            ),
             ("retain", cf_retain_imp as *const () as usize),
             ("release", cf_release_imp as *const () as usize),
         ],
@@ -1152,6 +1377,68 @@ extern "C" fn nsbundle_bundle_path(this: Id, _cmd: Sel) -> Id {
         Some(CfPayload::Bundle(p)) => cfstring_from_str(&p.to_string_lossy()).cast_mut().cast(),
         _ => cfstring_from_str(".").cast_mut().cast(),
     }
+}
+
+extern "C" fn nsbundle_info_dictionary(this: Id, _cmd: Sel) -> Id {
+    let dict = cf_dictionary_create_mutable(ptr::null(), 0, ptr::null(), ptr::null());
+    let bundle_path = match unsafe { cf_payload_ref(this.cast()) } {
+        Some(CfPayload::Bundle(p)) => p.clone(),
+        _ => return dict.cast(),
+    };
+    let xml = match std::fs::read_to_string(bundle_path.join("Contents/Info.plist")) {
+        Ok(s) => s,
+        Err(_) => return dict.cast(),
+    };
+    let mut rest = xml.as_str();
+    while let Some(k_start) = rest.find("<key>") {
+        let after_k = &rest[k_start + "<key>".len()..];
+        let Some(k_end) = after_k.find("</key>") else {
+            break;
+        };
+        let key = after_k[..k_end].trim();
+        let after_key = after_k[k_end + "</key>".len()..].trim_start();
+        if let Some(s) = after_key.strip_prefix("<string>") {
+            if let Some(end) = s.find("</string>") {
+                let val = s[..end].trim();
+                cf_dictionary_set_value(
+                    dict,
+                    cfstring_from_str(key).cast(),
+                    cfstring_from_str(val).cast(),
+                );
+                rest = &s[end + "</string>".len()..];
+                continue;
+            }
+        } else if let Some(s) = after_key.strip_prefix("<integer>") {
+            if let Some(end) = s.find("</integer>") {
+                if let Ok(n) = s[..end].trim().parse::<i64>() {
+                    let num = unsafe {
+                        unloved_corefoundation::cf_number_create(ptr::null(), 4, (&raw const n).cast())
+                    };
+                    cf_dictionary_set_value(dict, cfstring_from_str(key).cast(), num);
+                }
+                rest = &s[end + "</integer>".len()..];
+                continue;
+            }
+        } else if let Some(s) = after_key.strip_prefix("<true/>") {
+            cf_dictionary_set_value(
+                dict,
+                cfstring_from_str(key).cast(),
+                unloved_corefoundation::bool_singleton(true),
+            );
+            rest = s;
+            continue;
+        } else if let Some(s) = after_key.strip_prefix("<false/>") {
+            cf_dictionary_set_value(
+                dict,
+                cfstring_from_str(key).cast(),
+                unloved_corefoundation::bool_singleton(false),
+            );
+            rest = s;
+            continue;
+        }
+        rest = after_key;
+    }
+    dict.cast()
 }
 
 extern "C" fn nsbundle_object_for_info_key(this: Id, _cmd: Sel, key: Id) -> Id {
@@ -1314,6 +1601,10 @@ fn register_nsbundle() {
             ("load", nsbundle_load as *const () as usize),
             ("isLoaded", nsbundle_is_loaded as *const () as usize),
             (
+                "infoDictionary",
+                nsbundle_info_dictionary as *const () as usize,
+            ),
+            (
                 "objectForInfoDictionaryKey:",
                 nsbundle_object_for_info_key as *const () as usize,
             ),
@@ -1370,6 +1661,14 @@ struct NSOperatingSystemVersion {
     patch: isize,
 }
 
+extern "C" fn nsprocessinfo_operating_system_version(_this: Id, _cmd: Sel) -> NSOperatingSystemVersion {
+    NSOperatingSystemVersion {
+        major: 14,
+        minor: 5,
+        patch: 0,
+    }
+}
+
 extern "C" fn nsprocessinfo_is_os_at_least(
     _this: Id,
     _cmd: Sel,
@@ -1401,6 +1700,10 @@ fn register_nsprocessinfo() {
             (
                 "activeProcessorCount",
                 nsprocessinfo_proc_count as *const () as usize,
+            ),
+            (
+                "operatingSystemVersion",
+                nsprocessinfo_operating_system_version as *const () as usize,
             ),
             (
                 "operatingSystemVersionString",
@@ -1449,9 +1752,81 @@ extern "C" fn nsfm_file_exists_at_path_is_dir(
     exists
 }
 
+fn resolve_search_path_directory(directory: usize) -> std::path::PathBuf {
+    let home = std::env::var_os("HOME")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(std::env::temp_dir);
+    match directory {
+        9 => home.join("Documents"),
+        12 => home.join("Desktop"),
+        13 => std::env::var_os("XDG_CACHE_HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| home.join(".cache")),
+        14 => std::env::var_os("XDG_DATA_HOME")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| home.join(".local/share")),
+        15 => std::env::var_os("XDG_DOWNLOAD_DIR")
+            .map(std::path::PathBuf::from)
+            .unwrap_or_else(|| home.join("Downloads")),
+        18 => home.join("Videos"),
+        19 => home.join("Music"),
+        20 => home.join("Pictures"),
+        36 => std::env::temp_dir(),
+        _ => std::env::temp_dir(),
+    }
+}
+
+/// Implements Foundation's `NSSearchPathForDirectoriesInDomains`.
+pub extern "C" fn foundation_search_path_for_directories_in_domains(
+    directory: usize,
+    _domain_mask: usize,
+    expand_tilde: bool,
+) -> Id {
+    let path = resolve_search_path_directory(directory);
+    let _ = std::fs::create_dir_all(&path);
+    let text = if !expand_tilde {
+        if let Some(home) = std::env::var_os("HOME").map(std::path::PathBuf::from) {
+            if let Ok(rel) = path.strip_prefix(&home) {
+                format!("~/{}", rel.to_string_lossy())
+            } else {
+                path.to_string_lossy().into_owned()
+            }
+        } else {
+            path.to_string_lossy().into_owned()
+        }
+    } else {
+        path.to_string_lossy().into_owned()
+    };
+    let item = cfstring_from_str(&text);
+    unsafe { cf_array_create(ptr::null(), &raw const item, 1, ptr::null()) }
+        .cast_mut()
+        .cast()
+}
+
+/// Implements Foundation's `NSHomeDirectory`.
+pub extern "C" fn foundation_home_directory() -> Id {
+    let home = std::env::var("HOME").unwrap_or_else(|_| "/tmp".to_string());
+    cfstring_from_str(&home).cast_mut().cast()
+}
+
 extern "C" fn nsfm_urls_for_directory(_this: Id, _cmd: Sel, directory: usize, _domains: usize) -> Id {
     // Darwin NSSearchPathDirectory: NSApplicationSupportDirectory = 14,
-    // NSCachesDirectory = 13, NSDocumentDirectory = 9, NSTemporaryDirectory = 36.
+    // NSCachesDirectory = 13, NSDocumentDirectory = 9, NSDownloadsDirectory = 15,
+    // NSTemporaryDirectory = 36.
+    if directory == 15 {
+        let dir = resolve_search_path_directory(15);
+        let _ = std::fs::create_dir_all(&dir);
+        let url = unloved_corefoundation::cf_url_create_with_file_system_path(
+            ptr::null(),
+            cfstring_from_str(&dir.to_string_lossy()),
+            0,
+            0,
+        );
+        let items: [*const std::ffi::c_void; 1] = [url];
+        return unsafe { cf_array_create(ptr::null(), items.as_ptr(), 1, ptr::null()) }
+            .cast_mut()
+            .cast();
+    }
     let base = match directory {
         13 => std::env::var_os("XDG_CACHE_HOME")
             .map(std::path::PathBuf::from)
@@ -1656,6 +2031,10 @@ pub fn resolve_foundation_symbol(symbol_name: &str) -> Option<usize> {
         "NSStringFromSelector" => classes::foundation_string_from_selector as *const () as usize,
         "NSStringFromClass" => classes::foundation_string_from_class as *const () as usize,
         "NSTemporaryDirectory" => classes::foundation_temporary_directory as *const () as usize,
+        "NSHomeDirectory" => foundation_home_directory as *const () as usize,
+        "NSSearchPathForDirectoriesInDomains" => {
+            foundation_search_path_for_directories_in_domains as *const () as usize
+        }
         _ => return None,
     };
     Some(addr)
@@ -1692,5 +2071,15 @@ mod tests {
         let arr = msg0_id(ns_arr_cls.cast(), sel_register_name(c"array".as_ptr()));
         msg_add(arr, sel_register_name(c"addObject:".as_ptr()), s);
         assert_eq!(msg0_usize(arr, sel_register_name(c"count".as_ptr())), 1);
+    }
+
+    #[test]
+    fn search_path_returns_downloads_directory() {
+        ensure_foundation_initialized();
+        let arr = foundation_search_path_for_directories_in_domains(15, 1, true);
+        assert!(!arr.is_null());
+        let first = unloved_corefoundation::cf_array_get_value_at_index(arr.cast(), 0);
+        let path = unloved_corefoundation::cfstring_to_rust(first).unwrap_or_default();
+        assert!(path.ends_with("Downloads"), "unexpected downloads path: {path}");
     }
 }

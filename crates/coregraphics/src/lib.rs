@@ -108,10 +108,17 @@ impl Default for GState {
     }
 }
 
-/// CoreGraphics 2D drawing context backed by an owned or borrowed [`Framebuffer`].
+/// CoreGraphics 2D drawing context backed by an owned, borrowed [`Framebuffer`],
+/// or a caller-supplied bitmap buffer (used by Skia's `CoreText` rasterizer).
 pub struct CGContext {
     owned_fb: Option<Framebuffer>,
     borrowed_fb: *mut Framebuffer,
+    ext_data: *mut u8,
+    ext_width: usize,
+    ext_height: usize,
+    ext_bytes_per_row: usize,
+    ext_bits_per_component: usize,
+    ext_bitmap_info: u32,
     state: GState,
     stack: Vec<GState>,
 }
@@ -123,8 +130,113 @@ impl CGContext {
         Self {
             owned_fb: None,
             borrowed_fb: fb as *mut Framebuffer,
+            ext_data: ptr::null_mut(),
+            ext_width: 0,
+            ext_height: 0,
+            ext_bytes_per_row: 0,
+            ext_bits_per_component: 0,
+            ext_bitmap_info: 0,
             state: GState::default(),
             stack: Vec::new(),
+        }
+    }
+
+    /// Returns `(width, height)` of the backing target.
+    #[must_use]
+    pub fn target_size(&self) -> (usize, usize) {
+        if !self.ext_data.is_null() {
+            (self.ext_width, self.ext_height)
+        } else if let Some(ref fb) = self.owned_fb {
+            (fb.width(), fb.height())
+        } else if !self.borrowed_fb.is_null() {
+            let fb = unsafe { &*self.borrowed_fb };
+            (fb.width(), fb.height())
+        } else {
+            (0, 0)
+        }
+    }
+
+    /// Returns the current CTM (`CGAffineTransform`).
+    #[must_use]
+    pub fn ctm(&self) -> CGAffineTransform {
+        self.state.ctm
+    }
+
+    /// Writes an anti-aliased glyph coverage pixel (`0.0..=1.0`) at top-left
+    /// pixel coordinates `(x, y)` using the context's fill color and bitmap format.
+    pub fn blend_glyph_pixel(&mut self, x: i32, y: i32, cov: f32) {
+        if x < 0 || y < 0 || cov <= 0.0 {
+            return;
+        }
+        let cov = cov.clamp(0.0, 1.0);
+        let fill = self.state.fill;
+        let (ux, uy) = (x as usize, y as usize);
+        if !self.ext_data.is_null() {
+            if ux >= self.ext_width || uy >= self.ext_height {
+                return;
+            }
+            let bpc = self.ext_bits_per_component.max(8);
+            let bpr = self.ext_bytes_per_row;
+            if bpc != 8 {
+                return;
+            }
+            let bpp = if self.ext_width > 0 {
+                bpr / self.ext_width
+            } else {
+                0
+            };
+            let row_off = uy * bpr;
+            let a = (cov * 255.0).round().clamp(0.0, 255.0) as u8;
+            // Alpha-only or grayscale 1-byte bitmap.
+            if bpp == 1 {
+                let dst = unsafe { self.ext_data.add(row_off + ux) };
+                let prev = unsafe { *dst };
+                unsafe { *dst = prev.max(a) };
+                return;
+            }
+            // BGRA / RGBA 4-byte bitmap (CoreGraphics premultiplied).
+            if bpp >= 4 {
+                let dst = unsafe { self.ext_data.add(row_off + ux * bpp) };
+                let eff_a = f32::from(fill.a) / 255.0 * cov;
+                let inv = 1.0 - eff_a;
+                let byte_order = self.ext_bitmap_info & 0x7000; // kCGBitmapByteOrderMask
+                let is_bgra = byte_order == 0x2000; // kCGBitmapByteOrder32Little (BGRA on x86_64)
+                let (r_i, g_i, b_i, a_i) = if is_bgra {
+                    (2, 1, 0, 3)
+                } else {
+                    (0, 1, 2, 3)
+                };
+                let pr = f32::from(fill.r) * eff_a;
+                let pg = f32::from(fill.g) * eff_a;
+                let pb = f32::from(fill.b) * eff_a;
+                let pa = 255.0 * eff_a;
+                unsafe {
+                    let dr = f32::from(*dst.add(r_i));
+                    let dg = f32::from(*dst.add(g_i));
+                    let db = f32::from(*dst.add(b_i));
+                    let da = f32::from(*dst.add(a_i));
+                    *dst.add(r_i) = (pr + dr * inv).round().clamp(0.0, 255.0) as u8;
+                    *dst.add(g_i) = (pg + dg * inv).round().clamp(0.0, 255.0) as u8;
+                    *dst.add(b_i) = (pb + db * inv).round().clamp(0.0, 255.0) as u8;
+                    *dst.add(a_i) = (pa + da * inv).round().clamp(0.0, 255.0) as u8;
+                }
+            }
+            return;
+        }
+        if let Some(fb) = self.fb_mut() {
+            let eff_a = (f32::from(fill.a) * cov).round().clamp(0.0, 255.0) as u8;
+            if eff_a > 0 {
+                fb.blend_pixel(
+                    x as isize,
+                    y as isize,
+                    RgbaColor {
+                        r: fill.r,
+                        g: fill.g,
+                        b: fill.b,
+                        a: eff_a,
+                    },
+                );
+            }
         }
     }
 
@@ -295,17 +407,33 @@ pub extern "C" fn cg_context_set_fill_color_with_color(
 pub extern "C" fn cg_context_noop_u32(_ctx: CGContextRef, _arg: u32) {}
 
 pub extern "C" fn cg_bitmap_context_create(
-    _data: *mut c_void,
+    data: *mut c_void,
     width: usize,
     height: usize,
-    _bits_per_component: usize,
-    _bytes_per_row: usize,
+    bits_per_component: usize,
+    bytes_per_row: usize,
     _space: CGColorSpaceRef,
-    _bitmap_info: u32,
+    bitmap_info: u32,
 ) -> CGContextRef {
+    let owned_fb = if data.is_null() {
+        Some(Framebuffer::new(width.max(1), height.max(1)))
+    } else {
+        None
+    };
+    let eff_bpr = if bytes_per_row > 0 {
+        bytes_per_row
+    } else {
+        width.saturating_mul(4)
+    };
     Box::into_raw(Box::new(CGContext {
-        owned_fb: Some(Framebuffer::new(width, height)),
+        owned_fb,
         borrowed_fb: ptr::null_mut(),
+        ext_data: data.cast::<u8>(),
+        ext_width: width,
+        ext_height: height,
+        ext_bytes_per_row: eff_bpr,
+        ext_bits_per_component: bits_per_component.max(8),
+        ext_bitmap_info: bitmap_info,
         state: GState::default(),
         stack: Vec::new(),
     }))

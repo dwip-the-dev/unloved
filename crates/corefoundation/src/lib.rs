@@ -218,7 +218,11 @@ fn alloc_cf(isa: usize, type_id: CFTypeID, payload: CfPayload) -> CFTypeRef {
 /// Checks if `obj` is an Apple `__DATA,__cfstring` literal (`isa == &CF_CONSTANT_STRING_CLASS_REF`).
 #[inline]
 fn is_constant_cfstring(obj: CFTypeRef) -> bool {
-    if obj.is_null() || runloop::is_runloop_handle(obj) {
+    let addr = obj as usize;
+    if addr < 0x10000 || addr >= 0x0000_8000_0000_0000 || (addr & 7) != 0 {
+        return false;
+    }
+    if runloop::is_runloop_handle(obj) {
         return false;
     }
     // SAFETY: Caller passes valid CF object pointer; first word is `isa`.

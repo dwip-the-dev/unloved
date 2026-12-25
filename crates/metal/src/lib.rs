@@ -193,7 +193,7 @@ extern "C" fn device_new_texture_with_descriptor(_this: Id, _cmd: Sel, descripto
     let width = desc.width.max(1);
     let height = desc.height.max(1);
     create_texture(TextureState {
-        image: Image::new(width, height, desc.pixel_format),
+        image: std::sync::Arc::new(Image::new(width, height, desc.pixel_format)),
         usage: desc.usage,
         storage_mode: desc.storage_mode,
         mipmap_levels: desc.mipmap_level_count.max(1),
@@ -225,7 +225,7 @@ extern "C" fn device_new_texture_with_descriptor_iosurface_plane(
     let width = desc.width.max(1);
     let height = desc.height.max(1);
     create_texture(TextureState {
-        image: Image::new(width, height, desc.pixel_format),
+        image: std::sync::Arc::new(Image::new(width, height, desc.pixel_format)),
         usage: desc.usage,
         storage_mode: desc.storage_mode,
         mipmap_levels: desc.mipmap_level_count.max(1),

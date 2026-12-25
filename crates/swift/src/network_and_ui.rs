@@ -265,15 +265,11 @@ extern "C" fn swift_string_object_shared_utf8(a: u64, b: u64) -> PairUsize {
     }
 }
 
-extern "C" fn swift_hasher_init_empty(out_hasher: *mut u64) {
-    crate::stdlib_extra::swift_hasher_init_seed(out_hasher, 0);
-}
-
 extern "C" fn swift_hasher_hash_seed(seed: isize, val: u64) -> isize {
     let mut h = 0u64;
-    crate::stdlib_extra::swift_hasher_init_seed(&raw mut h, seed);
+    crate::stdlib_extra::swift_hasher_init_seed_impl(seed, &raw mut h);
     crate::stdlib_extra::swift_hasher_combine_usize(val as usize, &raw mut h);
-    crate::stdlib_extra::swift_hasher_finalize(&raw mut h)
+    crate::stdlib_extra::swift_hasher_finalize_impl(&raw mut h)
 }
 
 extern "C" fn swift_is_os_version_at_least_3(major: isize, minor: isize, patch: isize) -> bool {
@@ -308,8 +304,35 @@ extern "C" fn swift_url_path(url: Id) -> SwiftString {
     if url.is_null() {
         return swift_string_from_bytes(b"", true);
     }
-    let s = cfstring_to_rust(url.cast()).unwrap_or_default();
+    let cf_path = unloved_corefoundation::cf_url_copy_file_system_path(url.cast_const().cast(), 0);
+    let s = if !cf_path.is_null() {
+        cfstring_to_rust(cf_path).unwrap_or_default()
+    } else {
+        cfstring_to_rust(url.cast()).unwrap_or_default()
+    };
     swift_string_from_bytes(s.as_bytes(), s.is_ascii())
+}
+
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    r#"
+    .globl unloved_swift_url_path_thunk
+    .type unloved_swift_url_path_thunk, @function
+unloved_swift_url_path_thunk:
+    test r13, r13
+    je 1f
+    mov rdi, [r13]
+    jmp {inner}
+1:
+    xor edi, edi
+    jmp {inner}
+    "#,
+    inner = sym swift_url_path,
+);
+
+#[cfg(target_arch = "x86_64")]
+extern "C" {
+    fn unloved_swift_url_path_thunk();
 }
 
 extern "C" fn swift_url_is_file_url(_url: Id) -> bool {
@@ -400,6 +423,110 @@ extern "C" fn swift_data_storage_offset(_storage: Id) -> isize {
     0
 }
 
+extern "C" fn swift_array_bridge_from_objc(ns_array: Id, elem_md: *const c_void) -> *mut c_void {
+    if ns_array.is_null() {
+        return (&raw const crate::overlays::SWIFT_EMPTY_ARRAY_STORAGE) as *mut c_void;
+    }
+    let items: Vec<usize> = match unsafe {
+        unloved_corefoundation::cf_payload_ref(ns_array.cast())
+    } {
+        Some(unloved_corefoundation::CfPayload::Array(v)) => v.clone(),
+        _ => return (&raw const crate::overlays::SWIFT_EMPTY_ARRAY_STORAGE) as *mut c_void,
+    };
+    if items.is_empty() {
+        return (&raw const crate::overlays::SWIFT_EMPTY_ARRAY_STORAGE) as *mut c_void;
+    }
+    if elem_md == crate::overlays::MD_STRING.metadata_ptr() {
+        let storage = swift_alloc_object(
+            crate::overlays::MD_ARRAY.metadata_ptr(),
+            32 + items.len() * 16,
+            7,
+        );
+        if storage.is_null() {
+            return (&raw const crate::overlays::SWIFT_EMPTY_ARRAY_STORAGE) as *mut c_void;
+        }
+        unsafe {
+            let words = storage.cast::<usize>();
+            *words.add(2) = items.len();
+            *words.add(3) = items.len() << 1;
+            let elems = words.add(4).cast::<SwiftString>();
+            for (i, elem) in items.into_iter().enumerate() {
+                let s = unloved_corefoundation::cfstring_to_rust(elem as *const c_void)
+                    .unwrap_or_default();
+                let ss = crate::overlays::swift_string_from_bytes(s.as_bytes(), s.is_ascii());
+                ptr::write_unaligned(elems.add(i), ss);
+            }
+        }
+        return storage;
+    }
+    let elem_kind = if (elem_md as usize) >= 0x0000_0001_0000_0000
+        && (elem_md as usize) < 0x0000_8000_0000_0000
+        && (elem_md as usize & 7) == 0
+    {
+        unsafe { *elem_md.cast::<usize>() }
+    } else {
+        0
+    };
+    if elem_kind == crate::abi::METADATA_KIND_EXISTENTIAL {
+        let storage = swift_alloc_object(
+            crate::overlays::MD_ARRAY.metadata_ptr(),
+            32 + items.len() * 32,
+            7,
+        );
+        if storage.is_null() {
+            return (&raw const crate::overlays::SWIFT_EMPTY_ARRAY_STORAGE) as *mut c_void;
+        }
+        unsafe {
+            let words = storage.cast::<usize>();
+            *words.add(2) = items.len();
+            *words.add(3) = items.len() << 1;
+            for (i, elem) in items.into_iter().enumerate() {
+                let slot = words.add(4 + i * 4);
+                let is_ptr = elem >= 0x0000_0001_0000_0000
+                    && elem < 0x0000_8000_0000_0000
+                    && (elem & 7) == 0;
+                let md = if is_ptr {
+                    let _ = unloved_objc::objc_retain(elem as Id);
+                    crate::abi::ensure_safe_objc_any_metadata(
+                        unloved_objc::object_get_class(elem as Id).cast(),
+                    )
+                } else {
+                    0
+                };
+                *slot = elem;
+                *slot.add(1) = 0;
+                *slot.add(2) = 0;
+                *slot.add(3) = md;
+            }
+        }
+        return storage;
+    }
+    // Object / class array (`[NSScreen]`, `[NSWindow]`, etc.): 8-byte element slots.
+    let storage = swift_alloc_object(
+        crate::overlays::MD_ARRAY.metadata_ptr(),
+        32 + items.len() * 8,
+        7,
+    );
+    if storage.is_null() {
+        return (&raw const crate::overlays::SWIFT_EMPTY_ARRAY_STORAGE) as *mut c_void;
+    }
+    unsafe {
+        let words = storage.cast::<usize>();
+        *words.add(2) = items.len();
+        *words.add(3) = items.len() << 1;
+        for (i, elem) in items.into_iter().enumerate() {
+            if elem >= 0x0000_0001_0000_0000
+                && elem < 0x0000_8000_0000_0000
+                && (elem & 7) == 0
+            {
+                let _ = unloved_objc::objc_retain(elem as Id);
+            }
+            *words.add(4 + i) = elem;
+        }
+    }
+    storage
+}
+
 pub extern "C" fn swift_array_bridge_to_objc(storage: *const c_void) -> Id {
     if storage.is_null()
         || storage == (&raw const crate::overlays::SWIFT_EMPTY_ARRAY_STORAGE).cast()
@@ -430,23 +557,32 @@ pub extern "C" fn swift_array_bridge_to_objc(storage: *const c_void) -> Id {
         .cast_mut()
         .cast();
     }
-    // Heuristic for Swift `_ContiguousArrayStorage<Any?>` (32-byte existential slots)
-    // vs `_ContiguousArrayStorage<AnyObject/Id>` (8-byte object slots).
+    // Heuristic for Swift `_ContiguousArrayStorage<Any?>` (32-byte existential slots),
+    // `_ContiguousArrayStorage<String>` (16-byte `_StringObject` slots), or
+    // `_ContiguousArrayStorage<AnyObject/Id>` (8-byte object slots).
+    let w4 = unsafe { *words.add(4) };
+    let w5 = unsafe { *words.add(5) };
     let slot0_md = unsafe { *words.add(7) };
-    let is_existential_array = slot0_md >= 0x0000_0001_0000_0000
+    let looks_like_small_str = ((w5 >> 56) & 0x20) != 0 && ((w5 >> 56) & 0x0F) <= 15;
+    let looks_like_large_str = (w4 & 0x8000_0000_0000_0000) != 0
+        && (w4 & 0x0000_FFFF_FFFF_FFFF) > 0
+        && (w4 & 0x0000_FFFF_FFFF_FFFF) <= 16 * 1024 * 1024
+        && {
+            let p = w5 & 0x00FF_FFFF_FFFF_FFFF;
+            p >= 0x0000_0001_0000_0000 && p < 0x0000_8000_0000_0000
+        };
+    let is_string_array = looks_like_small_str || looks_like_large_str;
+    let is_existential_array = !is_string_array
+        && slot0_md >= 0x0000_0001_0000_0000
         && slot0_md < 0x0000_8000_0000_0000
         && (slot0_md & 7) == 0;
-    static LOG_CNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-    if LOG_CNT.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 6 {
-        let w4 = unsafe { *words.add(4) };
-        let w5 = unsafe { *words.add(5) };
-        tracing::info!(
-            "swift_array_bridge_to_objc storage={storage:?} count={count} exist={is_existential_array} w4={w4:#x} w5={w5:#x} md={slot0_md:#x}"
-        );
-    }
     let mut items: Vec<*const c_void> = Vec::with_capacity(count);
     for i in 0..count {
-        if is_existential_array {
+        if is_string_array {
+            let ss = unsafe { ptr::read_unaligned(words.add(4 + i * 2).cast::<SwiftString>()) };
+            let text = swift_string_to_rust(ss);
+            items.push(cfstring_from_str(&text).cast());
+        } else if is_existential_array {
             let elem_ptr = unsafe { words.add(4 + i * 4) };
             let md = unsafe { *elem_ptr.add(3) };
             let bridged = if md == 0 {
@@ -484,6 +620,138 @@ pub extern "C" fn swift_array_bridge_to_objc(storage: *const c_void) -> Id {
     .cast()
 }
 
+extern "C" fn swift_nsdictionary_init_literal(storage: *const c_void) -> Id {
+    let out = unloved_corefoundation::cf_dictionary_create_mutable(
+        ptr::null(),
+        0,
+        ptr::null(),
+        ptr::null(),
+    );
+    if storage.is_null() {
+        return out.cast();
+    }
+    let addr = storage as usize;
+    if addr < 0x0000_0001_0000_0000 || addr >= 0x0000_8000_0000_0000 || (addr & 7) != 0 {
+        return out.cast();
+    }
+    let words = storage.cast::<usize>();
+    let count = unsafe { *words.add(2) };
+    if count == 0 || count > 4096 {
+        return out.cast();
+    }
+    // `_ContiguousArrayStorage<(Any, Any)>`: header 32B, each element is two
+    // 32-byte ExistentialContainers (64B stride).
+    for i in 0..count {
+        let pair_ptr = unsafe { words.add(4 + i * 8) };
+        let key_md = unsafe { *pair_ptr.add(3) };
+        let val_md = unsafe { *pair_ptr.add(7) };
+        let key_obj = if key_md == 0 {
+            ptr::null_mut()
+        } else {
+            crate::stdlib_extra::swift_bridge_anything_to_objc(
+                pair_ptr.cast(),
+                key_md as *const c_void,
+            )
+        };
+        let val_obj = if val_md == 0 {
+            unloved_corefoundation::cf_null_singleton() as Id
+        } else {
+            let v = crate::stdlib_extra::swift_bridge_anything_to_objc(
+                unsafe { pair_ptr.add(4) }.cast(),
+                val_md as *const c_void,
+            );
+            if v.is_null() {
+                unloved_corefoundation::cf_null_singleton() as Id
+            } else {
+                v
+            }
+        };
+        if !key_obj.is_null() {
+            unloved_corefoundation::cf_dictionary_set_value(out, key_obj.cast(), val_obj.cast());
+        }
+    }
+    out.cast()
+}
+
+extern "C" fn swift_nsarray_init_literal(storage: *const c_void) -> Id {
+    if storage.is_null() {
+        return unsafe {
+            unloved_corefoundation::cf_array_create(ptr::null(), ptr::null(), 0, ptr::null())
+        }
+        .cast_mut()
+        .cast();
+    }
+    let addr = storage as usize;
+    if addr < 0x0000_0001_0000_0000 || addr >= 0x0000_8000_0000_0000 || (addr & 7) != 0 {
+        return unsafe {
+            unloved_corefoundation::cf_array_create(ptr::null(), ptr::null(), 0, ptr::null())
+        }
+        .cast_mut()
+        .cast();
+    }
+    let words = storage.cast::<usize>();
+    let count = unsafe { *words.add(2) };
+    if count == 0 || count > 4096 {
+        return unsafe {
+            unloved_corefoundation::cf_array_create(ptr::null(), ptr::null(), 0, ptr::null())
+        }
+        .cast_mut()
+        .cast();
+    }
+    let mut items: Vec<*const c_void> = Vec::with_capacity(count);
+    for i in 0..count {
+        let elem_ptr = unsafe { words.add(4 + i * 4) };
+        let md = unsafe { *elem_ptr.add(3) };
+        let obj = if md == 0 {
+            unloved_corefoundation::cf_null_singleton() as *const c_void
+        } else {
+            let v = crate::stdlib_extra::swift_bridge_anything_to_objc(
+                elem_ptr.cast(),
+                md as *const c_void,
+            );
+            if v.is_null() {
+                unloved_corefoundation::cf_null_singleton() as *const c_void
+            } else {
+                v.cast()
+            }
+        };
+        items.push(obj);
+    }
+    unsafe {
+        unloved_corefoundation::cf_array_create(
+            ptr::null(),
+            items.as_ptr(),
+            items.len() as isize,
+            ptr::null(),
+        )
+    }
+    .cast_mut()
+    .cast()
+}
+
+extern "C" fn swift_nsnumber_bool_literal(value: bool) -> Id {
+    unloved_corefoundation::bool_singleton(value).cast_mut().cast()
+}
+
+extern "C" fn swift_cgfloat_init_truncating(num: Id) -> f64 {
+    let addr = num as usize;
+    if addr < 0x0000_0001_0000_0000 || addr >= 0x0000_8000_0000_0000 || (addr & 7) != 0 {
+        return 0.0;
+    }
+    match unsafe { unloved_corefoundation::cf_payload_ref(num.cast()) } {
+        Some(unloved_corefoundation::CfPayload::NumberF64(v)) => *v,
+        Some(unloved_corefoundation::CfPayload::NumberI64(v)) => *v as f64,
+        Some(unloved_corefoundation::CfPayload::Boolean(b)) => {
+            if *b {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        _ => 0.0,
+    }
+}
+
 extern "C" fn swift_store_new_obj() -> *mut c_void {
     swift_alloc_object(MD_INT.metadata_ptr(), 48, 7)
 }
@@ -493,7 +761,7 @@ extern "C" fn swift_fatal_set_hashable(md: *const c_void) -> ! {
     std::process::abort();
 }
 
-fn alloc_set_storage(min_cap: usize, element_md: *const c_void) -> *mut c_void {
+pub(crate) fn alloc_set_storage(min_cap: usize, element_md: *const c_void) -> *mut c_void {
     let mut scale: u8 = 1;
     while (1usize << scale) < min_cap.saturating_mul(2).max(4) {
         scale += 1;
@@ -571,7 +839,7 @@ extern "C" fn swift_set_storage_copy(
     alloc_set_storage(orig_cap.max(4), element_md)
 }
 
-fn alloc_dict_storage(min_cap: usize) -> *mut c_void {
+pub(crate) fn alloc_dict_storage(min_cap: usize) -> *mut c_void {
     let mut scale: u8 = 1;
     while (1usize << scale) < min_cap.saturating_mul(2).max(4) {
         scale += 1;
@@ -687,9 +955,9 @@ pub fn resolve_network_and_ui_symbol(normalized: &str) -> Option<usize> {
         "$ss13_StringObjectV10sharedUTF8SRys5UInt8VGvg" => {
             swift_string_object_shared_utf8 as *const () as usize
         }
-        "$ss6HasherVABycfC" => swift_hasher_init_empty as *const () as usize,
+        "$ss6HasherVABycfC" => crate::stdlib_extra::swift_hasher_init_empty as *const () as usize,
         "$ss6HasherV8_combineyys6UInt64VF" => {
-            crate::stdlib_extra::swift_hasher_combine_usize as *const () as usize
+            crate::stdlib_extra::swift_hasher_combine as *const () as usize
         }
         "$ss6HasherV8finalizeSiyF" => {
             crate::stdlib_extra::swift_hasher_finalize as *const () as usize
@@ -762,7 +1030,16 @@ pub fn resolve_network_and_ui_symbol(normalized: &str) -> Option<usize> {
         }
         "$s10Foundation3URLV4pathSSvg"
         | "$s10Foundation3URLV14absoluteStringSSvg"
-        | "$s10Foundation3URLV13pathExtensionSSvg" => swift_url_path as *const () as usize,
+        | "$s10Foundation3URLV13pathExtensionSSvg" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_swift_url_path_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                swift_url_path as *const () as usize
+            }
+        }
         "$s10Foundation3URLV06isFileB0Sbvg"
         | "$s10Foundation3URLV36startAccessingSecurityScopedResourceSbyF" => {
             swift_url_is_file_url as *const () as usize
@@ -794,10 +1071,12 @@ pub fn resolve_network_and_ui_symbol(normalized: &str) -> Option<usize> {
         "$sSa10FoundationE19_bridgeToObjectiveCSo7NSArrayCyF" => {
             swift_array_bridge_to_objc as *const () as usize
         }
+        "$sSa10FoundationE36_unconditionallyBridgeFromObjectiveCySayxGSo7NSArrayCSgFZ" => {
+            swift_array_bridge_from_objc as *const () as usize
+        }
         "$s10Foundation3URLV36_unconditionallyBridgeFromObjectiveCyACSo5NSURLCSgFZ"
         | "$s10Foundation4DateV19_bridgeToObjectiveCSo6NSDateCyF"
         | "$s10Foundation6LocaleV19_bridgeToObjectiveCSo8NSLocaleCyF"
-        | "$sSa10FoundationE36_unconditionallyBridgeFromObjectiveCySayxGSo7NSArrayCSgFZ"
         | "$sSh10FoundationE19_bridgeToObjectiveCSo5NSSetCyF"
         | "$sSi10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF" => {
             crate::stdlib_extra::swift_bridge_to_objc_passthrough as *const () as usize
@@ -822,13 +1101,21 @@ pub fn resolve_network_and_ui_symbol(normalized: &str) -> Option<usize> {
         | "$s10Foundation4DataV13_copyContents12initializingAC8IteratorV_SitSrys5UInt8VG_tF"
         | "$s10Foundation4DataV13base64Encoded7optionsACSgSSh_So27NSDataBase64DecodingOptionsVtcfC"
         | "$s10Foundation4UUIDV10uuidStringACSgSSh_tcfC"
-        | "$s12CoreGraphics7CGFloatV10FoundationE10truncatingACSo8NSNumberCh_tcfC"
-        | "$sSD10FoundationE26_forceBridgeFromObjectiveC_6resultySo12NSDictionaryC_SDyxq_GSgztFZ"
+        | "$s12CoreGraphics7CGFloatV10FoundationE10truncatingACSo8NSNumberCh_tcfC" => {
+            swift_cgfloat_init_truncating as *const () as usize
+        }
+        "$sSo12NSDictionaryC10FoundationE17dictionaryLiteralAByp_yptd_tcfC" => {
+            swift_nsdictionary_init_literal as *const () as usize
+        }
+        "$sSo7NSArrayC10FoundationE12arrayLiteralABypd_tcfC" => {
+            swift_nsarray_init_literal as *const () as usize
+        }
+        "$sSo8NSNumberC10FoundationE14booleanLiteralABSb_tcfC" => {
+            swift_nsnumber_bool_literal as *const () as usize
+        }
+        "$sSD10FoundationE26_forceBridgeFromObjectiveC_6resultySo12NSDictionaryC_SDyxq_GSgztFZ"
         | "$sSa10FoundationE34_conditionallyBridgeFromObjectiveC_6resultSbSo7NSArrayC_SayxGSgztFZ"
         | "$sSo11NSPredicateC10FoundationE6format_ABSSh_s7CVarArg_pdtcfC"
-        | "$sSo12NSDictionaryC10FoundationE17dictionaryLiteralAByp_yptd_tcfC"
-        | "$sSo7NSArrayC10FoundationE12arrayLiteralABypd_tcfC"
-        | "$sSo8NSNumberC10FoundationE14booleanLiteralABSb_tcfC"
         | "$sSo9NSDecimala10FoundationE11FormatStyleV8CurrencyV4code6localeAGSS_AC6LocaleVtcfC"
         | "$sSo9NSDecimala10FoundationE11FormatStyleV8CurrencyV6localeAC6LocaleVvg"
         | "$ss5ErrorP10FoundationE20localizedDescriptionSSvg" => stub_zero as *const () as usize,

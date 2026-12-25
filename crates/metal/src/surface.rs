@@ -54,15 +54,16 @@ pub extern "C" fn iosurface_create(properties: CFTypeRef) -> *mut c_void {
             let payload = unsafe { unloved_corefoundation::cf_payload_ref(value as CFTypeRef) };
             let number = match payload {
                 Some(CfPayload::NumberI64(n)) => *n as usize,
+                Some(CfPayload::NumberF64(f)) if *f >= 0.0 => *f as usize,
                 Some(CfPayload::Boolean(b)) => usize::from(*b),
                 _ => continue,
             };
             match key.as_str() {
-                "kIOSurfaceWidth" => width = number,
-                "kIOSurfaceHeight" => height = number,
-                "kIOSurfaceBytesPerElement" => bpe = number.max(1),
-                "kIOSurfaceBytesPerRow" => bpr = Some(number),
-                "kIOSurfacePixelFormat" => {
+                "kIOSurfaceWidth" | "IOSurfaceWidth" => width = number,
+                "kIOSurfaceHeight" | "IOSurfaceHeight" => height = number,
+                "kIOSurfaceBytesPerElement" | "IOSurfaceBytesPerElement" => bpe = number.max(1),
+                "kIOSurfaceBytesPerRow" | "IOSurfaceBytesPerRow" => bpr = Some(number),
+                "kIOSurfacePixelFormat" | "IOSurfacePixelFormat" => {
                     // 'BGRA' (0x42475241) and 'RGBA' (0x52474241) are common.
                     if number == 0x5247_4241 {
                         pixel_format = crate::image::PIXEL_FORMAT_RGBA8_UNORM;
@@ -514,7 +515,7 @@ pub extern "C" fn cv_metal_texture_cache_create_texture_from_image(
         state.bytes_per_row,
     );
     let texture = crate::resources::create_texture(crate::resources::TextureState {
-        image,
+        image: std::sync::Arc::new(image),
         usage: 0,
         storage_mode: 0,
         mipmap_levels: 1,

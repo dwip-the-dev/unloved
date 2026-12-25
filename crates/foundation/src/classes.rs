@@ -1066,6 +1066,78 @@ extern "C" fn nsassertion_handle_failure(
     eprintln!("unloved: NSAssertionHandler failure at {file}:{line}: {desc}");
 }
 
+#[derive(Default)]
+struct DateFormatterState {
+    date_style: usize,
+    time_style: usize,
+    format: Option<String>,
+}
+
+fn date_formatters() -> &'static Mutex<HashMap<usize, DateFormatterState>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, DateFormatterState>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+extern "C" fn nsdate_formatter_set_date_style(this: Id, _cmd: Sel, style: usize) {
+    if let Ok(mut map) = date_formatters().lock() {
+        map.entry(this as usize).or_default().date_style = style;
+    }
+}
+
+extern "C" fn nsdate_formatter_date_style(this: Id, _cmd: Sel) -> usize {
+    date_formatters()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|s| s.date_style))
+        .unwrap_or(0)
+}
+
+extern "C" fn nsdate_formatter_set_time_style(this: Id, _cmd: Sel, style: usize) {
+    if let Ok(mut map) = date_formatters().lock() {
+        map.entry(this as usize).or_default().time_style = style;
+    }
+}
+
+extern "C" fn nsdate_formatter_time_style(this: Id, _cmd: Sel) -> usize {
+    date_formatters()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|s| s.time_style))
+        .unwrap_or(0)
+}
+
+extern "C" fn nsdate_formatter_set_format(this: Id, _cmd: Sel, fmt: Id) {
+    let text = cfstring_to_rust(fmt.cast()).unwrap_or_default();
+    if let Ok(mut map) = date_formatters().lock() {
+        map.entry(this as usize).or_default().format = Some(text);
+    }
+}
+
+extern "C" fn nsdate_formatter_date_format(this: Id, _cmd: Sel) -> Id {
+    let st = date_formatters()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|s| (s.date_style, s.time_style, s.format.clone())))
+        .unwrap_or((0, 0, None));
+    if let Some(custom) = st.2 {
+        return cfstring_from_str(&custom).cast_mut().cast();
+    }
+    let pattern = match (st.0, st.1) {
+        (0, 0) => "",
+        (1, 0) => "M/d/yy",
+        (2, 0) => "MMM d, y",
+        (3, 0) => "MMMM d, y",
+        (4, 0) => "EEEE, MMMM d, y",
+        (0, 1) => "h:mm a",
+        (0, 2) => "h:mm:ss a",
+        (0, _) => "h:mm:ss a z",
+        (_, _) => "M/d/yy, h:mm a",
+    };
+    cfstring_from_str(pattern).cast_mut().cast()
+}
+
+extern "C" fn nsdate_formatter_set_locale(_this: Id, _cmd: Sel, _locale: Id) {}
+
 extern "C" fn nsdate_formatter_format_from_template(
     _cls: Id,
     _cmd: Sel,
@@ -1170,11 +1242,24 @@ pub fn register_extended_foundation_classes() {
         &[],
         &[],
     );
+    extern "C" fn ns_obs_noop(_this: Id, _cmd: Sel, _obs: Id, _kp: Id, _opts: usize, _ctx: usize) {}
     register_native_class(
         "NSUserDefaults",
         Some("NSObject"),
         obj_sz,
         &[
+            (
+                "addObserver:forKeyPath:options:context:",
+                ns_obs_noop as *const () as usize,
+            ),
+            (
+                "removeObserver:forKeyPath:",
+                ns_obs_noop as *const () as usize,
+            ),
+            (
+                "removeObserver:forKeyPath:context:",
+                ns_obs_noop as *const () as usize,
+            ),
             (
                 "initWithSuiteName:",
                 ns_user_defaults_init_with_suite as *const () as usize,
@@ -1310,7 +1395,16 @@ pub fn register_extended_foundation_classes() {
         "NSDateFormatter",
         Some("NSObject"),
         obj_sz,
-        &[],
+        &[
+            ("setDateStyle:", nsdate_formatter_set_date_style as *const () as usize),
+            ("dateStyle", nsdate_formatter_date_style as *const () as usize),
+            ("setTimeStyle:", nsdate_formatter_set_time_style as *const () as usize),
+            ("timeStyle", nsdate_formatter_time_style as *const () as usize),
+            ("setDateFormat:", nsdate_formatter_set_format as *const () as usize),
+            ("dateFormat", nsdate_formatter_date_format as *const () as usize),
+            ("setLocale:", nsdate_formatter_set_locale as *const () as usize),
+            ("setTimeZone:", nsdate_formatter_set_locale as *const () as usize),
+        ],
         &[(
             "dateFormatFromTemplate:options:locale:",
             nsdate_formatter_format_from_template as *const () as usize,

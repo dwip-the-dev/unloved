@@ -19,8 +19,7 @@ use crate::abi::{
     ValueWitnessTable, METADATA_KIND_CLASS, METADATA_KIND_STRUCT, VWT_BI64,
 };
 use crate::overlays::{
-    swift_string_from_bytes, swift_string_to_rust, SwiftString, MD_ARRAY, MD_DICTIONARY, MD_INT,
-    MD_SET,
+    swift_string_from_bytes, swift_string_to_rust, SwiftString, MD_ARRAY, MD_INT,
 };
 
 #[repr(C)]
@@ -304,27 +303,73 @@ pub extern "C" fn swift_is_os_version_at_least(
 // Hasher (FNV-1a 64-bit)
 // ---------------------------------------------------------------------------
 
-pub extern "C" fn swift_hasher_init_seed(out_hasher: *mut u64, seed: isize) {
-    if !out_hasher.is_null() {
-        unsafe { *out_hasher = 0xcbf2_9ce4_8422_2325u64 ^ (seed as u64) };
+/// Swift's `swiftcc` passes `self` (a `Hasher` pointer) in `r13` for methods.
+/// `Hasher(_seed:)` returns its result through `r13` (indirect result) with the
+/// seed in `rdi`; `_combine` receives the value in `rdi`; `finalize` returns
+/// the hash in `rax`.
+
+pub extern "C" fn swift_hasher_init_seed_impl(seed: isize, out: *mut u64) {
+    if !out.is_null() && (out as usize) >= 0x10000 && (out as usize & 7) == 0 {
+        unsafe { *out = 0xcbf2_9ce4_8422_2325u64 ^ (seed as u64) };
     }
 }
 
-pub extern "C" fn swift_hasher_combine_usize(value: usize, hasher: *mut u64) {
+#[unsafe(naked)]
+pub extern "C" fn swift_hasher_init_seed() {
+    std::arch::naked_asm!(
+        "mov rsi, r13",
+        "jmp {impl_fn}",
+        impl_fn = sym swift_hasher_init_seed_impl,
+    );
+}
+
+#[unsafe(naked)]
+pub extern "C" fn swift_hasher_init_empty() {
+    std::arch::naked_asm!(
+        "xor edi, edi",
+        "mov rsi, r13",
+        "jmp {impl_fn}",
+        impl_fn = sym swift_hasher_init_seed_impl,
+    );
+}
+
+extern "C" fn swift_hasher_combine_impl(value: u64, hasher: *mut u64) {
     if !hasher.is_null() {
         let mut h = unsafe { *hasher };
-        h ^= value as u64;
+        h ^= value;
         h = h.wrapping_mul(0x0100_0000_01b3);
         unsafe { *hasher = h };
     }
 }
 
-pub extern "C" fn swift_hasher_finalize(hasher: *mut u64) -> isize {
+#[unsafe(naked)]
+pub extern "C" fn swift_hasher_combine() {
+    std::arch::naked_asm!(
+        "mov rsi, r13",
+        "jmp {impl_fn}",
+        impl_fn = sym swift_hasher_combine_impl,
+    );
+}
+
+pub extern "C" fn swift_hasher_combine_usize(value: usize, hasher: *mut u64) {
+    swift_hasher_combine_impl(value as u64, hasher);
+}
+
+pub extern "C" fn swift_hasher_finalize_impl(hasher: *mut u64) -> isize {
     if hasher.is_null() {
         0
     } else {
         unsafe { *hasher as isize }
     }
+}
+
+#[unsafe(naked)]
+pub extern "C" fn swift_hasher_finalize() {
+    std::arch::naked_asm!(
+        "mov rdi, r13",
+        "jmp {impl_fn}",
+        impl_fn = sym swift_hasher_finalize_impl,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -343,9 +388,9 @@ pub extern "C" fn swift_string_hash_into(hasher: *mut u64, a: u64, b: u64) {
 
 pub extern "C" fn swift_string_hash_value(a: u64, b: u64) -> isize {
     let mut h = 0u64;
-    swift_hasher_init_seed(&raw mut h, 0);
+    swift_hasher_init_seed_impl(0, &raw mut h);
     swift_string_hash_into(&raw mut h, a, b);
-    swift_hasher_finalize(&raw mut h)
+    swift_hasher_finalize_impl(&raw mut h)
 }
 
 pub extern "C" fn swift_string_compare_smol_check(
@@ -474,15 +519,11 @@ pub extern "C" fn swift_string_cond_bridge_objc(ns: Id, out_opt: *mut SwiftStrin
 }
 
 pub extern "C" fn swift_storage_alloc(cap: usize) -> *mut c_void {
-    swift_alloc_object(
-        MD_DICTIONARY.metadata_ptr(),
-        64 + cap.saturating_mul(16),
-        15,
-    )
+    crate::network_and_ui::alloc_dict_storage(cap)
 }
 
 pub extern "C" fn swift_set_storage_alloc(cap: usize) -> *mut c_void {
-    swift_alloc_object(MD_SET.metadata_ptr(), 64 + cap.saturating_mul(8), 15)
+    crate::network_and_ui::alloc_set_storage(cap, ptr::null())
 }
 
 pub extern "C" fn swift_array_adopt_storage(storage: *mut c_void, count: usize) -> PairPtr {
@@ -541,9 +582,14 @@ extern "C" fn swift_bridge_any_object_to_any_impl(out_any: *mut usize, object: *
         return;
     }
     let addr = object as usize;
-    let md = if addr >= 0x0000_0001_0000_0000 && addr < 0x0000_8000_0000_0000 && (addr & 7) == 0 {
+    let md = if let Some(real_md) = crate::abi::lookup_swift_value_type(addr) {
+        let _ = crate::abi::swift_retain(object);
+        real_md
+    } else if addr >= 0x0000_0001_0000_0000 && addr < 0x0000_8000_0000_0000 && (addr & 7) == 0 {
         let _ = unloved_objc::objc_retain(object.cast());
-        unloved_objc::object_get_class(object.cast()) as usize
+        crate::abi::ensure_safe_objc_any_metadata(
+            unloved_objc::object_get_class(object.cast()).cast(),
+        )
     } else {
         0
     };
@@ -600,6 +646,24 @@ pub extern "C" fn swift_bridge_anything_to_objc(
         }
         // Fall through to inspect `word0` directly when metadata is recursive/missing.
     }
+    if kind == crate::abi::METADATA_KIND_STRUCT && meta_addr >= 0x0000_0001_0000_0000 {
+        if let Some(vwt) = unsafe { crate::abi::metadata_vwt(meta) } {
+            if (vwt.flags & crate::abi::VWF_IS_NON_INLINE) != 0
+                && vwt.size > 0
+                && vwt.size <= 4096
+            {
+                let align_mask = (vwt.flags & crate::abi::VWF_ALIGNMENT_MASK) as usize;
+                let offset = (16 + align_mask) & !align_mask;
+                let boxed = crate::abi::swift_alloc_object(meta, offset + vwt.size, align_mask);
+                if !boxed.is_null() {
+                    let dst = unsafe { boxed.cast::<u8>().add(offset).cast::<c_void>() };
+                    unsafe { (vwt.initialize_with_copy)(dst, value_ptr.cast_mut(), meta) };
+                    crate::abi::record_swift_value_type(boxed as usize, meta_addr);
+                    return boxed.cast();
+                }
+            }
+        }
+    }
     if meta == crate::overlays::MD_STRING.metadata_ptr() {
         let ss = unsafe { ptr::read_unaligned(value_ptr.cast::<SwiftString>()) };
         let text = swift_string_to_rust(ss);
@@ -622,7 +686,6 @@ pub extern "C" fn swift_bridge_anything_to_objc(
                 && hdr != crate::overlays::MD_SET.metadata_ptr() as usize
                 && count <= 4096
                 && cap > 0
-                && (cap & 1) == 0
                 && (cap >> 1) >= count);
         if looks_like_array_storage {
             return crate::network_and_ui::swift_array_bridge_to_objc(word0 as *const c_void);
@@ -748,7 +811,9 @@ pub(crate) extern "C" fn swift_dict_bridge_from_objc(dict: Id) -> *mut c_void {
                         && (v & 7) == 0;
                     let md = if is_ptr {
                         let _ = unloved_objc::objc_retain(v as Id);
-                        unloved_objc::object_get_class(v as Id) as usize
+                        crate::abi::ensure_safe_objc_any_metadata(
+                            unloved_objc::object_get_class(v as Id).cast(),
+                        )
                     } else {
                         0
                     };
@@ -761,6 +826,20 @@ pub(crate) extern "C" fn swift_dict_bridge_from_objc(dict: Id) -> *mut c_void {
     }
     storage
 }
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+extern "C" fn swift_dict_bridge_to_objc_swiftcc() {
+    // Swift `swiftcc` passes `self` (Dictionary storage pointer) in `r13`.
+    std::arch::naked_asm!(
+        "mov rdi, r13",
+        "jmp {impl_fn}",
+        impl_fn = sym swift_dict_bridge_to_objc,
+    );
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn swift_dict_bridge_to_objc_swiftcc() {}
 
 extern "C" fn swift_dict_bridge_to_objc(dict: *const c_void) -> Id {
     let out = unloved_corefoundation::cf_dictionary_create_mutable(
@@ -951,6 +1030,9 @@ pub fn resolve_extra_symbol(normalized: &str) -> Option<usize> {
 
         // Hasher
         "$ss6HasherV5_seedABSi_tcfC" => swift_hasher_init_seed as *const () as usize,
+        "$ss6HasherVABycfC" => swift_hasher_init_empty as *const () as usize,
+        "$ss6HasherV8_combineyys6UInt64VF" => swift_hasher_combine as *const () as usize,
+        "$ss6HasherV8finalizeSiyF" => swift_hasher_finalize as *const () as usize,
         "$ss6HasherV8_combineyySuF" => swift_hasher_combine_usize as *const () as usize,
         "$ss6HasherV9_finalizeSiyF" => swift_hasher_finalize as *const () as usize,
 
@@ -1024,7 +1106,7 @@ pub fn resolve_extra_symbol(normalized: &str) -> Option<usize> {
             swift_dict_bridge_from_objc as *const () as usize
         }
         "$sSD10FoundationE19_bridgeToObjectiveCSo12NSDictionaryCyF" => {
-            swift_dict_bridge_to_objc as *const () as usize
+            swift_dict_bridge_to_objc_swiftcc as *const () as usize
         }
         "$sSo17NSKeyedUnarchiverC10FoundationE31unarchiveTopLevelObjectWithDatayypSgAC0I0VKFZ" => {
             swift_bridge_to_objc_passthrough as *const () as usize

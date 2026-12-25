@@ -149,25 +149,25 @@ pub extern "C" fn ct_font_get_size(font: *const c_void) -> CGFloat {
 }
 
 pub extern "C" fn ct_font_get_ascent(font: *const c_void) -> CGFloat {
-    ct_font_get_size(font) * 0.8
+    font_tables::font_metrics_scaled(font).0
 }
 
 pub extern "C" fn ct_font_get_descent(font: *const c_void) -> CGFloat {
-    ct_font_get_size(font) * 0.2
+    font_tables::font_metrics_scaled(font).1
 }
 
-pub extern "C" fn ct_font_get_leading(_font: *const c_void) -> CGFloat {
-    0.0
+pub extern "C" fn ct_font_get_leading(font: *const c_void) -> CGFloat {
+    font_tables::font_metrics_scaled(font).2
 }
 
-pub extern "C" fn ct_font_get_units_per_em(_font: *const c_void) -> u32 {
-    1000
+pub extern "C" fn ct_font_get_units_per_em(font: *const c_void) -> u32 {
+    font_tables::font_metrics_scaled(font).3
 }
 
 /// # Safety
 /// `chars` and `glyphs` must hold at least `count` valid elements.
 pub unsafe extern "C" fn ct_font_get_glyphs_for_characters(
-    _font: *const c_void,
+    font: *const c_void,
     chars: *const u16,
     glyphs: *mut u16,
     count: CFIndex,
@@ -175,12 +175,18 @@ pub unsafe extern "C" fn ct_font_get_glyphs_for_characters(
     if chars.is_null() || glyphs.is_null() || count <= 0 {
         return false;
     }
-    // Maps UTF-16 code units cleanly to non-zero glyph IDs.
+    let mut all_found = true;
     for i in 0..(count as usize) {
         // SAFETY: Caller guarantees `count` elements in `chars` and `glyphs`.
-        unsafe { *glyphs.add(i) = (*chars.add(i)).max(1) };
+        let unit = unsafe { *chars.add(i) };
+        let ch = char::from_u32(u32::from(unit)).unwrap_or('\0');
+        let gid = font_tables::glyph_id_for_char(font, ch);
+        if gid == 0 {
+            all_found = false;
+        }
+        unsafe { *glyphs.add(i) = gid };
     }
-    true
+    all_found
 }
 
 /// # Safety
@@ -188,20 +194,28 @@ pub unsafe extern "C" fn ct_font_get_glyphs_for_characters(
 pub unsafe extern "C" fn ct_font_get_advances_for_glyphs(
     font: *const c_void,
     _orientation: u32,
-    _glyphs: *const u16,
+    glyphs: *const u16,
     advances: *mut CGSize,
     count: CFIndex,
 ) -> f64 {
-    let adv = ct_font_get_size(font) * 0.55;
-    let total = adv * (count.max(0) as f64);
-    if !advances.is_null() && count > 0 {
+    let mut total = 0.0;
+    if count > 0 {
         for i in 0..(count as usize) {
-            // SAFETY: Caller guarantees `count` elements in `advances`.
-            unsafe {
-                *advances.add(i) = CGSize {
-                    width: adv,
-                    height: 0.0,
-                };
+            let gid = if !glyphs.is_null() {
+                unsafe { *glyphs.add(i) }
+            } else {
+                0
+            };
+            let adv = font_tables::glyph_advance(font, gid);
+            total += adv;
+            if !advances.is_null() {
+                // SAFETY: Caller guarantees `count` elements in `advances`.
+                unsafe {
+                    *advances.add(i) = CGSize {
+                        width: adv,
+                        height: 0.0,
+                    };
+                }
             }
         }
     }
@@ -447,10 +461,26 @@ mod tests {
     fn ct_font_and_line_metrics_work() {
         let f = ct_font_create_with_name(cfstring_from_str("Inter"), 20.0, ptr::null());
         assert_eq!(ct_font_get_size(f), 20.0);
-        assert_eq!(ct_font_get_ascent(f), 16.0);
-        assert_eq!(ct_font_get_descent(f), 4.0);
+        let ascent = ct_font_get_ascent(f);
+        let descent = ct_font_get_descent(f);
+        assert!(ascent > 10.0 && ascent < 30.0, "unexpected ascent: {ascent}");
+        assert!(descent > 1.0 && descent < 15.0, "unexpected descent: {descent}");
 
         let line = ct_line_create_with_attributed_string(cfstring_from_str("LocalSend"));
         assert_eq!(ct_line_get_glyph_count(line), 9);
+    }
+
+    #[test]
+    fn ct_font_create_for_string_with_language_does_not_deadlock() {
+        let base = ct_font_create_with_name(cfstring_from_str("Inter"), 16.0, ptr::null());
+        let fallback = font_tables::ct_font_create_for_string_with_language(
+            base,
+            cfstring_from_str("Send"),
+            0,
+            4,
+            ptr::null(),
+        );
+        assert!(!fallback.is_null());
+        assert_eq!(ct_font_get_size(fallback), 16.0);
     }
 }

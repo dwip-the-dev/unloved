@@ -361,7 +361,6 @@ const STUB_NAMES: &[&str] = &[
     "pwrite",
     "pwritev",
     "raise",
-    "readv",
     "sendfile",
     "setattrlist",
     "setenv",
@@ -387,7 +386,6 @@ const STUB_NAMES: &[&str] = &[
     "ttyname_r",
     "umask",
     "unsetenv",
-    "writev",
 ];
 
 static STUB_SET: OnceLock<HashSet<&'static str>> = OnceLock::new();

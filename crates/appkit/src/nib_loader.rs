@@ -163,6 +163,7 @@ pub fn load_main_nib_if_present(app: Id) -> Option<String> {
         }
     }
 
+    let mut instantiated_delegate: Id = ptr::null_mut();
     if let Some((sym, cls)) = delegate_class {
         info!("Instantiating NIB delegate class: {sym}");
         let obj = objc_alloc_instance(cls);
@@ -171,6 +172,7 @@ pub fn load_main_nib_if_present(app: Id) -> Option<String> {
         let delegate = if inited.is_null() { obj } else { inited };
         let set_del = sel_register_name(c"setDelegate:".as_ptr());
         send1(app, set_del, delegate);
+        instantiated_delegate = delegate;
         info!("Delegate {sym} initialized and attached to NSApp");
     } else {
         warn!(
@@ -193,6 +195,16 @@ pub fn load_main_nib_if_present(app: Id) -> Option<String> {
         };
         let inited = send_init_win(win, init_win_sel, default_rect, 15, 2, false);
         let win_obj = if inited.is_null() { win } else { inited };
+        if !instantiated_delegate.is_null() {
+            for outlet_setter in [c"setMainFlutterWindow:", c"setWindow:"] {
+                let sel = sel_register_name(outlet_setter.as_ptr());
+                let imp = unloved_objc::unloved_objc_resolve_imp(instantiated_delegate, sel);
+                if imp != 0 {
+                    send1(instantiated_delegate, sel, win_obj);
+                    break;
+                }
+            }
+        }
         info!("Calling awakeFromNib on {sym}");
         let awake_sel = sel_register_name(c"awakeFromNib".as_ptr());
         let _ = send0(win_obj, awake_sel);

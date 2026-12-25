@@ -241,6 +241,8 @@ pub fn resolve_libsystem_symbol(symbol_name: &str) -> Option<usize> {
         // File descriptors, stat, FS, memory mapping
         "write" => fs::darwin_write as *const () as usize,
         "read" => fs::darwin_read as *const () as usize,
+        "writev" | "writev$NOCANCEL" => fs::darwin_writev as *const () as usize,
+        "readv" | "readv$NOCANCEL" => fs::darwin_readv as *const () as usize,
         "open" | "open$NOCANCEL" => fs::darwin_open as *const () as usize,
         "close" | "close$NOCANCEL" => fs::darwin_close as *const () as usize,
         "lseek" => fs::darwin_lseek as *const () as usize,

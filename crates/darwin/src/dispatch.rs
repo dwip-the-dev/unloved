@@ -65,6 +65,12 @@ pub static mut NS_CONCRETE_STACK_BLOCK: [usize; 8] = [0; 8];
 #[unsafe(no_mangle)]
 pub static mut NS_CONCRETE_MALLOC_BLOCK: [usize; 8] = [0; 8];
 #[unsafe(no_mangle)]
+pub static mut NS_CONCRETE_AUTO_BLOCK: [usize; 8] = [0; 8];
+#[unsafe(no_mangle)]
+pub static mut NS_CONCRETE_FINALIZING_BLOCK: [usize; 8] = [0; 8];
+#[unsafe(no_mangle)]
+pub static mut NS_CONCRETE_WEAK_BLOCK_VARIABLE: [usize; 8] = [0; 8];
+#[unsafe(no_mangle)]
 pub static mut DISPATCH_QUEUE_ATTR_CONCURRENT_OBJ: [usize; 4] = [0; 4];
 #[unsafe(no_mangle)]
 pub static mut DISPATCH_SOURCE_TYPE_DATA_ADD_OBJ: [usize; 4] = [1; 4];
@@ -274,7 +280,10 @@ pub unsafe extern "C" fn darwin_block_object_assign(
                     None
                 }
             };
-            byref_refcounts().lock().unwrap().insert(copy as usize, 1);
+            // Initial refcount is 2 per Apple libclosure ABI: one reference for
+            // the enclosing scope's `_Block_object_dispose(&byref, BYREF)` and
+            // one for the destination heap block slot.
+            byref_refcounts().lock().unwrap().insert(copy as usize, 2);
             if let Some(keep) = keep_fn {
                 unsafe { keep(copy.cast(), src_byref.cast()) };
             }
@@ -813,6 +822,9 @@ pub fn resolve_dispatch_symbol(symbol_name: &str) -> Option<usize> {
         "_NSConcreteGlobalBlock" => (&raw const NS_CONCRETE_GLOBAL_BLOCK) as usize,
         "_NSConcreteStackBlock" => (&raw const NS_CONCRETE_STACK_BLOCK) as usize,
         "_NSConcreteMallocBlock" => (&raw const NS_CONCRETE_MALLOC_BLOCK) as usize,
+        "_NSConcreteAutoBlock" => (&raw const NS_CONCRETE_AUTO_BLOCK) as usize,
+        "_NSConcreteFinalizingBlock" => (&raw const NS_CONCRETE_FINALIZING_BLOCK) as usize,
+        "_NSConcreteWeakBlockVariable" => (&raw const NS_CONCRETE_WEAK_BLOCK_VARIABLE) as usize,
         "_Block_copy" => darwin_block_copy as *const () as usize,
         "_Block_release" => darwin_block_release as *const () as usize,
         "_Block_object_assign" => darwin_block_object_assign as *const () as usize,

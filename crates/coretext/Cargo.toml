@@ -10,7 +10,9 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+ab_glyph.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+ttf-parser.workspace = true
 unloved-corefoundation.workspace = true
 unloved-coregraphics.workspace = true

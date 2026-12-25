@@ -8,6 +8,8 @@ use std::ffi::{c_char, c_int, c_void, CStr};
 use std::ptr;
 
 use thiserror::Error;
+use unloved_darwin::errno::DARWIN_ENOPROTOOPT;
+use unloved_darwin::{linux_errno_to_darwin, set_darwin_errno, sync_darwin_errno_from_host};
 
 /// Errors produced by networking compatibility operations.
 #[derive(Debug, Error)]
@@ -41,13 +43,38 @@ struct UserEventEntry {
     clear_on_read: bool,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+struct FdInterest {
+    read: bool,
+    write: bool,
+    clear: bool,
+    oneshot: bool,
+    read_udata: usize,
+    write_udata: usize,
+}
+
+#[derive(Debug, Clone)]
+enum TokenTarget {
+    User {
+        ident: usize,
+        udata: usize,
+        drain_efd: Option<c_int>,
+    },
+    Fd {
+        kq: c_int,
+        fd: c_int,
+    },
+}
+
 #[derive(Default)]
 struct KqueueState {
     next_token: u64,
     /// `(kq, ident)` -> `UserEventEntry` for `EVFILT_USER`.
     user_events: std::collections::HashMap<(c_int, usize), UserEventEntry>,
-    /// `token` -> `(ident, filter, udata, efd_to_drain_if_user)`.
-    tokens: std::collections::HashMap<u64, (usize, i16, usize, Option<c_int>)>,
+    /// `(kq, fd)` -> merged READ/WRITE epoll interest (XNU tracks filters independently).
+    fd_interests: std::collections::HashMap<(c_int, c_int), (u64, FdInterest)>,
+    /// `epoll_event.u64` token -> target metadata.
+    tokens: std::collections::HashMap<u64, TokenTarget>,
 }
 
 fn kqueue_state() -> &'static std::sync::Mutex<KqueueState> {
@@ -56,6 +83,7 @@ fn kqueue_state() -> &'static std::sync::Mutex<KqueueState> {
         std::sync::Mutex::new(KqueueState {
             next_token: 1,
             user_events: std::collections::HashMap::new(),
+            fd_interests: std::collections::HashMap::new(),
             tokens: std::collections::HashMap::new(),
         })
     })
@@ -216,7 +244,11 @@ pub unsafe fn linux_to_darwin_sockaddr(
 pub extern "C" fn darwin_socket(domain: c_int, ty: c_int, protocol: c_int) -> c_int {
     let linux_domain = darwin_af_to_linux(domain);
     // SAFETY: Calling Linux `socket` with translated family.
-    unsafe { libc::socket(linux_domain, ty, protocol) }
+    let rc = unsafe { libc::socket(linux_domain, ty, protocol) };
+    if rc < 0 {
+        sync_darwin_errno_from_host();
+    }
+    rc
 }
 
 /// Darwin `socketpair(2)`.
@@ -249,7 +281,11 @@ pub unsafe extern "C" fn darwin_socketpair(
         base_type |= libc::SOCK_CLOEXEC;
     }
     // SAFETY: caller provides a writable `sv` of two ints.
-    unsafe { libc::socketpair(linux_domain, base_type, protocol, sv) }
+    let rc = unsafe { libc::socketpair(linux_domain, base_type, protocol, sv) };
+    if rc < 0 {
+        sync_darwin_errno_from_host();
+    }
+    rc
 }
 
 /// Darwin `bind(2)`.
@@ -266,7 +302,11 @@ pub unsafe extern "C" fn darwin_bind(
         return -1;
     };
     // SAFETY: `linux_addr` is valid for `linux_len` bytes.
-    unsafe { libc::bind(sockfd, (&raw const linux_addr).cast(), linux_len) }
+    let rc = unsafe { libc::bind(sockfd, (&raw const linux_addr).cast(), linux_len) };
+    if rc < 0 {
+        sync_darwin_errno_from_host();
+    }
+    rc
 }
 
 /// Darwin `connect(2)`.
@@ -283,13 +323,21 @@ pub unsafe extern "C" fn darwin_connect(
         return -1;
     };
     // SAFETY: `linux_addr` is valid for `linux_len` bytes.
-    unsafe { libc::connect(sockfd, (&raw const linux_addr).cast(), linux_len) }
+    let rc = unsafe { libc::connect(sockfd, (&raw const linux_addr).cast(), linux_len) };
+    if rc < 0 {
+        sync_darwin_errno_from_host();
+    }
+    rc
 }
 
 /// Darwin `listen(2)`.
 pub extern "C" fn darwin_listen(sockfd: c_int, backlog: c_int) -> c_int {
     // SAFETY: Standard POSIX `listen`.
-    unsafe { libc::listen(sockfd, backlog) }
+    let rc = unsafe { libc::listen(sockfd, backlog) };
+    if rc < 0 {
+        sync_darwin_errno_from_host();
+    }
+    rc
 }
 
 /// Darwin `accept(2)`.
@@ -303,7 +351,11 @@ pub unsafe extern "C" fn darwin_accept(
 ) -> c_int {
     if addr.is_null() || addrlen.is_null() {
         // SAFETY: Null pointers are explicitly valid for `accept`.
-        return unsafe { libc::accept(sockfd, ptr::null_mut(), ptr::null_mut()) };
+        let fd = unsafe { libc::accept(sockfd, ptr::null_mut(), ptr::null_mut()) };
+        if fd < 0 {
+            sync_darwin_errno_from_host();
+        }
+        return fd;
     }
     // SAFETY: Zeroed storage for peer address.
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
@@ -313,8 +365,66 @@ pub unsafe extern "C" fn darwin_accept(
     if fd >= 0 {
         // SAFETY: Caller provides writable `addr` and `addrlen`.
         unsafe { linux_to_darwin_sockaddr(&storage, slen, addr, addrlen) };
+    } else {
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if err != libc::EAGAIN {
+            tracing::warn!("darwin_accept listening_fd={sockfd} failed host_errno={err}");
+        }
+        sync_darwin_errno_from_host();
     }
     fd
+}
+
+/// Darwin `send(2)` avoiding SIGPIPE and syncing Darwin errno.
+///
+/// # Safety
+/// `buf` must be readable for `len` bytes.
+pub unsafe extern "C" fn darwin_send(
+    sockfd: c_int,
+    buf: *const c_void,
+    len: usize,
+    flags: c_int,
+) -> isize {
+    let rc = unsafe { libc::send(sockfd, buf, len, flags | libc::MSG_NOSIGNAL) };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if err != libc::EAGAIN {
+            tracing::warn!("darwin_send fd={sockfd} rc={rc} host_errno={err}");
+        }
+        sync_darwin_errno_from_host();
+    }
+    rc
+}
+
+/// Darwin `recv(2)` syncing Darwin errno.
+///
+/// # Safety
+/// `buf` must be writable for `len` bytes.
+pub unsafe extern "C" fn darwin_recv(
+    sockfd: c_int,
+    buf: *mut c_void,
+    len: usize,
+    flags: c_int,
+) -> isize {
+    // SAFETY: Caller provides valid `buf`.
+    let rc = unsafe { libc::recv(sockfd, buf, len, flags) };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        if err != libc::EAGAIN {
+            tracing::warn!("darwin_recv fd={sockfd} rc={rc} host_errno={err}");
+        }
+        sync_darwin_errno_from_host();
+    }
+    rc
+}
+
+/// Darwin `shutdown(2)` syncing Darwin errno.
+pub extern "C" fn darwin_shutdown(sockfd: c_int, how: c_int) -> c_int {
+    let rc = unsafe { libc::shutdown(sockfd, how) };
+    if rc < 0 {
+        sync_darwin_errno_from_host();
+    }
+    rc
 }
 
 /// Darwin `sendto(2)`.
@@ -329,26 +439,36 @@ pub unsafe extern "C" fn darwin_sendto(
     dest_addr: *const c_void,
     addrlen: libc::socklen_t,
 ) -> isize {
+    let send_flags = flags | libc::MSG_NOSIGNAL;
     if dest_addr.is_null() {
         // SAFETY: Caller provides valid `buf`.
-        return unsafe { libc::sendto(sockfd, buf, len, flags, ptr::null(), 0) };
+        let rc = unsafe { libc::sendto(sockfd, buf, len, send_flags, ptr::null(), 0) };
+        if rc < 0 {
+            sync_darwin_errno_from_host();
+        }
+        return rc;
     }
     // SAFETY: Caller provides readable `dest_addr`.
     let Some((linux_addr, linux_len)) = (unsafe { darwin_to_linux_sockaddr(dest_addr, addrlen) })
     else {
+        set_darwin_errno(libc::EINVAL);
         return -1;
     };
     // SAFETY: Caller provides valid `buf` and `linux_addr` is valid.
-    unsafe {
+    let rc = unsafe {
         libc::sendto(
             sockfd,
             buf,
             len,
-            flags,
+            send_flags,
             (&raw const linux_addr).cast(),
             linux_len,
         )
+    };
+    if rc < 0 {
+        sync_darwin_errno_from_host();
     }
+    rc
 }
 
 /// Darwin `recvfrom(2)`.
@@ -365,9 +485,13 @@ pub unsafe extern "C" fn darwin_recvfrom(
 ) -> isize {
     if src_addr.is_null() || addrlen.is_null() {
         // SAFETY: Caller provides valid `buf`.
-        return unsafe {
+        let rc = unsafe {
             libc::recvfrom(sockfd, buf, len, flags, ptr::null_mut(), ptr::null_mut())
         };
+        if rc < 0 {
+            sync_darwin_errno_from_host();
+        }
+        return rc;
     }
     // SAFETY: Zeroed stack `sockaddr_storage`.
     let mut storage: libc::sockaddr_storage = unsafe { std::mem::zeroed() };
@@ -386,6 +510,8 @@ pub unsafe extern "C" fn darwin_recvfrom(
     if rc >= 0 {
         // SAFETY: Caller provides writable `src_addr` and `addrlen`.
         unsafe { linux_to_darwin_sockaddr(&storage, slen, src_addr, addrlen) };
+    } else {
+        sync_darwin_errno_from_host();
     }
     rc
 }
@@ -468,6 +594,9 @@ fn translate_sockopt(level: c_int, optname: c_int) -> Option<(c_int, c_int)> {
         }
         libc::IPPROTO_IPV6 => {
             let linux_opt = match optname {
+                9 => libc::IPV6_MULTICAST_IF,
+                10 => libc::IPV6_MULTICAST_HOPS,
+                11 => libc::IPV6_MULTICAST_LOOP,
                 12 => libc::IPV6_ADD_MEMBERSHIP,
                 13 => libc::IPV6_DROP_MEMBERSHIP,
                 27 => libc::IPV6_V6ONLY,
@@ -478,6 +607,9 @@ fn translate_sockopt(level: c_int, optname: c_int) -> Option<(c_int, c_int)> {
         libc::IPPROTO_TCP => {
             let linux_opt = match optname {
                 1 => libc::TCP_NODELAY,
+                0x10 => libc::TCP_KEEPIDLE,
+                0x101 => libc::TCP_KEEPINTVL,
+                0x102 => libc::TCP_KEEPCNT,
                 _ => return None,
             };
             Some((libc::IPPROTO_TCP, linux_opt))
@@ -497,12 +629,26 @@ pub unsafe extern "C" fn darwin_setsockopt(
     optval: *const c_void,
     optlen: libc::socklen_t,
 ) -> c_int {
+    // Darwin `SO_NOSIGPIPE` (0x1022): Linux avoids SIGPIPE per-send (`MSG_NOSIGNAL`)
+    // or via process signal disposition; accept as a benign no-op so sockets initialize.
+    if level == DARWIN_SOL_SOCKET && optname == 0x1022 {
+        return 0;
+    }
     let Some((l_level, l_opt)) = translate_sockopt(level, optname) else {
         tracing::warn!("Unsupported Darwin setsockopt level=0x{level:x} optname=0x{optname:x}");
+        set_darwin_errno(DARWIN_ENOPROTOOPT);
         return -1;
     };
     // SAFETY: Caller provides valid `optval` for `optlen` bytes.
-    unsafe { libc::setsockopt(sockfd, l_level, l_opt, optval, optlen) }
+    let rc = unsafe { libc::setsockopt(sockfd, l_level, l_opt, optval, optlen) };
+    if rc < 0 {
+        let err = std::io::Error::last_os_error().raw_os_error().unwrap_or(0);
+        tracing::warn!(
+            "darwin_setsockopt failed: fd={sockfd} level={level:#x} opt={optname:#x} (linux {l_level}/{l_opt}) optlen={optlen} host_errno={err}"
+        );
+        sync_darwin_errno_from_host();
+    }
+    rc
 }
 
 /// Darwin `getsockopt(2)`.
@@ -518,10 +664,15 @@ pub unsafe extern "C" fn darwin_getsockopt(
 ) -> c_int {
     let Some((l_level, l_opt)) = translate_sockopt(level, optname) else {
         tracing::warn!("Unsupported Darwin getsockopt level=0x{level:x} optname=0x{optname:x}");
+        set_darwin_errno(DARWIN_ENOPROTOOPT);
         return -1;
     };
     // SAFETY: Caller provides writable `optval` and `optlen`.
-    unsafe { libc::getsockopt(sockfd, l_level, l_opt, optval, optlen) }
+    let rc = unsafe { libc::getsockopt(sockfd, l_level, l_opt, optval, optlen) };
+    if rc < 0 {
+        sync_darwin_errno_from_host();
+    }
+    rc
 }
 
 extern "C" {
@@ -698,7 +849,11 @@ pub unsafe extern "C" fn darwin_freeaddrinfo(mut ai: *mut DarwinAddrInfo) {
 /// Darwin `kqueue(2)` backed by Linux `epoll_create1`.
 pub extern "C" fn darwin_kqueue() -> c_int {
     // SAFETY: Creates a new close-on-exec epoll instance.
-    unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) }
+    let fd = unsafe { libc::epoll_create1(libc::EPOLL_CLOEXEC) };
+    if fd < 0 {
+        sync_darwin_errno_from_host();
+    }
+    fd
 }
 
 /// Darwin `kevent(2)` supporting `EVFILT_READ`, `EVFILT_WRITE`, and `EVFILT_USER` on Linux `epoll`.
@@ -770,8 +925,14 @@ pub unsafe extern "C" fn darwin_kevent(
                         );
                         (efd, token)
                     };
-                    st.tokens
-                        .insert(token, (ev.ident, DARWIN_EVFILT_USER, ev.udata as usize, clear.then_some(efd)));
+                    st.tokens.insert(
+                        token,
+                        TokenTarget::User {
+                            ident: ev.ident,
+                            udata: ev.udata as usize,
+                            drain_efd: clear.then_some(efd),
+                        },
+                    );
                     let mut ep_events = libc::EPOLLIN as u32;
                     if clear {
                         ep_events |= libc::EPOLLET as u32;
@@ -806,61 +967,104 @@ pub unsafe extern "C" fn darwin_kevent(
             }
 
             let fd = ev.ident as c_int;
-            let mut ep_events: u32 = match ev.filter {
-                DARWIN_EVFILT_READ => libc::EPOLLIN as u32,
-                DARWIN_EVFILT_WRITE => libc::EPOLLOUT as u32,
-                _ => {
-                    tracing::warn!("Unsupported kevent filter {}", ev.filter);
-                    if want_receipt {
-                        receipts.push(DarwinKevent {
-                            flags: ev.flags | DARWIN_EV_ERROR,
-                            data: libc::EINVAL as isize,
-                            ..ev
-                        });
-                    }
-                    continue;
+            if ev.filter != DARWIN_EVFILT_READ && ev.filter != DARWIN_EVFILT_WRITE {
+                tracing::warn!("Unsupported kevent filter {}", ev.filter);
+                if want_receipt {
+                    receipts.push(DarwinKevent {
+                        flags: ev.flags | DARWIN_EV_ERROR,
+                        data: libc::EINVAL as isize,
+                        ..ev
+                    });
                 }
-            };
-            if (ev.flags & DARWIN_EV_CLEAR) != 0 {
-                ep_events |= libc::EPOLLET as u32;
-            }
-            if (ev.flags & DARWIN_EV_ONESHOT) != 0 {
-                ep_events |= libc::EPOLLONESHOT as u32;
+                continue;
             }
 
-            let token = {
+            let is_add = (ev.flags & DARWIN_EV_ADD) != 0;
+            let is_delete = (ev.flags & DARWIN_EV_DELETE) != 0;
+            let is_clear = (ev.flags & DARWIN_EV_CLEAR) != 0;
+            let is_oneshot = (ev.flags & DARWIN_EV_ONESHOT) != 0;
+
+            let (token, interest, remove_entry) = {
                 let mut st = kqueue_state().lock().unwrap();
-                let tok = st.next_token;
-                st.next_token += 1;
-                st.tokens
-                    .insert(tok, (ev.ident, ev.filter, ev.udata as usize, None));
-                tok
+                let next_tok = st.next_token;
+                let inserted = !st.fd_interests.contains_key(&(kq, fd));
+                if inserted {
+                    st.next_token += 1;
+                }
+                let entry = st
+                    .fd_interests
+                    .entry((kq, fd))
+                    .or_insert_with(|| (next_tok, FdInterest::default()));
+                let tok = entry.0;
+                if is_delete {
+                    if ev.filter == DARWIN_EVFILT_READ {
+                        entry.1.read = false;
+                    } else {
+                        entry.1.write = false;
+                    }
+                } else if is_add {
+                    if ev.filter == DARWIN_EVFILT_READ {
+                        entry.1.read = true;
+                        entry.1.read_udata = ev.udata as usize;
+                    } else {
+                        entry.1.write = true;
+                        entry.1.write_udata = ev.udata as usize;
+                    }
+                    if is_clear {
+                        entry.1.clear = true;
+                    }
+                    if is_oneshot {
+                        entry.1.oneshot = true;
+                    }
+                }
+                let int = entry.1;
+                let empty = !int.read && !int.write;
+                if empty {
+                    st.fd_interests.remove(&(kq, fd));
+                    st.tokens.remove(&tok);
+                } else {
+                    st.tokens.insert(tok, TokenTarget::Fd { kq, fd });
+                }
+                (tok, int, empty)
             };
 
-            let mut ep_ev = libc::epoll_event {
-                events: ep_events,
-                u64: token,
-            };
-
-            let rc = if (ev.flags & DARWIN_EV_DELETE) != 0 {
-                // SAFETY: Valid `kq` and `fd`.
-                unsafe { libc::epoll_ctl(kq, libc::EPOLL_CTL_DEL, fd, ptr::null_mut()) }
-            } else if (ev.flags & DARWIN_EV_ADD) != 0 {
-                // Try ADD, fall back to MOD if fd is already registered.
-                // SAFETY: `ep_ev` is valid on stack.
-                let r = unsafe { libc::epoll_ctl(kq, libc::EPOLL_CTL_ADD, fd, &raw mut ep_ev) };
-                if r != 0 {
-                    // SAFETY: Update existing interest registration.
-                    unsafe { libc::epoll_ctl(kq, libc::EPOLL_CTL_MOD, fd, &raw mut ep_ev) }
+            let rc = if remove_entry {
+                if is_delete || is_add {
+                    // SAFETY: Valid `kq` and `fd`.
+                    unsafe { libc::epoll_ctl(kq, libc::EPOLL_CTL_DEL, fd, ptr::null_mut()) }
                 } else {
                     0
                 }
             } else {
-                0
+                let mut ep_events = 0u32;
+                if interest.read {
+                    ep_events |= libc::EPOLLIN as u32;
+                }
+                if interest.write {
+                    ep_events |= libc::EPOLLOUT as u32;
+                }
+                if interest.clear {
+                    ep_events |= libc::EPOLLET as u32;
+                }
+                if interest.oneshot {
+                    ep_events |= libc::EPOLLONESHOT as u32;
+                }
+                let mut ep_ev = libc::epoll_event {
+                    events: ep_events,
+                    u64: token,
+                };
+                // SAFETY: `ep_ev` is valid on stack.
+                let r = unsafe { libc::epoll_ctl(kq, libc::EPOLL_CTL_ADD, fd, &raw mut ep_ev) };
+                if r != 0 {
+                    // SAFETY: Update merged READ/WRITE mask on existing registration.
+                    unsafe { libc::epoll_ctl(kq, libc::EPOLL_CTL_MOD, fd, &raw mut ep_ev) }
+                } else {
+                    0
+                }
             };
             if want_receipt {
                 let err = if rc != 0 {
-                    (unsafe { *libc::__errno_location() }) as isize
+                    linux_errno_to_darwin(unsafe { *libc::__errno_location() }) as isize
                 } else {
                     0
                 };
@@ -904,49 +1108,130 @@ pub unsafe extern "C" fn darwin_kevent(
         break rc;
     };
     if n < 0 {
+        let host_err = std::io::Error::last_os_error()
+            .raw_os_error()
+            .unwrap_or(libc::EIO);
+        tracing::warn!(
+            "darwin_kevent epoll_wait failed: kq={kq} nevents={nevents} timeout_ms={timeout_ms} host_errno={host_err}"
+        );
+        sync_darwin_errno_from_host();
         return -1;
     }
 
     // SAFETY: Caller guarantees `eventlist` has `nevents` writable entries.
-    let out_slice = unsafe { std::slice::from_raw_parts_mut(eventlist, n as usize) };
+    let out_slice = unsafe { std::slice::from_raw_parts_mut(eventlist, nevents as usize) };
     let st = kqueue_state().lock().unwrap();
-    for (i, ep) in ep_out[..n as usize].iter().enumerate() {
+    let mut emitted = 0usize;
+    for ep in &ep_out[..n as usize] {
+        if emitted >= out_slice.len() {
+            break;
+        }
         let mut flags = 0u16;
-        if (ep.events & (libc::EPOLLHUP as u32 | libc::EPOLLRDHUP as u32)) != 0 {
+        let mut fflags = 0u32;
+        let has_hup_or_err = (ep.events
+            & (libc::EPOLLHUP as u32 | libc::EPOLLRDHUP as u32 | libc::EPOLLERR as u32))
+            != 0;
+        if has_hup_or_err {
+            // Real XNU kqueue reports socket errors on wait via EV_EOF + fflags=SO_ERROR,
+            // reserving EV_ERROR exclusively for registration errors / EV_RECEIPT.
             flags |= DARWIN_EV_EOF;
         }
-        if (ep.events & libc::EPOLLERR as u32) != 0 {
-            flags |= DARWIN_EV_ERROR;
-        }
         let ep_tok = ep.u64;
-        let (ident, filter, udata) = if let Some(&(id, filt, ud, drain_efd)) = st.tokens.get(&ep_tok)
-        {
-            if let Some(efd) = drain_efd {
-                let mut buf = 0u64;
-                unsafe { libc::read(efd, (&raw mut buf).cast(), 8) };
+        match st.tokens.get(&ep_tok).cloned() {
+            Some(TokenTarget::User {
+                ident,
+                udata,
+                drain_efd,
+            }) => {
+                if let Some(efd) = drain_efd {
+                    let mut buf = 0u64;
+                    unsafe { libc::read(efd, (&raw mut buf).cast(), 8) };
+                }
+                out_slice[emitted] = DarwinKevent {
+                    ident,
+                    filter: DARWIN_EVFILT_USER,
+                    flags,
+                    fflags,
+                    data: 0,
+                    udata: udata as *mut c_void,
+                };
+                emitted += 1;
             }
-            (id, filt, ud as *mut c_void)
-        } else {
-            let filter = if (ep.events & libc::EPOLLOUT as u32) != 0
-                && (ep.events & libc::EPOLLIN as u32) == 0
-            {
-                DARWIN_EVFILT_WRITE
-            } else {
-                DARWIN_EVFILT_READ
-            };
-            (0, filter, ep.u64 as *mut c_void)
-        };
-        out_slice[i] = DarwinKevent {
-            ident,
-            filter,
-            flags,
-            fflags: 0,
-            data: 0,
-            udata,
-        };
+            Some(TokenTarget::Fd { kq: tkq, fd }) => {
+                if (ep.events & libc::EPOLLERR as u32) != 0 {
+                    let mut so_err: c_int = 0;
+                    let mut optlen = std::mem::size_of::<c_int>() as libc::socklen_t;
+                    if unsafe {
+                        libc::getsockopt(
+                            fd,
+                            libc::SOL_SOCKET,
+                            libc::SO_ERROR,
+                            (&raw mut so_err).cast(),
+                            &raw mut optlen,
+                        )
+                    } == 0
+                        && so_err != 0
+                    {
+                        fflags = linux_errno_to_darwin(so_err) as u32;
+                    }
+                }
+                let interest = st
+                    .fd_interests
+                    .get(&(tkq, fd))
+                    .map(|(_, i)| *i)
+                    .unwrap_or(FdInterest {
+                        read: true,
+                        ..Default::default()
+                    });
+                let ready_read = interest.read
+                    && ((ep.events & (libc::EPOLLIN as u32)) != 0 || has_hup_or_err);
+                let ready_write = interest.write
+                    && ((ep.events & (libc::EPOLLOUT as u32)) != 0 || has_hup_or_err);
+                if ready_read && emitted < out_slice.len() {
+                    out_slice[emitted] = DarwinKevent {
+                        ident: fd as usize,
+                        filter: DARWIN_EVFILT_READ,
+                        flags,
+                        fflags,
+                        data: 0,
+                        udata: interest.read_udata as *mut c_void,
+                    };
+                    emitted += 1;
+                }
+                if ready_write && emitted < out_slice.len() {
+                    out_slice[emitted] = DarwinKevent {
+                        ident: fd as usize,
+                        filter: DARWIN_EVFILT_WRITE,
+                        flags,
+                        fflags,
+                        data: 0,
+                        udata: interest.write_udata as *mut c_void,
+                    };
+                    emitted += 1;
+                }
+            }
+            None => {
+                let filter = if (ep.events & libc::EPOLLOUT as u32) != 0
+                    && (ep.events & libc::EPOLLIN as u32) == 0
+                {
+                    DARWIN_EVFILT_WRITE
+                } else {
+                    DARWIN_EVFILT_READ
+                };
+                out_slice[emitted] = DarwinKevent {
+                    ident: 0,
+                    filter,
+                    flags,
+                    fflags,
+                    data: 0,
+                    udata: ep.u64 as *mut c_void,
+                };
+                emitted += 1;
+            }
+        }
     }
 
-    n
+    emitted as c_int
 }
 
 /// Resolves a Darwin networking / kqueue symbol name to its host compatibility pointer.
@@ -1060,10 +1345,41 @@ pub unsafe extern "C" fn darwin_getifaddrs(ifap: *mut *mut DarwinIfaddrs) -> c_i
         } else {
             unsafe { libc::strdup(node.ifa_name) }
         };
+        let mut d_flags = 0u32;
+        if (node.ifa_flags & (libc::IFF_UP as u32)) != 0 {
+            d_flags |= 0x1; // IFF_UP
+        }
+        if (node.ifa_flags & (libc::IFF_BROADCAST as u32)) != 0 {
+            d_flags |= 0x2; // IFF_BROADCAST
+        }
+        if (node.ifa_flags & (libc::IFF_DEBUG as u32)) != 0 {
+            d_flags |= 0x4; // IFF_DEBUG
+        }
+        if (node.ifa_flags & (libc::IFF_LOOPBACK as u32)) != 0 {
+            d_flags |= 0x8; // IFF_LOOPBACK
+        }
+        if (node.ifa_flags & (libc::IFF_POINTOPOINT as u32)) != 0 {
+            d_flags |= 0x10; // IFF_POINTOPOINT
+        }
+        if (node.ifa_flags & (libc::IFF_RUNNING as u32)) != 0 {
+            d_flags |= 0x40; // IFF_RUNNING
+        }
+        if (node.ifa_flags & (libc::IFF_NOARP as u32)) != 0 {
+            d_flags |= 0x80; // IFF_NOARP
+        }
+        if (node.ifa_flags & (libc::IFF_PROMISC as u32)) != 0 {
+            d_flags |= 0x100; // IFF_PROMISC
+        }
+        if (node.ifa_flags & (libc::IFF_ALLMULTI as u32)) != 0 {
+            d_flags |= 0x200; // IFF_ALLMULTI
+        }
+        if (node.ifa_flags & (libc::IFF_MULTICAST as u32)) != 0 {
+            d_flags |= 0x8000; // Darwin IFF_MULTICAST
+        }
         let dnode = Box::into_raw(Box::new(DarwinIfaddrs {
             ifa_next: ptr::null_mut(),
             ifa_name: name_dup,
-            ifa_flags: node.ifa_flags,
+            ifa_flags: d_flags,
             ifa_addr: unsafe { host_sockaddr_to_darwin_alloc(node.ifa_addr) },
             ifa_netmask: unsafe { host_sockaddr_to_darwin_alloc(node.ifa_netmask) },
             ifa_dstaddr: ptr::null_mut(),
@@ -1154,7 +1470,11 @@ pub unsafe extern "C" fn darwin_recvmsg(
     msg: *mut libc::msghdr,
     flags: c_int,
 ) -> isize {
-    unsafe { libc::recvmsg(socket, msg, flags) }
+    let rc = unsafe { libc::recvmsg(socket, msg, flags) };
+    if rc < 0 {
+        sync_darwin_errno_from_host();
+    }
+    rc
 }
 
 /// # Safety
@@ -1164,7 +1484,27 @@ pub unsafe extern "C" fn darwin_sendmsg(
     msg: *const libc::msghdr,
     flags: c_int,
 ) -> isize {
-    unsafe { libc::sendmsg(socket, msg, flags) }
+    let rc = unsafe { libc::sendmsg(socket, msg, flags | libc::MSG_NOSIGNAL) };
+    if rc < 0 {
+        sync_darwin_errno_from_host();
+    }
+    rc
+}
+
+/// Darwin `poll(2)` syncing Darwin errno.
+///
+/// # Safety
+/// `fds` must be valid for `nfds` entries.
+pub unsafe extern "C" fn darwin_poll(
+    fds: *mut libc::pollfd,
+    nfds: libc::nfds_t,
+    timeout: c_int,
+) -> c_int {
+    let rc = unsafe { libc::poll(fds, nfds, timeout) };
+    if rc < 0 {
+        sync_darwin_errno_from_host();
+    }
+    rc
 }
 
 /// Resolves a Darwin networking/socket/kqueue/SystemConfiguration symbol name.
@@ -1178,11 +1518,11 @@ pub fn resolve_network_symbol(symbol_name: &str) -> Option<usize> {
         "connect" => darwin_connect as *const () as usize,
         "listen" => darwin_listen as *const () as usize,
         "accept" => darwin_accept as *const () as usize,
-        "send" => libc::send as *const () as usize,
+        "send" => darwin_send as *const () as usize,
         "sendto" => darwin_sendto as *const () as usize,
-        "recv" => libc::recv as *const () as usize,
+        "recv" => darwin_recv as *const () as usize,
         "recvfrom" => darwin_recvfrom as *const () as usize,
-        "shutdown" => libc::shutdown as *const () as usize,
+        "shutdown" => darwin_shutdown as *const () as usize,
         "setsockopt" => darwin_setsockopt as *const () as usize,
         "getsockopt" => darwin_getsockopt as *const () as usize,
         "getsockname" => darwin_getsockname as *const () as usize,
@@ -1197,7 +1537,7 @@ pub fn resolve_network_symbol(symbol_name: &str) -> Option<usize> {
         "recvmsg" => darwin_recvmsg as *const () as usize,
         "sendmsg" => darwin_sendmsg as *const () as usize,
         "gai_strerror" => libc::gai_strerror as *const () as usize,
-        "poll" => libc::poll as *const () as usize,
+        "poll" => darwin_poll as *const () as usize,
         "select" => libc::select as *const () as usize,
         "kqueue" => darwin_kqueue as *const () as usize,
         "kevent" => darwin_kevent as *const () as usize,

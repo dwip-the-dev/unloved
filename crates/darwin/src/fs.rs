@@ -110,6 +110,31 @@ pub fn darwin_open_flags_to_linux(darwin_flags: c_int) -> c_int {
     linux_flags
 }
 
+/// Translates Linux `open`/`fcntl(F_GETFL)` flags back to Darwin flags.
+#[must_use]
+pub fn linux_open_flags_to_darwin(linux_flags: c_int) -> c_int {
+    let mut darwin_flags = linux_flags & libc::O_ACCMODE;
+    if (linux_flags & libc::O_APPEND) != 0 {
+        darwin_flags |= DARWIN_O_APPEND;
+    }
+    if (linux_flags & libc::O_NONBLOCK) != 0 {
+        darwin_flags |= DARWIN_O_NONBLOCK;
+    }
+    if (linux_flags & libc::O_CREAT) != 0 {
+        darwin_flags |= DARWIN_O_CREAT;
+    }
+    if (linux_flags & libc::O_TRUNC) != 0 {
+        darwin_flags |= DARWIN_O_TRUNC;
+    }
+    if (linux_flags & libc::O_EXCL) != 0 {
+        darwin_flags |= DARWIN_O_EXCL;
+    }
+    if (linux_flags & libc::O_CLOEXEC) != 0 {
+        darwin_flags |= DARWIN_O_CLOEXEC;
+    }
+    darwin_flags
+}
+
 /// # Safety
 /// `buf` must be readable for `count` bytes.
 pub unsafe extern "C" fn darwin_write(fd: c_int, buf: *const c_void, count: usize) -> isize {
@@ -126,6 +151,38 @@ pub unsafe extern "C" fn darwin_write(fd: c_int, buf: *const c_void, count: usiz
 pub unsafe extern "C" fn darwin_read(fd: c_int, buf: *mut c_void, count: usize) -> isize {
     // SAFETY: Caller provides valid `buf`.
     let rc = unsafe { libc::read(fd, buf, count) };
+    if rc < 0 {
+        sync_darwin_errno_from_host();
+    }
+    rc
+}
+
+/// Darwin `readv(2)` backed by Linux `readv(2)` (matching `struct iovec` layout on x86_64).
+///
+/// # Safety
+/// `iov` must be readable for `iovcnt` valid `iovec` descriptors.
+pub unsafe extern "C" fn darwin_readv(
+    fd: c_int,
+    iov: *const libc::iovec,
+    iovcnt: c_int,
+) -> isize {
+    let rc = unsafe { libc::readv(fd, iov, iovcnt) };
+    if rc < 0 {
+        sync_darwin_errno_from_host();
+    }
+    rc
+}
+
+/// Darwin `writev(2)` backed by Linux `writev(2)` (matching `struct iovec` layout on x86_64).
+///
+/// # Safety
+/// `iov` must be readable for `iovcnt` valid `iovec` descriptors.
+pub unsafe extern "C" fn darwin_writev(
+    fd: c_int,
+    iov: *const libc::iovec,
+    iovcnt: c_int,
+) -> isize {
+    let rc = unsafe { libc::writev(fd, iov, iovcnt) };
     if rc < 0 {
         sync_darwin_errno_from_host();
     }
@@ -293,7 +350,14 @@ pub extern "C" fn darwin_fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
         DARWIN_F_DUPFD => unsafe { libc::fcntl(fd, libc::F_DUPFD, arg as c_int) },
         DARWIN_F_GETFD => unsafe { libc::fcntl(fd, libc::F_GETFD) },
         DARWIN_F_SETFD => unsafe { libc::fcntl(fd, libc::F_SETFD, arg as c_int) },
-        DARWIN_F_GETFL => unsafe { libc::fcntl(fd, libc::F_GETFL) },
+        DARWIN_F_GETFL => {
+            let linux_fl = unsafe { libc::fcntl(fd, libc::F_GETFL) };
+            if linux_fl >= 0 {
+                linux_open_flags_to_darwin(linux_fl)
+            } else {
+                linux_fl
+            }
+        }
         DARWIN_F_SETFL => {
             let linux_fl = darwin_open_flags_to_linux(arg as c_int);
             unsafe { libc::fcntl(fd, libc::F_SETFL, linux_fl) }

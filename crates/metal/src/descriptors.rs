@@ -90,16 +90,39 @@ pub(crate) static VERTEX_DESCRIPTORS: Store<VertexDescriptorState> = Store::new(
 fn ensure_vertex_descriptor(this: Id) -> VertexDescriptorState {
     VERTEX_DESCRIPTORS.with(this, Clone::clone).unwrap_or_else(|| {
         let state = VertexDescriptorState {
-            layouts: (0..2)
+            layouts: (0..31)
                 .map(|_| alloc_instance_of("MTLVertexBufferLayoutDescriptor") as usize)
                 .collect(),
-            attributes: (0..3)
+            attributes: (0..31)
                 .map(|_| alloc_instance_of("MTLVertexAttributeDescriptor") as usize)
                 .collect(),
         };
         VERTEX_DESCRIPTORS.insert(this, state.clone());
         state
     })
+}
+
+/// Snapshot of a vertex descriptor's configured attributes and layouts.
+pub(crate) fn snapshot_vertex_descriptor(
+    descriptor: Id,
+) -> (Vec<VertexAttributeState>, Vec<VertexLayoutState>) {
+    if descriptor.is_null() {
+        return (Vec::new(), Vec::new());
+    }
+    let Some(state) = VERTEX_DESCRIPTORS.with(descriptor, Clone::clone) else {
+        return (Vec::new(), Vec::new());
+    };
+    let attrs = state
+        .attributes
+        .iter()
+        .map(|&a| VERTEX_ATTRIBUTES.with(a as Id, Clone::clone).unwrap_or_default())
+        .collect();
+    let layouts = state
+        .layouts
+        .iter()
+        .map(|&l| VERTEX_LAYOUTS.with(l as Id, Clone::clone).unwrap_or_default())
+        .collect();
+    (attrs, layouts)
 }
 
 /// Reads the stride of vertex layout 0 for a vertex descriptor.
@@ -196,6 +219,10 @@ pub(crate) struct AttachmentState {
     pub(crate) texture: usize,
     pub(crate) level: usize,
     pub(crate) slice: usize,
+    pub(crate) resolve_texture: usize,
+    pub(crate) resolve_level: usize,
+    pub(crate) resolve_slice: usize,
+    pub(crate) resolve_depth_plane: usize,
     pub(crate) load_action: usize,
     pub(crate) store_action: usize,
     pub(crate) clear_color: MTLClearColor,
@@ -208,6 +235,10 @@ impl Default for AttachmentState {
             texture: 0,
             level: 0,
             slice: 0,
+            resolve_texture: 0,
+            resolve_level: 0,
+            resolve_slice: 0,
+            resolve_depth_plane: 0,
             load_action: 0,
             store_action: 1, // MTLStoreActionStore
             clear_color: MTLClearColor::default(),
@@ -265,7 +296,8 @@ fn ensure_pass_descriptor(this: Id) -> PassDescriptorState {
 #[derive(Clone, Debug)]
 #[allow(dead_code)]
 pub(crate) struct PassSnapshot {
-    pub(crate) color: Vec<(usize, usize, usize, MTLClearColor)>,
+    /// `(texture, level, load_action, store_action, clear_color)`.
+    pub(crate) color: Vec<(usize, usize, usize, usize, MTLClearColor)>,
     pub(crate) depth: Option<usize>,
     pub(crate) width: usize,
     pub(crate) height: usize,
@@ -276,9 +308,11 @@ pub(crate) fn snapshot_pass(desc: Id) -> PassSnapshot {
     let state = ensure_pass_descriptor(desc);
     let mut color = Vec::new();
     for &att in &state.color_attachments {
-        if let Some(a) = ATTACHMENTS.with(att as Id, |a| (a.texture, a.load_action, a.store_action, a.clear_color)) {
+        if let Some(a) = ATTACHMENTS.with(att as Id, |a| {
+            (a.texture, a.level, a.load_action, a.store_action, a.clear_color)
+        }) {
             if a.0 != 0 {
-                color.push((a.0, a.1, a.2, a.3));
+                color.push(a);
             }
         }
     }
@@ -429,9 +463,17 @@ extern "C" fn rp_descriptor_color_attachments(this: Id, _cmd: Sel) -> Id {
     .cast()
 }
 
+extern "C" fn rp_descriptor_vertex_function(this: Id, _cmd: Sel) -> Id {
+    let _ = ensure_pipeline_descriptor(this);
+    PIPELINE_DESCRIPTORS.with_or_default(this, |d| d.vertex_function as Id)
+}
 extern "C" fn rp_descriptor_set_vertex_function(this: Id, _cmd: Sel, func: Id) {
     let _ = ensure_pipeline_descriptor(this);
     PIPELINE_DESCRIPTORS.with_or_default(this, |d| d.vertex_function = func as usize);
+}
+extern "C" fn rp_descriptor_fragment_function(this: Id, _cmd: Sel) -> Id {
+    let _ = ensure_pipeline_descriptor(this);
+    PIPELINE_DESCRIPTORS.with_or_default(this, |d| d.fragment_function as Id)
 }
 extern "C" fn rp_descriptor_set_fragment_function(this: Id, _cmd: Sel, func: Id) {
     let _ = ensure_pipeline_descriptor(this);
@@ -611,6 +653,30 @@ extern "C" fn att_set_level(this: Id, _cmd: Sel, v: usize) {
 extern "C" fn att_slice(this: Id, _cmd: Sel) -> usize {
     ATTACHMENTS.with_or_default(this, |a| a.slice)
 }
+extern "C" fn att_resolve_texture(this: Id, _cmd: Sel) -> Id {
+    ATTACHMENTS.with_or_default(this, |a| a.resolve_texture as Id)
+}
+extern "C" fn att_set_resolve_texture(this: Id, _cmd: Sel, tex: Id) {
+    ATTACHMENTS.with_or_default(this, |a| a.resolve_texture = tex as usize);
+}
+extern "C" fn att_resolve_level(this: Id, _cmd: Sel) -> usize {
+    ATTACHMENTS.with_or_default(this, |a| a.resolve_level)
+}
+extern "C" fn att_set_resolve_level(this: Id, _cmd: Sel, v: usize) {
+    ATTACHMENTS.with_or_default(this, |a| a.resolve_level = v);
+}
+extern "C" fn att_resolve_slice(this: Id, _cmd: Sel) -> usize {
+    ATTACHMENTS.with_or_default(this, |a| a.resolve_slice)
+}
+extern "C" fn att_set_resolve_slice(this: Id, _cmd: Sel, v: usize) {
+    ATTACHMENTS.with_or_default(this, |a| a.resolve_slice = v);
+}
+extern "C" fn att_resolve_depth_plane(this: Id, _cmd: Sel) -> usize {
+    ATTACHMENTS.with_or_default(this, |a| a.resolve_depth_plane)
+}
+extern "C" fn att_set_resolve_depth_plane(this: Id, _cmd: Sel, v: usize) {
+    ATTACHMENTS.with_or_default(this, |a| a.resolve_depth_plane = v);
+}
 extern "C" fn att_set_slice(this: Id, _cmd: Sel, v: usize) {
     ATTACHMENTS.with_or_default(this, |a| a.slice = v);
 }
@@ -638,6 +704,7 @@ extern "C" fn att_clear_depth(this: Id, _cmd: Sel) -> f64 {
 extern "C" fn att_set_clear_depth(this: Id, _cmd: Sel, v: f64) {
     ATTACHMENTS.with_or_default(this, |a| a.clear_depth = v);
 }
+extern "C" fn att_set_clear_stencil(_this: Id, _cmd: Sel, _v: u32) {}
 
 /// Registers every descriptor class with the Objective-C runtime.
 pub(crate) fn register_descriptor_classes() {
@@ -728,7 +795,9 @@ pub(crate) fn register_descriptor_classes() {
         size,
         &[
             ("colorAttachments", rp_descriptor_color_attachments as *const () as usize),
+            ("vertexFunction", rp_descriptor_vertex_function as *const () as usize),
             ("setVertexFunction:", rp_descriptor_set_vertex_function as *const () as usize),
+            ("fragmentFunction", rp_descriptor_fragment_function as *const () as usize),
             ("setFragmentFunction:", rp_descriptor_set_fragment_function as *const () as usize),
             ("setVertexDescriptor:", rp_descriptor_set_vertex_descriptor as *const () as usize),
             ("setDepthAttachmentPixelFormat:", rp_descriptor_set_depth_format as *const () as usize),
@@ -752,6 +821,7 @@ pub(crate) fn register_descriptor_classes() {
             ("pixelFormat", rp_attachment_pixel_format as *const () as usize),
             ("setPixelFormat:", rp_attachment_set_pixel_format as *const () as usize),
             ("blendingEnabled", rp_attachment_blending_enabled as *const () as usize),
+            ("isBlendingEnabled", rp_attachment_blending_enabled as *const () as usize),
             ("setBlendingEnabled:", rp_attachment_set_blending_enabled as *const () as usize),
             ("sourceRGBBlendFactor", rp_attachment_source_rgb as *const () as usize),
             ("setSourceRGBBlendFactor:", rp_attachment_set_source_rgb as *const () as usize),
@@ -811,6 +881,32 @@ pub(crate) fn register_descriptor_classes() {
                 ("setLevel:", att_set_level as *const () as usize),
                 ("slice", att_slice as *const () as usize),
                 ("setSlice:", att_set_slice as *const () as usize),
+                (
+                    "resolveTexture",
+                    att_resolve_texture as *const () as usize,
+                ),
+                (
+                    "setResolveTexture:",
+                    att_set_resolve_texture as *const () as usize,
+                ),
+                ("resolveLevel", att_resolve_level as *const () as usize),
+                (
+                    "setResolveLevel:",
+                    att_set_resolve_level as *const () as usize,
+                ),
+                ("resolveSlice", att_resolve_slice as *const () as usize),
+                (
+                    "setResolveSlice:",
+                    att_set_resolve_slice as *const () as usize,
+                ),
+                (
+                    "resolveDepthPlane",
+                    att_resolve_depth_plane as *const () as usize,
+                ),
+                (
+                    "setResolveDepthPlane:",
+                    att_set_resolve_depth_plane as *const () as usize,
+                ),
                 ("loadAction", att_load_action as *const () as usize),
                 ("setLoadAction:", att_set_load_action as *const () as usize),
                 ("storeAction", att_store_action as *const () as usize),
@@ -819,10 +915,64 @@ pub(crate) fn register_descriptor_classes() {
                 ("setClearColor:", att_set_clear_color as *const () as usize),
                 ("clearDepth", att_clear_depth as *const () as usize),
                 ("setClearDepth:", att_set_clear_depth as *const () as usize),
+                ("setClearStencil:", att_set_clear_stencil as *const () as usize),
             ],
             &[],
         );
     }
+
+    extern "C" fn co_noop(_this: Id, _cmd: Sel, _arg: usize) {}
+    extern "C" fn co_noop_bool(_this: Id, _cmd: Sel, _arg: bool) {}
+    extern "C" fn co_zero(_this: Id, _cmd: Sel) -> usize {
+        0
+    }
+    extern "C" fn co_true(_this: Id, _cmd: Sel) -> bool {
+        true
+    }
+    register_native_class(
+        "MTLCompileOptions",
+        Some("NSObject"),
+        size,
+        &[
+            ("languageVersion", co_zero as *const () as usize),
+            ("setLanguageVersion:", co_noop as *const () as usize),
+            ("fastMathEnabled", co_true as *const () as usize),
+            ("setFastMathEnabled:", co_noop_bool as *const () as usize),
+            ("preprocessorMacros", co_zero as *const () as usize),
+            ("setPreprocessorMacros:", co_noop as *const () as usize),
+        ],
+        &[],
+    );
+    register_native_class(
+        "MTLSamplerDescriptor",
+        Some("NSObject"),
+        size,
+        &[
+            ("rAddressMode", co_zero as *const () as usize),
+            ("setRAddressMode:", co_noop as *const () as usize),
+            ("sAddressMode", co_zero as *const () as usize),
+            ("setSAddressMode:", co_noop as *const () as usize),
+            ("tAddressMode", co_zero as *const () as usize),
+            ("setTAddressMode:", co_noop as *const () as usize),
+            ("magFilter", co_zero as *const () as usize),
+            ("setMagFilter:", co_noop as *const () as usize),
+            ("minFilter", co_zero as *const () as usize),
+            ("setMinFilter:", co_noop as *const () as usize),
+            ("mipFilter", co_zero as *const () as usize),
+            ("setMipFilter:", co_noop as *const () as usize),
+            ("lodMinClamp", co_zero as *const () as usize),
+            ("setLodMinClamp:", co_noop as *const () as usize),
+            ("lodMaxClamp", co_zero as *const () as usize),
+            ("setLodMaxClamp:", co_noop as *const () as usize),
+            ("maxAnisotropy", co_zero as *const () as usize),
+            ("setMaxAnisotropy:", co_noop as *const () as usize),
+            ("normalizedCoordinates", co_true as *const () as usize),
+            ("setNormalizedCoordinates:", co_noop_bool as *const () as usize),
+            ("compareFunction", co_zero as *const () as usize),
+            ("setCompareFunction:", co_noop as *const () as usize),
+        ],
+        &[],
+    );
 }
 
 extern "C" fn tex_desc_2d_factory(

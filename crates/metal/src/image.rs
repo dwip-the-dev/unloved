@@ -98,7 +98,11 @@ impl Image {
             return false;
         }
         // Reject truncated sources up front instead of partially copying.
-        if bytes_per_row.saturating_mul(height) > bytes.len() {
+        // Allow the final row to be tightly packed (`width * bpp`) without trailing stride padding.
+        let required = (height - 1)
+            .saturating_mul(bytes_per_row)
+            .saturating_add(width.saturating_mul(bpp));
+        if required > bytes.len() {
             return false;
         }
         let mut wrote = false;
@@ -214,6 +218,8 @@ pub const PIXEL_FORMAT_BGRA8_UNORM_SRGB: usize = 81;
 pub const PIXEL_FORMAT_RGBA8_UNORM: usize = 70;
 /// `MTLPixelFormatRGBA8Unorm_sRGB`.
 pub const PIXEL_FORMAT_RGBA8_UNORM_SRGB: usize = 71;
+/// `MTLPixelFormatA8Unorm`.
+pub const PIXEL_FORMAT_A8_UNORM: usize = 1;
 /// `MTLPixelFormatR8Unorm`.
 pub const PIXEL_FORMAT_R8_UNORM: usize = 10;
 /// `MTLPixelFormatRGBA16Float`.
@@ -240,6 +246,10 @@ pub fn decode_pixel(pixel_format: usize, src: &[u8]) -> [u8; 4] {
             src.first().copied().unwrap_or(0),
             src.get(3).copied().unwrap_or(255),
         ],
+        PIXEL_FORMAT_A8_UNORM => {
+            let v = src.first().copied().unwrap_or(0);
+            [v, v, v, v]
+        }
         PIXEL_FORMAT_R8_UNORM => {
             let v = src.first().copied().unwrap_or(0);
             [v, v, v, 255]
@@ -272,6 +282,11 @@ pub fn encode_pixel(pixel_format: usize, rgba: [u8; 4], dst: &mut [u8]) {
                 dst[1] = rgba[1];
                 dst[2] = rgba[0];
                 dst[3] = rgba[3];
+            }
+        }
+        PIXEL_FORMAT_A8_UNORM => {
+            if let Some(d) = dst.first_mut() {
+                *d = rgba[3];
             }
         }
         PIXEL_FORMAT_R8_UNORM => {
@@ -379,6 +394,18 @@ mod tests {
     fn replace_region_rejects_truncated_input() {
         let mut img = Image::new(4, 4, PIXEL_FORMAT_RGBA8_UNORM);
         assert!(!img.replace_region(0, 0, 2, 2, &[0u8; 8], 8));
+    }
+
+    #[test]
+    fn replace_region_allows_tightly_packed_last_row() {
+        let mut img = Image::new(2, 2, PIXEL_FORMAT_R8_UNORM);
+        // Stride is 4, height is 2, last row only has width=2 bytes (total 6 bytes).
+        let src = [10u8, 20, 0, 0, 30, 40];
+        assert!(img.replace_region(0, 0, 2, 2, &src, 4));
+        assert_eq!(img.pixel(0, 0)[0], 10);
+        assert_eq!(img.pixel(1, 0)[0], 20);
+        assert_eq!(img.pixel(0, 1)[0], 30);
+        assert_eq!(img.pixel(1, 1)[0], 40);
     }
 
     #[test]

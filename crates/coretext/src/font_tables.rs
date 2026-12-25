@@ -84,13 +84,49 @@ fn descriptor_font_data() -> &'static Mutex<HashMap<usize, Arc<Vec<u8>>>> {
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn get_sfnt_bytes(font: *const c_void) -> Arc<Vec<u8>> {
+pub(crate) fn get_sfnt_bytes(font: *const c_void) -> Arc<Vec<u8>> {
     if let Ok(guard) = font_sfnt_map().lock() {
         if let Some(bytes) = guard.get(&(font as usize)) {
             return Arc::clone(bytes);
         }
     }
     Arc::clone(system_font_cache())
+}
+
+pub(crate) fn glyph_id_for_char(font: *const c_void, ch: char) -> u16 {
+    let bytes = get_sfnt_bytes(font);
+    if let Ok(face) = ttf_parser::Face::parse(&bytes, 0) {
+        if let Some(gid) = face.glyph_index(ch) {
+            return gid.0;
+        }
+    }
+    0
+}
+
+pub(crate) fn glyph_advance(font: *const c_void, glyph: u16) -> CGFloat {
+    let sz = ct_font_get_size(font);
+    let bytes = get_sfnt_bytes(font);
+    if let Ok(face) = ttf_parser::Face::parse(&bytes, 0) {
+        let upem = f64::from(face.units_per_em().max(1));
+        if let Some(adv) = face.glyph_hor_advance(ttf_parser::GlyphId(glyph)) {
+            return f64::from(adv) * sz / upem;
+        }
+    }
+    sz * 0.55
+}
+
+pub(crate) fn font_metrics_scaled(font: *const c_void) -> (CGFloat, CGFloat, CGFloat, u32) {
+    let sz = ct_font_get_size(font);
+    let bytes = get_sfnt_bytes(font);
+    if let Ok(face) = ttf_parser::Face::parse(&bytes, 0) {
+        let upem = u32::from(face.units_per_em().max(1));
+        let scale = sz / f64::from(upem);
+        let ascent = f64::from(face.ascender()) * scale;
+        let descent = (-f64::from(face.descender())).max(0.0) * scale;
+        let leading = f64::from(face.line_gap()).max(0.0) * scale;
+        return (ascent, descent, leading, upem);
+    }
+    (sz * 0.8, sz * 0.2, 0.0, 1000)
 }
 
 fn parse_sfnt_tables(data: &[u8]) -> Vec<(u32, &[u8])> {
@@ -245,11 +281,12 @@ pub extern "C" fn ct_font_create_for_string_with_language(
     _language: CFStringRef,
 ) -> *const c_void {
     let sz = ct_font_get_size(current_font);
+    let sfnt = get_sfnt_bytes(current_font);
     let new_font = ct_font_create_with_name(cfstring_from_str("DejaVu Sans"), sz, ptr::null());
     font_sfnt_map()
         .lock()
         .unwrap()
-        .insert(new_font as usize, get_sfnt_bytes(current_font));
+        .insert(new_font as usize, sfnt);
     new_font
 }
 
@@ -261,32 +298,142 @@ pub extern "C" fn ct_font_create_ui_font_for_language(
     ct_font_create_with_name(cfstring_from_str("DejaVu Sans"), size, ptr::null())
 }
 
+struct PathSink {
+    path: *mut unloved_coregraphics::path_image::CGPath,
+    matrix: *const unloved_coregraphics::CGAffineTransform,
+    scale: f64,
+    last: (f64, f64),
+}
+
+impl ttf_parser::OutlineBuilder for PathSink {
+    fn move_to(&mut self, x: f32, y: f32) {
+        let (sx, sy) = (f64::from(x) * self.scale, f64::from(y) * self.scale);
+        unloved_coregraphics::path_image::cg_path_move_to_point(self.path, self.matrix, sx, sy);
+        self.last = (sx, sy);
+    }
+
+    fn line_to(&mut self, x: f32, y: f32) {
+        let (sx, sy) = (f64::from(x) * self.scale, f64::from(y) * self.scale);
+        unloved_coregraphics::path_image::cg_path_add_line_to_point(
+            self.path,
+            self.matrix,
+            sx,
+            sy,
+        );
+        self.last = (sx, sy);
+    }
+
+    fn quad_to(&mut self, x1: f32, y1: f32, x: f32, y: f32) {
+        let (qx, qy) = (f64::from(x1) * self.scale, f64::from(y1) * self.scale);
+        let (sx, sy) = (f64::from(x) * self.scale, f64::from(y) * self.scale);
+        let c1x = self.last.0 + (2.0 / 3.0) * (qx - self.last.0);
+        let c1y = self.last.1 + (2.0 / 3.0) * (qy - self.last.1);
+        let c2x = sx + (2.0 / 3.0) * (qx - sx);
+        let c2y = sy + (2.0 / 3.0) * (qy - sy);
+        unloved_coregraphics::path_image::cg_path_add_curve_to_point(
+            self.path,
+            self.matrix,
+            c1x,
+            c1y,
+            c2x,
+            c2y,
+            sx,
+            sy,
+        );
+        self.last = (sx, sy);
+    }
+
+    fn curve_to(&mut self, x1: f32, y1: f32, x2: f32, y2: f32, x: f32, y: f32) {
+        let (sx, sy) = (f64::from(x) * self.scale, f64::from(y) * self.scale);
+        unloved_coregraphics::path_image::cg_path_add_curve_to_point(
+            self.path,
+            self.matrix,
+            f64::from(x1) * self.scale,
+            f64::from(y1) * self.scale,
+            f64::from(x2) * self.scale,
+            f64::from(y2) * self.scale,
+            sx,
+            sy,
+        );
+        self.last = (sx, sy);
+    }
+
+    fn close(&mut self) {
+        unloved_coregraphics::path_image::cg_path_close_subpath(self.path);
+    }
+}
+
 pub extern "C" fn ct_font_create_path_for_glyph(
     font: *const c_void,
-    _glyph: u16,
-    _matrix: *const c_void,
+    glyph: u16,
+    matrix: *const c_void,
 ) -> *const c_void {
     let sz = ct_font_get_size(font);
-    unloved_coregraphics::path_image::cg_path_create_with_rect(
-        CGRect {
-            origin: CGPoint { x: 0.0, y: 0.0 },
-            size: CGSize {
-                width: sz * 0.55,
-                height: sz * 0.8,
-            },
-        },
-        ptr::null(),
-    )
-    .cast()
+    let bytes = get_sfnt_bytes(font);
+    let path = unloved_coregraphics::path_image::cg_path_create_mutable();
+    if let Ok(face) = ttf_parser::Face::parse(&bytes, 0) {
+        let upem = f64::from(face.units_per_em().max(1));
+        let mut sink = PathSink {
+            path,
+            matrix: matrix.cast(),
+            scale: sz / upem,
+            last: (0.0, 0.0),
+        };
+        let _ = face.outline_glyph(ttf_parser::GlyphId(glyph), &mut sink);
+    }
+    path.cast()
 }
 
 pub extern "C" fn ct_font_draw_glyphs(
-    _font: *const c_void,
-    _glyphs: *const u16,
-    _positions: *const CGPoint,
-    _count: usize,
-    _context: *const c_void,
+    font: *const c_void,
+    glyphs: *const u16,
+    positions: *const CGPoint,
+    count: usize,
+    context: *const c_void,
 ) {
+    if glyphs.is_null() || positions.is_null() || context.is_null() || count == 0 {
+        return;
+    }
+    let bytes = get_sfnt_bytes(font);
+    let Ok(ab) = ab_glyph::FontRef::try_from_slice(&bytes) else {
+        return;
+    };
+    let sz = ct_font_get_size(font) as f32;
+    if !sz.is_finite() || sz <= 0.0 {
+        return;
+    }
+    use ab_glyph::Font;
+    let ctx = unsafe { &mut *context.cast_mut().cast::<unloved_coregraphics::CGContext>() };
+    let (_, ctx_h) = ctx.target_size();
+    let ctm = ctx.ctm();
+    let sx = if ctm.a.abs() > 1e-4 { ctm.a.abs() } else { 1.0 };
+    let sy = if ctm.d.abs() > 1e-4 { ctm.d.abs() } else { 1.0 };
+    let px_scale = ab_glyph::PxScale {
+        x: sz * (sx as f32),
+        y: sz * (sy as f32),
+    };
+    let scaled_font = ab_glyph::Font::as_scaled(&ab, px_scale);
+    for i in 0..count {
+        let gid = unsafe { *glyphs.add(i) };
+        let pos = unsafe { *positions.add(i) };
+        let glyph = ab_glyph::GlyphId(gid).with_scale_and_position(
+            px_scale,
+            ab_glyph::point(0.0, 0.0),
+        );
+        if let Some(outlined) = ab.outline_glyph(glyph) {
+            let bounds = outlined.px_bounds();
+            let gx = pos.x * ctm.a + pos.y * ctm.c + ctm.tx;
+            let gy_cg = pos.x * ctm.b + pos.y * ctm.d + ctm.ty;
+            // CoreGraphics Y points up; bitmap rows go top-down.
+            let base_y = (ctx_h as f64) - gy_cg;
+            let _ = scaled_font;
+            outlined.draw(|dx, dy, cov| {
+                let x = (gx + f64::from(bounds.min.x) + f64::from(dx)).round() as i32;
+                let y = (base_y + f64::from(bounds.min.y) + f64::from(dy)).round() as i32;
+                ctx.blend_glyph_pixel(x, y, cov);
+            });
+        }
+    }
 }
 
 pub extern "C" fn ct_font_get_bounding_box(font: *const c_void) -> CGRect {
@@ -306,24 +453,67 @@ pub extern "C" fn ct_font_get_bounding_box(font: *const c_void) -> CGRect {
 pub extern "C" fn ct_font_get_bounding_rects_for_glyphs(
     font: *const c_void,
     _orientation: u32,
-    _glyphs: *const u16,
+    glyphs: *const u16,
     rects: *mut CGRect,
     count: CFIndex,
 ) -> CGRect {
     let sz = ct_font_get_size(font);
-    let r = CGRect {
-        origin: CGPoint { x: 0.0, y: 0.0 },
-        size: CGSize {
-            width: sz * 0.55,
-            height: sz * 0.8,
-        },
-    };
-    if !rects.is_null() && count > 0 {
+    let bytes = get_sfnt_bytes(font);
+    let face = ttf_parser::Face::parse(&bytes, 0).ok();
+    let mut min_x = f64::INFINITY;
+    let mut min_y = f64::INFINITY;
+    let mut max_x = f64::NEG_INFINITY;
+    let mut max_y = f64::NEG_INFINITY;
+    if count > 0 {
         for i in 0..(count as usize) {
-            unsafe { *rects.add(i) = r };
+            let gid = if !glyphs.is_null() {
+                unsafe { *glyphs.add(i) }
+            } else {
+                0
+            };
+            let r = face
+                .as_ref()
+                .and_then(|f| {
+                    let upem = f64::from(f.units_per_em().max(1));
+                    let scale = sz / upem;
+                    f.glyph_bounding_box(ttf_parser::GlyphId(gid)).map(|bb| CGRect {
+                        origin: CGPoint {
+                            x: f64::from(bb.x_min) * scale,
+                            y: f64::from(bb.y_min) * scale,
+                        },
+                        size: CGSize {
+                            width: f64::from(bb.x_max - bb.x_min) * scale,
+                            height: f64::from(bb.y_max - bb.y_min) * scale,
+                        },
+                    })
+                })
+                .unwrap_or(CGRect {
+                    origin: CGPoint { x: 0.0, y: 0.0 },
+                    size: CGSize {
+                        width: 0.0,
+                        height: 0.0,
+                    },
+                });
+            if !rects.is_null() {
+                unsafe { *rects.add(i) = r };
+            }
+            min_x = min_x.min(r.origin.x);
+            min_y = min_y.min(r.origin.y);
+            max_x = max_x.max(r.origin.x + r.size.width);
+            max_y = max_y.max(r.origin.y + r.size.height);
         }
     }
-    r
+    if min_x.is_finite() {
+        CGRect {
+            origin: CGPoint { x: min_x, y: min_y },
+            size: CGSize {
+                width: (max_x - min_x).max(0.0),
+                height: (max_y - min_y).max(0.0),
+            },
+        }
+    } else {
+        CGRect::default()
+    }
 }
 
 pub extern "C" fn ct_font_get_cap_height(font: *const c_void) -> CGFloat {

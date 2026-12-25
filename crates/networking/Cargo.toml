@@ -13,3 +13,4 @@ workspace = true
 libc.workspace = true
 thiserror.workspace = true
 tracing.workspace = true
+unloved-darwin.workspace = true
