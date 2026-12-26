@@ -9,7 +9,9 @@
 
 pub mod file_panel;
 pub mod flutter_runloop;
+pub mod hosting;
 pub mod nib_loader;
+pub mod pasteboard;
 pub mod quartzcore;
 
 use std::collections::HashMap;
@@ -109,6 +111,12 @@ pub fn set_auto_close_after_frames(frames: Option<u32>) {
 #[unsafe(no_mangle)]
 pub static mut NS_APP: usize = 0;
 
+/// Returns the active app bundle display name (e.g. from `Info.plist`), if set.
+#[must_use]
+pub fn bundle_title() -> Option<String> {
+    state().lock().ok().and_then(|st| st.bundle_title.clone())
+}
+
 /// Ensures all AppKit Objective-C classes (`NSApplication`, `NSWindow`, `NSView`, etc.)
 /// are registered.
 pub fn ensure_appkit_initialized() {
@@ -185,9 +193,16 @@ extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
         let (spec, content_view) = win_id
             .and_then(|id| st.window_data.get(&id))
             .map(|w| {
+                let title = if w.title.is_empty() || w.title == "Unloved Window" {
+                    st.bundle_title
+                        .clone()
+                        .unwrap_or_else(|| "Unloved Window".to_string())
+                } else {
+                    w.title.clone()
+                };
                 (
                     WindowSpec {
-                        title: w.title.clone(),
+                        title,
                         width: (w.frame.size.width.max(100.0)) as u32,
                         height: (w.frame.size.height.max(100.0)) as u32,
                         resizable: true,
@@ -247,8 +262,8 @@ extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
     ));
     let win_width_render = std::sync::Arc::clone(&win_width_shared);
 
-    let on_render: unloved_window::InteractiveRenderCallback =
-        Box::new(move |fb, force_present| {
+    let on_render: unloved_window::InteractiveRenderCallback = Box::new(
+        move |fb, force_present| {
             let fb_w = fb.width() as f64;
             let fb_h = fb.height() as f64;
             win_width_render.store(fb_w.to_bits(), std::sync::atomic::Ordering::Relaxed);
@@ -307,9 +322,11 @@ extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
                 got_new_metal = true;
                 metal_frames_seen = metal_frames_seen.saturating_add(1);
             }
-            // Only copy the framebuffer and run drawRect: when a new frame arrived
-            // or the host surface requested a full redraw (startup/resize).
-            if !got_new_metal && !force_present {
+            let host_adapter = hosting::get_hosting_view_adapter(content_view);
+            let host_dirty = host_adapter.as_ref().is_some_and(|a| a.needs_redraw());
+            // Only copy the framebuffer and run drawRect: when a new frame arrived,
+            // a hosting view requested a repaint, or the host surface resized.
+            if !got_new_metal && !force_present && !host_dirty {
                 return false;
             }
             if let Some(ref frame) = last_frame {
@@ -336,7 +353,35 @@ extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
                     a: 255,
                 });
             }
-            if content_view != 0 {
+            if content_view != 0 && std::env::var_os("UNLOVED_DUMP_VIEW_TREE").is_some() {
+                if let Ok(st) = state().lock() {
+                    info!("View tree root={content_view:#x}:");
+                    for (&id, v) in st.view_data.iter() {
+                        let cls = unloved_objc::object_get_class(id as Id);
+                        let name = if cls.is_null() {
+                            "?".to_string()
+                        } else {
+                            unsafe { std::ffi::CStr::from_ptr(unloved_objc::class_get_name(cls)) }
+                                .to_string_lossy()
+                                .into_owned()
+                        };
+                        info!(
+                            "  view {id:#x} {name} frame=({:.0},{:.0},{:.0},{:.0}) subs={:?} layer={:#x} wants_layer={}",
+                            v.frame.origin.x, v.frame.origin.y, v.frame.size.width,
+                            v.frame.size.height, v.subviews, v.layer, v.wants_layer
+                        );
+                    }
+                    for (&id, w) in st.window_data.iter() {
+                        info!(
+                            "  window {id:#x} '{}' content={:#x} visible={}",
+                            w.title, w.content_view, w.visible
+                        );
+                    }
+                }
+            }
+            if let Some(ref adapter) = host_adapter {
+                adapter.paint(fb);
+            } else if content_view != 0 {
                 let mut cg_ctx = CGContext::from_borrowed_framebuffer(fb);
                 set_current_cg_context(&raw mut cg_ctx);
                 let rect = CGRect {
@@ -375,7 +420,8 @@ extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
                 }
             }
             true
-        });
+        },
+    );
 
     let on_input: unloved_window::InputCallback = Box::new(move |ev| {
         let win_h = f64::from_bits(win_height_shared.load(std::sync::atomic::Ordering::Relaxed));
@@ -604,6 +650,12 @@ extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
                 pressed,
                 click_count,
             } => {
+                if pressed && button == MouseButtonKind::Left {
+                    if let Some(adapter) = hosting::get_hosting_view_adapter(content_view) {
+                        let top_y = (win_h - cursor_y).max(0.0);
+                        let _ = adapter.on_click(cursor_x, top_y);
+                    }
+                }
                 let loc = CGPoint {
                     x: cursor_x,
                     y: cursor_y,
@@ -660,6 +712,9 @@ extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
                 );
             }
             InputEvent::MouseWheel { dx, dy, precise } => {
+                if let Some(adapter) = hosting::get_hosting_view_adapter(content_view) {
+                    let _ = adapter.on_scroll(dy);
+                }
                 let loc = CGPoint {
                     x: cursor_x,
                     y: cursor_y,
@@ -711,6 +766,17 @@ extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
                 pressed,
                 repeat,
             } => {
+                if pressed && !repeat {
+                    unloved_darwin::hotkey::dispatch_key(
+                        i32::from(key_code),
+                        unloved_darwin::hotkey::carbon_modifiers(modifier_flags),
+                    );
+                }
+                if pressed {
+                    if let Some(adapter) = hosting::get_hosting_view_adapter(content_view) {
+                        let _ = adapter.on_key_down(key_code, &chars, modifier_flags);
+                    }
+                }
                 let loc = CGPoint {
                     x: cursor_x,
                     y: cursor_y,
@@ -1091,7 +1157,44 @@ extern "C" fn nswindow_set_content_view(this: Id, _cmd: Sel, view: Id) {
     if !view.is_null() {
         let _ = unloved_objc::objc_retain(view);
     }
+    let view_frame = if !view.is_null() {
+        state()
+            .lock()
+            .ok()
+            .and_then(|st| st.view_data.get(&(view as usize)).map(|v| v.frame))
+    } else {
+        None
+    };
     let win_frame = if let Ok(mut st) = state().lock() {
+        // Guest NSWindow subclasses (Maccy's FloatingPanel) may set their
+        // content view without going through our initWithContentRect: hook.
+        if !st.window_data.contains_key(&(this as usize)) {
+            if !st.windows.contains(&(this as usize)) {
+                st.windows.push(this as usize);
+            }
+            let frame = if let Some(f) = view_frame {
+                f
+            } else {
+                CGRect {
+                    origin: CGPoint { x: 0.0, y: 0.0 },
+                    size: CGSize {
+                        width: 450.0,
+                        height: 800.0,
+                    },
+                }
+            };
+            st.window_data.insert(
+                this as usize,
+                WindowState {
+                    title: String::new(),
+                    frame,
+                    content_view: 0,
+                    content_view_controller: 0,
+                    first_responder: 0,
+                    visible: false,
+                },
+            );
+        }
         if let Some(w) = st.window_data.get_mut(&(this as usize)) {
             w.content_view = view as usize;
             Some(w.frame)
@@ -1132,6 +1235,32 @@ extern "C" fn nswindow_content_view(this: Id, _cmd: Sel) -> Id {
 extern "C" fn nswindow_make_key_and_order_front(this: Id, _cmd: Sel, _sender: Id) {
     if let Ok(mut st) = state().lock() {
         if let Some(w) = st.window_data.get_mut(&(this as usize)) {
+            w.visible = true;
+        }
+    }
+}
+
+extern "C" fn nswindow_order_front_regardless(this: Id, _cmd: Sel) {
+    if let Ok(mut st) = state().lock() {
+        if !st.windows.contains(&(this as usize)) {
+            st.windows.push(this as usize);
+        }
+        let id = this as usize;
+        st.window_data.entry(id).or_insert_with(|| WindowState {
+            title: String::new(),
+            frame: CGRect {
+                origin: CGPoint { x: 0.0, y: 0.0 },
+                size: CGSize {
+                    width: 450.0,
+                    height: 800.0,
+                },
+            },
+            content_view: 0,
+            content_view_controller: 0,
+            first_responder: 0,
+            visible: false,
+        });
+        if let Some(w) = st.window_data.get_mut(&id) {
             w.visible = true;
         }
     }
@@ -1266,15 +1395,6 @@ extern "C" fn nspasteboard_general(cls: Id, _cmd: Sel) -> Id {
     static PB: OnceLock<usize> = OnceLock::new();
     *PB.get_or_init(|| objc_alloc_instance(cls.cast()) as usize) as Id
 }
-extern "C" fn nspasteboard_nil_id(_this: Id, _cmd: Sel, _arg: Id) -> Id {
-    ptr::null_mut()
-}
-extern "C" fn nspasteboard_clear(_this: Id, _cmd: Sel) -> isize {
-    0
-}
-extern "C" fn nspasteboard_set_str(_this: Id, _cmd: Sel, _s: Id, _t: Id) -> bool {
-    true
-}
 
 fn register_nswindow() {
     register_native_class(
@@ -1282,11 +1402,33 @@ fn register_nswindow() {
         Some("NSObject"),
         std::mem::size_of::<ObjcObject>(),
         &[
-            ("stringForType:", nspasteboard_nil_id as *const () as usize),
-            ("clearContents", nspasteboard_clear as *const () as usize),
+            (
+                "changeCount",
+                pasteboard::nspasteboard_change_count as *const () as usize,
+            ),
+            (
+                "stringForType:",
+                pasteboard::nspasteboard_string_for_type as *const () as usize,
+            ),
+            (
+                "dataForType:",
+                pasteboard::nspasteboard_data_for_type as *const () as usize,
+            ),
+            (
+                "types",
+                pasteboard::nspasteboard_types as *const () as usize,
+            ),
+            (
+                "clearContents",
+                pasteboard::nspasteboard_clear as *const () as usize,
+            ),
             (
                 "setString:forType:",
-                nspasteboard_set_str as *const () as usize,
+                pasteboard::nspasteboard_set_str as *const () as usize,
+            ),
+            (
+                "writeObjects:",
+                pasteboard::nspasteboard_write_objects as *const () as usize,
             ),
         ],
         &[(
@@ -1326,6 +1468,18 @@ fn register_nswindow() {
             (
                 "makeKeyAndOrderFront:",
                 nswindow_make_key_and_order_front as *const () as usize,
+            ),
+            (
+                "orderFrontRegardless",
+                nswindow_order_front_regardless as *const () as usize,
+            ),
+            (
+                "orderFront:",
+                nswindow_order_front_regardless as *const () as usize,
+            ),
+            (
+                "makeKey",
+                nswindow_order_front_regardless as *const () as usize,
             ),
             (
                 "makeFirstResponder:",

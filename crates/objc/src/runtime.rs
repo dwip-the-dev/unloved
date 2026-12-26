@@ -441,11 +441,13 @@ extern "C" fn nsobject_dealloc(obj: Id, _cmd: Sel) {
             .unwrap_or_else(|| "<unknown>".to_string());
         eprintln!("[OBJC] FREE obj={obj:?} cls={cls:#x} ({cls_name})");
     }
-    if let Ok(mut reg) = registry().write() {
-        reg.refcounts.remove(&(obj as usize));
+    let was_tracked = registry()
+        .write()
+        .is_ok_and(|mut reg| reg.refcounts.remove(&(obj as usize)).is_some());
+    if was_tracked {
+        // SAFETY: Instances allocated by `objc_alloc_instance` use `libc::calloc`.
+        unsafe { libc::free(obj.cast()) };
     }
-    // SAFETY: Instances allocated by `objc_alloc_instance` use `libc::calloc`.
-    unsafe { libc::free(obj.cast()) };
 }
 
 extern "C" fn nsobject_conforms_to_protocol(_obj: Id, _cmd: Sel, _proto: *mut c_void) -> bool {
@@ -785,16 +787,17 @@ pub extern "C" fn object_get_class(obj: Id) -> *mut ObjcClass {
 
 #[allow(clippy::not_unsafe_ptr_arg_deref)]
 pub extern "C" fn class_get_superclass(cls: *mut ObjcClass) -> *mut ObjcClass {
-    if cls.is_null() {
+    let addr = cls as usize;
+    if !(0x10000..0x0000_8000_0000_0000).contains(&addr) || (addr & 7) != 0 {
         return ptr::null_mut();
     }
     if let Ok(reg) = registry().read() {
-        if let Some(meta) = reg.classes.get(&(cls as usize)) {
+        if let Some(meta) = reg.classes.get(&addr) {
             return meta.superclass as *mut ObjcClass;
         }
     }
-    // SAFETY: `cls` is non-null.
-    unsafe { (*cls).superclass }
+    // Never dereference unregistered non-class pointers (e.g. arbitrary Swift memory).
+    ptr::null_mut()
 }
 
 pub extern "C" fn class_get_name(cls: *mut ObjcClass) -> *const c_char {
@@ -1005,6 +1008,30 @@ pub extern "C" fn class_add_method(
         return true;
     }
     false
+}
+
+/// Registers an externally allocated Swift/generic class metadata pointer so
+/// `class_get_superclass` and `objc_msgSendSuper2` walk its real superclass chain
+/// without dereferencing arbitrary unregistered memory.
+pub fn register_external_class_superclass(
+    cls: usize,
+    name: &str,
+    superclass: usize,
+    instance_size: usize,
+) {
+    if !(0x10000..0x0000_8000_0000_0000).contains(&cls) || (cls & 7) != 0 {
+        return;
+    }
+    if let Ok(mut reg) = registry().write() {
+        reg.classes.entry(cls).or_insert_with(|| ClassMeta {
+            name: name.to_string(),
+            instance_size,
+            methods: HashMap::new(),
+            superclass,
+            metaclass: 0,
+            image_path: None,
+        });
+    }
 }
 
 /// Returns `true` if `cls` is a registered Objective-C class or metaclass.

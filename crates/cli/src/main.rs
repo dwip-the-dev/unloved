@@ -17,6 +17,12 @@ use unloved_macho::{parse_file, MachFile};
 use unloved_runtime::run_executable;
 
 use crate::bundle::{inspect_app_bundle, AppBundleInfo};
+
+// Guest Mach-O code writes heap fields using its own metadata layout. jemalloc
+// keeps allocation metadata out-of-band, so those writes cannot corrupt glibc
+// inline chunk headers and bring down the whole runtime.
+#[global_allocator]
+static ALLOC: tikv_jemallocator::Jemalloc = tikv_jemallocator::Jemalloc;
 use crate::printer::{print_bundle_header, print_dependencies, print_mach_file, InspectOptions};
 
 #[derive(Debug, Parser)]

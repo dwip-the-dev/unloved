@@ -120,44 +120,244 @@ pub extern "C" fn swift_array_init_with_copy(
     }
 }
 
+/// Real `swift_allocateGenericClassMetadata(description, args, pattern)`.
+///
+/// Allocates `(negativeSizeInWords + positiveSizeInWords) * 8` zeroed bytes
+/// around the metadata address point so negative headers (`destructor`, `VWT`)
+/// and positive slots (vtable, field offsets, generic arguments) never overlap
+/// or smash neighboring heap chunks.
 pub extern "C" fn swift_allocate_generic_class_metadata(
-    _description: *const c_void,
-    _args: *const *const c_void,
+    description: *const c_void,
+    args: *const *const c_void,
     _pattern: *const c_void,
 ) -> *mut c_void {
-    let md = Box::leak(Box::new(crate::abi::FullTypeMetadata {
-        vwt: &raw const VWT_BI64,
-        kind: METADATA_KIND_CLASS,
-        descriptor: _description,
-        extra0: 0,
-        extra1: 0,
-        tail: crate::abi::SAFE_MD_TAIL,
-    }));
-    md.metadata_ptr().cast_mut()
+    let (mut neg_words, mut pos_words, mut generic_arg_word) = (4usize, 48usize, 10usize);
+    let mut num_params = 2usize;
+    let desc_addr = description as usize;
+    if desc_addr >= 0x10000 && (desc_addr & 3) == 0 {
+        let n = unsafe { ptr::read_unaligned((desc_addr + 0x18) as *const u32) } as usize;
+        let p = unsafe { ptr::read_unaligned((desc_addr + 0x1c) as *const u32) } as usize;
+        let fov = unsafe { ptr::read_unaligned((desc_addr + 0x28) as *const u32) } as usize;
+        let np = unsafe { ptr::read_unaligned((desc_addr + 0x38) as *const u16) } as usize;
+        if (1..=64).contains(&n) {
+            neg_words = n.max(3);
+        }
+        if (8..=1024).contains(&p) {
+            pos_words = p.max(32);
+        }
+        if (1..=4).contains(&np) {
+            num_params = np;
+        }
+        if fov > num_params && fov < pos_words {
+            generic_arg_word = fov - num_params;
+        }
+    }
+    let total = neg_words + pos_words;
+    let buf = Box::leak(vec![0usize; total].into_boxed_slice()).as_mut_ptr();
+    unsafe {
+        let md = buf.add(neg_words);
+        *md.sub(1) = (&raw const crate::abi::VWT_NATIVE_OBJECT) as usize;
+        *md = METADATA_KIND_CLASS;
+        *md.add(6) = 0x0000_0007_0000_0040; // default InstanceSize=64, AlignMask=7
+        *md.add(7) = 0x0000_0010_0000_00a0; // default ClassSize=0xa0, AddressPoint=0x10
+        *md.add(8) = desc_addr;
+        // Resolve and attach `SuperclassType` from `ClassDescriptor + 0x14` so
+        // `objc_msgSendSuper2` on generic Swift subclasses (e.g. `FloatingPanel<Content>`)
+        // walks the real Objective-C superclass chain (`NSPanel -> NSWindow`).
+        if desc_addr >= 0x10000 && (desc_addr & 3) == 0 {
+            let super_field = desc_addr + 0x14;
+            let super_rel = ptr::read_unaligned(super_field as *const i32);
+            if super_rel != 0 {
+                let super_va = super_field.wrapping_add(super_rel as isize as usize);
+                if super_va >= 0x10000 {
+                    let super_bytes = std::slice::from_raw_parts(super_va as *const u8, 128);
+                    let len = super_bytes
+                        .iter()
+                        .position(|&b| b == 0)
+                        .unwrap_or(super_bytes.len());
+                    let sbytes = &super_bytes[..len];
+                    let super_cls = crate::symbolic::resolve_objc_mangled_class(sbytes)
+                        .or_else(|| {
+                            crate::symbolic::resolve_symbolic_type_name(sbytes).map(|p| p as usize)
+                        })
+                        .unwrap_or(0);
+                    if super_cls >= 0x10000 {
+                        *md.add(1) = super_cls;
+                        let name_field = desc_addr + 0x08;
+                        let name_rel = ptr::read_unaligned(name_field as *const i32);
+                        let name_str = if name_rel != 0 {
+                            let name_va = name_field.wrapping_add(name_rel as isize as usize);
+                            std::ffi::CStr::from_ptr(name_va as *const std::ffi::c_char)
+                                .to_string_lossy()
+                                .into_owned()
+                        } else {
+                            "SwiftGenericClass".to_string()
+                        };
+                        unloved_objc::register_external_class_superclass(
+                            md as usize,
+                            &name_str,
+                            super_cls,
+                            64,
+                        );
+                    }
+                }
+            }
+        }
+        // Copy generic arguments to the exact ABI slot (`fieldOffsetVectorOffset - numParams`)
+        // as well as `+0x50`/`+0x70` fallbacks when within allocation bounds.
+        if !args.is_null() {
+            for i in 0..num_params {
+                let arg = *args.add(i) as usize;
+                if arg >= 0x10000 && generic_arg_word + i < pos_words {
+                    *md.add(generic_arg_word + i) = arg;
+                }
+            }
+            let a0 = *args as usize;
+            if a0 >= 0x10000 && *md.add(10) == 0 && pos_words > 10 {
+                *md.add(10) = a0; // +0x50
+            }
+        }
+        md.cast::<c_void>()
+    }
 }
 
+/// Real `swift_allocateGenericValueMetadata(description, args, pattern, extraDataSize)`.
 pub extern "C" fn swift_allocate_generic_value_metadata(
     description: *const c_void,
-    _args: *const *const c_void,
+    args: *const *const c_void,
     _pattern: *const c_void,
     extra_data_size: usize,
 ) -> *mut c_void {
-    let _ = extra_data_size;
-    let md = Box::leak(Box::new(crate::abi::FullTypeMetadata {
-        vwt: &raw const VWT_BI64,
-        kind: METADATA_KIND_STRUCT,
-        descriptor: description,
-        extra0: 0,
-        extra1: 0,
-        tail: crate::abi::SAFE_MD_TAIL,
-    }));
-    md.metadata_ptr().cast_mut()
+    let neg_words = 2usize;
+    let extra_words = extra_data_size.min(4096).div_ceil(8);
+    let pos_words = (32 + extra_words).max(32);
+    let total = neg_words + pos_words;
+    let buf = Box::leak(vec![0usize; total].into_boxed_slice()).as_mut_ptr();
+    let desc_addr = description as usize;
+    let kind = if desc_addr >= 0x10000 && (desc_addr & 3) == 0 {
+        let flags = unsafe { ptr::read_unaligned(desc_addr as *const u32) };
+        if (flags & 0x1F) == 18 {
+            crate::abi::METADATA_KIND_ENUM
+        } else {
+            METADATA_KIND_STRUCT
+        }
+    } else {
+        METADATA_KIND_STRUCT
+    };
+    unsafe {
+        let md = buf.add(neg_words);
+        *md.sub(1) = (&raw const VWT_BI64) as usize;
+        *md = kind;
+        *md.add(1) = desc_addr;
+        if !args.is_null() {
+            let a0 = *args as usize;
+            let a1 = *args.add(1) as usize;
+            if a0 >= 0x10000 {
+                *md.add(2) = a0; // +0x10
+            }
+            if a1 >= 0x10000 {
+                *md.add(3) = a1; // +0x18
+            }
+        }
+        md.cast::<c_void>()
+    }
 }
 
+fn resolve_rel_ptr(field_addr: usize) -> usize {
+    if field_addr < 0x10000 || (field_addr & 3) != 0 {
+        return 0;
+    }
+    // SAFETY: Caller verified `field_addr` lies inside a loaded Swift descriptor.
+    let rel = unsafe { ptr::read_unaligned(field_addr as *const i32) };
+    if rel == 0 {
+        return 0;
+    }
+    field_addr.wrapping_add(rel as isize as usize)
+}
+
+fn singleton_in_progress() -> &'static std::sync::Mutex<std::collections::HashSet<usize>> {
+    static SET: std::sync::OnceLock<std::sync::Mutex<std::collections::HashSet<usize>>> =
+        std::sync::OnceLock::new();
+    SET.get_or_init(|| std::sync::Mutex::new(std::collections::HashSet::new()))
+}
+
+/// Real `swift_getSingletonMetadata(MetadataRequest, const TypeContextDescriptor*)`.
+///
+/// Follows the descriptor's `SingletonMetadataInitialization` record
+/// (`InitializationCache`, `IncompleteMetadata`, `CompletionFunction`), runs
+/// the completion function once to compute real field offsets / `InstanceSize`,
+/// and caches the completed metadata pointer in `*InitializationCache`.
 pub extern "C" fn swift_get_singleton_metadata(
     _request: usize,
     description: *const c_void,
 ) -> MetadataResponse {
+    let desc_addr = description as usize;
+    if desc_addr >= 0x10000 && (desc_addr & 3) == 0 {
+        let flags = unsafe { ptr::read_unaligned(desc_addr as *const u32) };
+        let kind = flags & 0x1F;
+        // MetadataInitializationMask (bits 16..18): 1 = SingletonMetadataInitialization
+        let init_kind = (flags >> 16) & 0x3;
+        if init_kind == 1 {
+            // ClassDescriptor has extra class header fields -> SingletonInit at +0x2c
+            // Struct/EnumDescriptor -> SingletonInit at +0x1c
+            let init_off = match kind {
+                16 => {
+                    // Check HasResilientSuperclass? In Swift 5/6 flags, bit 16..18 is init_kind;
+                    // standard non-resilient class singleton init is at +0x2c.
+                    0x2c
+                }
+                17 | 18 => 0x1c,
+                _ => 0,
+            };
+            if init_off != 0 {
+                let cache_addr = resolve_rel_ptr(desc_addr + init_off);
+                let incomplete_addr = resolve_rel_ptr(desc_addr + init_off + 4);
+                let completion_addr = resolve_rel_ptr(desc_addr + init_off + 8);
+                if cache_addr >= 0x10000 && incomplete_addr >= 0x10000 {
+                    let cached = unsafe { *(cache_addr as *const *const c_void) };
+                    if !cached.is_null() {
+                        return MetadataResponse {
+                            value: cached,
+                            state: 0,
+                        };
+                    }
+                    let incomplete_ptr = incomplete_addr as *mut c_void;
+                    let entered = singleton_in_progress()
+                        .lock()
+                        .map(|mut s| s.insert(desc_addr))
+                        .unwrap_or(false);
+                    if entered {
+                        if completion_addr >= 0x10000 {
+                            type CompletionFn = extern "C" fn(
+                                *mut c_void,
+                                *mut c_void,
+                                *const c_void,
+                            )
+                                -> MetadataResponse;
+                            let mut ctx = [0usize; 4];
+                            let f: CompletionFn = unsafe {
+                                std::mem::transmute::<usize, CompletionFn>(completion_addr)
+                            };
+                            let _dep = f(incomplete_ptr, ctx.as_mut_ptr().cast(), ptr::null());
+                        }
+                        unsafe { *(cache_addr as *mut *const c_void) = incomplete_ptr };
+                        if let Ok(mut s) = singleton_in_progress().lock() {
+                            s.remove(&desc_addr);
+                        }
+                        return MetadataResponse {
+                            value: incomplete_ptr,
+                            state: 0,
+                        };
+                    }
+                    return MetadataResponse {
+                        value: incomplete_ptr,
+                        state: 0,
+                    };
+                }
+            }
+        }
+    }
+
     let md = Box::leak(Box::new(crate::abi::FullTypeMetadata {
         vwt: &raw const VWT_BI64,
         kind: METADATA_KIND_STRUCT,
@@ -174,12 +374,12 @@ pub extern "C" fn swift_get_singleton_metadata(
 
 pub extern "C" fn swift_get_type_by_mangled_name_in_context_in_md_state(
     _state: usize,
-    _name: *const c_char,
-    _len: usize,
-    _ctx: *const c_void,
-    _args: *const *const c_void,
+    name: *const c_char,
+    len: usize,
+    ctx: *const c_void,
+    args: *const *const c_void,
 ) -> *const c_void {
-    MD_INT.metadata_ptr()
+    crate::abi::swift_get_type_by_mangled_name_in_context(name, len, ctx, args)
 }
 
 pub extern "C" fn swift_dynamic_cast_class(

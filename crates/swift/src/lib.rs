@@ -3,9 +3,14 @@
 //! `libswiftDarwin.dylib`, `libswiftCoreGraphics.dylib`, `Combine`, `SwiftUI`).
 
 pub mod abi;
+pub mod appkit_dispatch;
+pub mod concurrency;
+pub mod core_extra;
+pub mod foundation_extra;
 pub mod network_and_ui;
 pub mod overlays;
 pub mod stdlib_extra;
+pub mod symbolic;
 
 use std::sync::Once;
 
@@ -143,7 +148,11 @@ pub fn resolve_swift_symbol(symbol: &str) -> Option<usize> {
         _ => {
             return resolve_overlay_symbol(normalized)
                 .or_else(|| stdlib_extra::resolve_extra_symbol(normalized))
-                .or_else(|| network_and_ui::resolve_network_and_ui_symbol(normalized));
+                .or_else(|| network_and_ui::resolve_network_and_ui_symbol(normalized))
+                .or_else(|| appkit_dispatch::resolve_appkit_dispatch_symbol(normalized))
+                .or_else(|| foundation_extra::resolve_foundation_extra_symbol(normalized))
+                .or_else(|| core_extra::resolve_core_extra_symbol(normalized))
+                .or_else(|| concurrency::resolve_concurrency_symbol(normalized));
         }
     };
     Some(addr)

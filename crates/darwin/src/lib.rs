@@ -10,6 +10,7 @@ pub mod dyld;
 pub mod errno;
 pub mod fs;
 pub mod fsevents;
+pub mod hotkey;
 pub mod math;
 pub mod sync;
 pub mod sys;
@@ -173,6 +174,20 @@ pub fn resolve_libsystem_symbol(symbol_name: &str) -> Option<usize> {
         return Some(addr);
     }
 
+    let hotkey_addr: usize = match normalized {
+        "RegisterEventHotKey" => hotkey::RegisterEventHotKey as *const () as usize,
+        "UnregisterEventHotKey" => hotkey::UnregisterEventHotKey as *const () as usize,
+        "InstallEventHandler" => hotkey::InstallEventHandler as *const () as usize,
+        "RemoveEventHandler" => hotkey::RemoveEventHandler as *const () as usize,
+        "GetEventDispatcherTarget" => hotkey::GetEventDispatcherTarget as *const () as usize,
+        "GetApplicationEventTarget" => hotkey::GetApplicationEventTarget as *const () as usize,
+        "GetEventParameter" => hotkey::GetEventParameter as *const () as usize,
+        _ => 0,
+    };
+    if hotkey_addr != 0 {
+        return Some(hotkey_addr);
+    }
+
     let addr: usize = match normalized {
         // Process, runtime, TLS, dyld introspection
         "exit" => darwin_exit as *const () as usize,
@@ -215,6 +230,15 @@ pub fn resolve_libsystem_symbol(symbol_name: &str) -> Option<usize> {
         "CC_SHA256_Final" => crypto::cc_sha256_final as *const () as usize,
         "CCHmac" => crypto::cc_hmac as *const () as usize,
         "arc4random" => libc::rand as *const () as usize,
+        "arc4random_uniform" => darwin_arc4random_uniform as *const () as usize,
+        "localtime" => libc::localtime as *const () as usize,
+        "strftime" => libc::strftime as *const () as usize,
+        "__fpclassifyd" => darwin_fpclassifyd as *const () as usize,
+        "getxattr" => darwin_getxattr as *const () as usize,
+        "removexattr" => darwin_removexattr as *const () as usize,
+        "mkstemps" => libc::mkstemps as *const () as usize,
+        "statfs" | "statfs$INODE64" => darwin_statfs as *const () as usize,
+        "pthread_main_np" => darwin_pthread_main_np as *const () as usize,
 
         // Darwin CType / RuneLocale
         "_DefaultRuneLocale" => (&raw const ctype::DARWIN_DEFAULT_RUNE_LOCALE) as usize,
@@ -527,6 +551,80 @@ pub unsafe extern "C" fn darwin_getentropy(buf: *mut c_void, len: usize) -> c_in
 
 pub extern "C" fn darwin_getpagesize() -> c_int {
     unsafe { libc::sysconf(libc::_SC_PAGESIZE) as c_int }
+}
+
+pub extern "C" fn darwin_arc4random_uniform(upper_bound: u32) -> u32 {
+    if upper_bound < 2 {
+        return 0;
+    }
+    let mut val = 0u32;
+    // SAFETY: `val` is a valid stack `u32` of size `size_of::<u32>()`.
+    unsafe { crypto::cc_random_generate_bytes((&raw mut val).cast(), std::mem::size_of::<u32>()) };
+    val % upper_bound
+}
+
+pub extern "C" fn darwin_fpclassifyd(x: f64) -> c_int {
+    // Darwin FP_* constants: NAN=1, INFINITE=2, ZERO=3, NORMAL=4, SUBNORMAL=5.
+    match x.classify() {
+        std::num::FpCategory::Nan => 1,
+        std::num::FpCategory::Infinite => 2,
+        std::num::FpCategory::Zero => 3,
+        std::num::FpCategory::Normal => 4,
+        std::num::FpCategory::Subnormal => 5,
+    }
+}
+
+pub extern "C" fn darwin_pthread_main_np() -> c_int {
+    // SAFETY: Linux getpid() == gettid() uniquely identifies the main thread.
+    unsafe {
+        if libc::syscall(libc::SYS_gettid) == i64::from(libc::getpid()) {
+            1
+        } else {
+            0
+        }
+    }
+}
+
+/// # Safety
+/// Forwards to Linux `getxattr` (ignoring macOS `position` and `options`).
+pub unsafe extern "C" fn darwin_getxattr(
+    path: *const libc::c_char,
+    name: *const libc::c_char,
+    value: *mut c_void,
+    size: usize,
+    _position: u32,
+    _options: c_int,
+) -> isize {
+    let rc = unsafe { libc::getxattr(path, name, value, size) };
+    if rc < 0 {
+        crate::errno::sync_darwin_errno_from_host();
+    }
+    rc
+}
+
+/// # Safety
+/// Forwards to Linux `removexattr` (ignoring macOS `options`).
+pub unsafe extern "C" fn darwin_removexattr(
+    path: *const libc::c_char,
+    name: *const libc::c_char,
+    _options: c_int,
+) -> c_int {
+    let rc = unsafe { libc::removexattr(path, name) };
+    if rc < 0 {
+        crate::errno::sync_darwin_errno_from_host();
+    }
+    rc
+}
+
+pub extern "C" fn darwin_statfs(_path: *const libc::c_char, buf: *mut c_void) -> c_int {
+    if buf.is_null() {
+        set_darwin_errno(libc::EFAULT);
+        return -1;
+    }
+    // Zero-fill 2168-byte Darwin `struct statfs` (`$INODE64`); report unsupported if caller inspects fields.
+    unsafe { std::ptr::write_bytes(buf.cast::<u8>(), 0, 2168) };
+    set_darwin_errno(libc::ENOSYS);
+    -1
 }
 
 pub extern "C" fn darwin_os_object_release(_obj: *mut c_void) -> *mut c_void {

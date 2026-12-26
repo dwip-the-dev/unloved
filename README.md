@@ -4,7 +4,7 @@
 
 > *Built for Linux. Designed for compatibility. Made for the applications that were never meant to run here.*
 
-If [Darling](https://github.com/darlinghq/darling) is the polite, decade-long committee meeting trying to run `ls` inside a chroot with a fake XNU kernel module, **Unloved** is the sleep-deprived cousin who skipped the philosophy seminar, wrote a 24-crate Rust compatibility runtime, booted an unmodified macOS **Flutter + Swift + Metal + AppKit** desktop app on Wayland, picked a real file with `kdialog`, and sent it over HTTPS mTLS to an Android phone in **67 milliseconds**.
+If [Darling](https://github.com/darlinghq/darling) is the polite, decade-long committee meeting trying to run `ls` inside a chroot with a fake XNU kernel module, **Unloved** is the sleep-deprived cousin who skipped the philosophy seminar, wrote a 27-crate Rust compatibility runtime, booted an unmodified macOS **Flutter + Swift + Metal + AppKit** desktop app on Wayland, picked a real file with `kdialog`, and sent it over HTTPS mTLS to an Android phone in **67 milliseconds**.
 
 *(No hate to Darling — honestly, huge respect to anyone brave enough to stare into the abyss of Apple's ABI for ten years. We just really didn't want to compile a 40-gigabyte sysroot or build a kernel module just to see a button turn teal.)*
 
@@ -33,7 +33,7 @@ Verified on Linux `x86_64` (Wayland, Intel HD Graphics 510 / Vulkan via `wgpu`):
 
 Unloved is **not** a macOS virtual machine and **not** a complete copy of macOS. There is no Darwin kernel module, no stolen Apple SDK, and no QEMU hiding behind a curtain.
 
-Instead, Unloved is a **modular user-space HLE (High-Level Emulation) compatibility runtime** organized as a 24-crate Cargo workspace:
+Instead, Unloved is a **modular user-space HLE (High-Level Emulation) compatibility runtime** organized as a 27-crate Cargo workspace:
 
 1. **DMG, Mach-O Parsing & Loading (`dmg`, `macho`, `loader`, `linker`)**
    - Pure-Rust UDIF (`.dmg`) reader (`koly` trailer, XML `blkx` plist, `mish` block runs with `raw`/`zero`/`ignore`/`zlib`) and read-only HFS+/HFSX extractor (extents overflow B-tree, catalog B-tree, symlinks, POSIX exec bits, safe path checks, and XDG extraction cache — zero `7z`, zero `mount`, zero root).
@@ -47,7 +47,9 @@ Instead, Unloved is a **modular user-space HLE (High-Level Emulation) compatibil
 3. **Objective-C & Swift ABI (`objc`, `swift`, `corefoundation`, `foundation`)**
    - Real Objective-C runtime with class/metaclass registration, selector interning, x86_64 assembly trampolines for `objc_msgSend` / `objc_msgSendSuper2` / `objc_msgSend_stret`, weak refs, and associated objects.
    - Swift 5/6 runtime ABI support: metadata/value witness tables, ARC (`swift_retain`/`swift_release`), `String`/`Array`/`Dictionary`/`URL` bridging, `_SwiftValue` heap-boxing for non-inline structs, `swift_dynamicCast`, and `swiftcc` x86_64 thunks (indirect `rax` returns and `r13` `self`).
-   - CoreFoundation & Foundation subsets (`CFString`, `CFArray`, `CFDictionary`, `CFURL`, `CFRunLoop`, `NSBundle`, `NSFileManager`, `NSProcessInfo`, `NSURL`, `NSSearchPathForDirectoriesInDomains`, etc.).
+   - CoreFoundation & Foundation subsets (`CFString`, `CFArray`, `CFDictionary`, `CFURL`, `CFRunLoop`, `NSTimer` backed by `CFRunLoopTimer`, `NSBundle`, `NSFileManager`, `NSProcessInfo`, `NSURL`, `NSSearchPathForDirectoriesInDomains`, etc.).
+   - SwiftUI, SwiftData & AppIntents foundations (`swiftui`, `swiftdata`, `appintents`): `State`/`Binding`/`FocusState`/`EnvironmentValues`, `ViewNode` builders & `ab_glyph` renderer, general `__swift5_proto` `SwiftUI.View` discovery & `swiftcc` `View.body` evaluator, `ModelContainer`/`ModelContext` CRUD with JSON persistence, and Wayland-synced `NSPasteboard` (`wl-paste`/`wl-copy`).
+   - Carbon global hotkey registry (`RegisterEventHotKey`, `InstallEventHandler`, etc.) wired into `winit` keyboard events.
 
 4. **Graphics, Text, Metal & Desktop Integration (`coregraphics`, `coretext`, `metal`, `appkit`, `graphics`, `window`)**
    - **Metal (`unloved-metal`)**: CPU-backed object model implementing command buffers, render/blit encoders, MSL uniform/struct layout decoding, Skia shadow LUT evaluation, glyph-atlas buffer-to-texture blits, and `IOSurface` presentation.
@@ -72,20 +74,23 @@ crates/
 ├── syscall/         Syscall interface layer
 ├── mach/            Mach ports, VM, and task abstractions
 ├── objc/            Objective-C runtime + x86_64 msgSend asm trampolines
-├── swift/           Swift ABI, ARC, metadata, bridging & swiftcc thunks
+├── swift/           Swift ABI, ARC, metadata, symbolic generic resolver, bridging & swiftcc thunks
+├── swiftdata/       SwiftData ModelContainer/ModelContext CRUD & JSON persistence
+├── swiftui/         SwiftUI ViewNode builders, ab_glyph renderer, State/Binding/Env & View.body evaluator
 ├── corefoundation/  CF types, CFRunLoop, CFURL, CFBundle
 ├── foundation/      NSString/NSArray/NSDictionary/NSURL/NSFileManager/NSProcessInfo
 ├── coregraphics/    Geometry, color spaces, bitmap contexts
 ├── coretext/        SFNT/font metrics & fallback lookup
+├── appintents/      AppIntents.framework HLE layer
 ├── metal/           Metal object model, encoders, MSL decoder & rasterizer
-├── appkit/          NIBArchive, NSApplication/NSWindow/NSView/NSEvent, kdialog panels
+├── appkit/          NIBArchive, NSApplication/NSWindow/NSPanel/NSView/NSEvent, HostingViewAdapter, Wayland NSPasteboard, kdialog panels
 ├── security/        Security.framework & TLS/crypto glue
 ├── networking/      Network.framework & host interface helpers
 ├── graphics/        Shared framebuffer & vsync clock
 ├── window/          winit + wgpu / softbuffer Linux window backend
 ├── configuration/   Runtime config
 ├── diagnostics/     Structured logging & reporting
-└── cli/             `unloved` command-line tool
+└── cli/             `unloved` command-line tool (jemalloc global allocator)
 ```
 
 ---
@@ -140,13 +145,15 @@ cargo test --workspace
 
 ---
 
-## v0.1 Compatibility Matrix
+## v0.3 Compatibility Matrix
 
 | Target | Arch | Status | Notes |
 | --- | --- | --- | --- |
 | **LocalSend.app** (Flutter) | `x86_64` | **Functional** | UI, Light/Dark mode, scrolling, discovery, `kdialog` picker, PC ↔ Phone HTTPS transfers verified |
+| **LocalSend-1.19.1.dmg** | `x86_64` | **Functional** | Runs directly from pure-Rust UDIF+zlib+HFS+ extractor (`v0.2`) |
+| **Maccy 2.8.0** (SwiftUI + SwiftData) | `x86_64` | **Partially working** | 2,579/2,579 symbols resolved; discovers all 66 `SwiftUI.View` types; runs `FloatingPanelRootView.body -> ContentView.body` live; opens `450x800` `'Maccy'` window with live Wayland clipboard sync, filtering & copy-back (`AttributeGraph` lowering for remaining 64 views WIP) |
 | **Hello World Mach-O** | `x86_64` | **Functional** | Executes and exits cleanly |
-| **General macOS apps** | `x86_64` | Experimental | HLE surface is currently built out around what LocalSend & FlutterMacOS exercise |
+| **General macOS apps** | `x86_64` | Experimental | HLE surface grows with each real target app |
 | **ARM64 / Apple Silicon slices** | `arm64` | Inspection only | Execution not yet implemented |
 
 ---

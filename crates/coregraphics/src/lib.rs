@@ -659,6 +659,17 @@ pub fn resolve_coregraphics_symbol(symbol_name: &str) -> Option<usize> {
         "CGColorCreate" => cg_color_create as *const () as usize,
         "CGColorCreateGenericRGB" => cg_color_create_generic_rgb as *const () as usize,
         "CGColorRelease" => cg_color_release as *const () as usize,
+        "CGColorGetColorSpace" => cg_color_get_color_space as *const () as usize,
+        "CGColorSpaceCopyName" => cg_color_space_copy_name as *const () as usize,
+        "CGEventCreateKeyboardEvent" => cg_event_noop_null as *const () as usize,
+        "CGEventPost" => cg_event_noop_void as *const () as usize,
+        "CGEventSetFlags" => cg_event_noop_void as *const () as usize,
+        "CGEventSourceCreate" => cg_event_noop_null as *const () as usize,
+        "CGEventSourceSecondsSinceLastEventType" => cg_event_zero_f64 as *const () as usize,
+        "CGEventSourceSetLocalEventsFilterDuringSuppressionState" => {
+            cg_event_noop_void as *const () as usize
+        }
+        "CGWindowListCopyWindowInfo" => cg_window_list_copy_info as *const () as usize,
         "CGContextSetFillColorWithColor" => {
             cg_context_set_fill_color_with_color as *const () as usize
         }
@@ -689,6 +700,28 @@ pub fn resolve_coregraphics_symbol(symbol_name: &str) -> Option<usize> {
         _ => return None,
     };
     Some(addr)
+}
+
+extern "C" fn cg_color_get_color_space(_color: *const c_void) -> *const c_void {
+    cg_color_space_create_device_rgb()
+}
+
+extern "C" fn cg_color_space_copy_name(_space: *const c_void) -> *const c_void {
+    unloved_corefoundation::cfstring_from_str("kCGColorSpaceSRGB")
+}
+
+extern "C" fn cg_event_noop_null() -> *const c_void {
+    ptr::null()
+}
+
+extern "C" fn cg_event_noop_void() {}
+
+extern "C" fn cg_event_zero_f64() -> f64 {
+    0.0
+}
+
+extern "C" fn cg_window_list_copy_info(_options: u32, _relative_to: u32) -> *const c_void {
+    unsafe { unloved_corefoundation::cf_array_create(ptr::null(), ptr::null(), 0, ptr::null()) }
 }
 
 #[cfg(test)]

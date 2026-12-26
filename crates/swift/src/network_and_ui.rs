@@ -756,7 +756,10 @@ pub(crate) fn alloc_set_storage(min_cap: usize, element_md: *const c_void) -> *m
         scale += 1;
     }
     let bucket_count = 1usize << scale;
-    let elem_stride = if (element_md as usize) >= 0x0000_0001_0000_0000 {
+    let elem_md_addr = element_md as usize;
+    let elem_stride = if (0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&elem_md_addr)
+        && (elem_md_addr & 7) == 0
+    {
         let vwt_ptr = unsafe { *element_md.cast::<usize>().offset(-1) };
         if (0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&vwt_ptr) && (vwt_ptr & 7) == 0 {
             let stride = unsafe { *(vwt_ptr as *const usize).add(9) }; // ValueWitnessTable::stride
@@ -796,7 +799,7 @@ extern "C" fn swift_set_init_min_capacity(
     alloc_set_storage(min_cap, element_md)
 }
 
-extern "C" fn swift_set_storage_resize(
+extern "C" fn swift_set_storage_resize_impl(
     original: *const c_void,
     capacity: usize,
     _move_elems: bool,
@@ -811,7 +814,17 @@ extern "C" fn swift_set_storage_resize(
     alloc_set_storage(target, element_md)
 }
 
-extern "C" fn swift_set_storage_copy(
+/// Swift `swiftcc` passes static generic metatype (`Element` metadata) in `r13`.
+#[unsafe(naked)]
+extern "C" fn swift_set_storage_resize() {
+    std::arch::naked_asm!(
+        "mov rcx, r13",
+        "jmp {impl_fn}",
+        impl_fn = sym swift_set_storage_resize_impl,
+    );
+}
+
+extern "C" fn swift_set_storage_copy_impl(
     original: *const c_void,
     element_md: *const c_void,
 ) -> *mut c_void {
@@ -821,6 +834,16 @@ extern "C" fn swift_set_storage_copy(
         0
     };
     alloc_set_storage(orig_cap.max(4), element_md)
+}
+
+/// Swift `swiftcc` passes static generic metatype (`Element` metadata) in `r13`.
+#[unsafe(naked)]
+extern "C" fn swift_set_storage_copy() {
+    std::arch::naked_asm!(
+        "mov rsi, r13",
+        "jmp {impl_fn}",
+        impl_fn = sym swift_set_storage_copy_impl,
+    );
 }
 
 pub(crate) fn alloc_dict_storage(min_cap: usize) -> *mut c_void {
@@ -884,6 +907,28 @@ extern "C" fn swift_nslog(a: u64, b: u64, _args: *const c_void) {
         object: b,
     });
     tracing::info!("[NSLog] {msg}");
+}
+
+core::arch::global_asm!(
+    ".global unloved_swift_throw_unsupported",
+    "unloved_swift_throw_unsupported:",
+    "  sub rsp, 8",
+    "  call unloved_swift_make_unsupported_error",
+    "  mov r12, rax",
+    "  xor eax, eax",
+    "  xor edx, edx",
+    "  add rsp, 8",
+    "  ret",
+);
+
+extern "C" {
+    fn unloved_swift_throw_unsupported();
+}
+
+#[no_mangle]
+extern "C" fn unloved_swift_make_unsupported_error() -> *mut c_void {
+    let md = crate::resolve_swift_symbol("_$sSiN").unwrap_or(0) as *const c_void;
+    swift_alloc_object(md, 32, 7)
 }
 
 #[must_use]
@@ -1066,8 +1111,10 @@ pub fn resolve_network_and_ui_symbol(normalized: &str) -> Option<usize> {
             crate::stdlib_extra::swift_bridge_to_objc_passthrough as *const () as usize
         }
         "$s10Foundation11JSONDecoderC6decode_4fromxxm_AA4DataVtKSeRzlFTj"
-        | "$s10Foundation11JSONEncoderC6encodeyAA4DataVxKSERzlFTj"
-        | "$s10Foundation12NotificationV36_unconditionallyBridgeFromObjectiveCyACSo14NSNotificationCSgFZ"
+        | "$s10Foundation11JSONEncoderC6encodeyAA4DataVxKSERzlFTj" => {
+            unloved_swift_throw_unsupported as *const () as usize
+        }
+        "$s10Foundation12NotificationV36_unconditionallyBridgeFromObjectiveCyACSo14NSNotificationCSgFZ"
         | "$s10Foundation15AffineTransformV19_bridgeToObjectiveCSo08NSAffineC0CyF"
         | "$s10Foundation15AffineTransformV6rotate9byRadiansy12CoreGraphics7CGFloatV_tF"
         | "$s10Foundation15AffineTransformV9translate1x1yy12CoreGraphics7CGFloatV_AItF"
@@ -1161,9 +1208,27 @@ pub fn resolve_network_and_ui_symbol(normalized: &str) -> Option<usize> {
         | "$s2os6LoggerV9logObjectSo03OS_a1_C0Cvg"
         | "$s2os6LoggerV9subsystem8categoryACSS_SStcfC"
         | "$sSo17OS_dispatch_groupC8DispatchE6notify3qos5flags5queue7executeyAC0D3QoSV_AC0D13WorkItemFlagsVSo0a1_b1_H0CyyXBtF"
-        | "$sSo17OS_dispatch_queueC8DispatchE5label3qos10attributes20autoreleaseFrequency6targetABSS_AC0D3QoSVAbCE10AttributesVAbCE011AutoreleaseI0OABSgtcfC" => {
+        | "$sSo17OS_dispatch_queueC8DispatchE5label3qos10attributes20autoreleaseFrequency6targetABSS_AC0D3QoSVAbCE10AttributesVAbCE011AutoreleaseI0OABSgtcfC"
+        | "$s2os0A4_log_3dso0B0__ySo0a1_B7_type_ta_SVSo03OS_a1_B0Cs12StaticStringVs7CVarArg_pdtF"
+        | "$s2os6LoggerVyACSo03OS_A4_logCcfC"
+        | "$sSo13os_log_type_ta0A0E5debugABvgZ"
+        | "$sSo13os_log_type_ta0A0E5faultABvgZ"
+        | "$sSo9OS_os_logC0B0E7defaultABvgZ"
+        | "$s22UniformTypeIdentifiers6UTTypeV10exportedAs12conformingToACSS_ACSgtcfC"
+        | "$s22UniformTypeIdentifiers6UTTypeV10identifierSSvg"
+        | "$s22UniformTypeIdentifiers6UTTypeV11applicationACvgZ"
+        | "$s7Combine12PublisherBoxCMo"
+        | "$s7Combine14AnyCancellableC5store2inyShyACGz_tF"
+        | "$s7Combine9PublisherPAAs5NeverO7FailureRtzrlE4sink12receiveValueAA14AnyCancellableCy6OutputQzc_tF"
+        | "$sSo10CGColorRefa12CoreGraphicsE10componentsSayAC7CGFloatVGSgvg"
+        | "$sSo8NSObjectC10ObjectiveCE13_rawHashValue4seedS2i_tF"
+        | "$sSo8NSObjectC10ObjectiveCE4hash4intoys6HasherVz_tF" => {
             stub_zero as *const () as usize
         }
+        "$s10ObjectiveC8SelectorV2eeoiySbAC_ACtFZ" => {
+            crate::overlays::swift_objc_nsobject_eq as *const () as usize
+        }
+        "$s6Darwin4openys5Int32VSPys4Int8VG_ADtF" => unloved_darwin::fs::darwin_open as *const () as usize,
 
         _ => return None,
     };

@@ -13,8 +13,9 @@
 | **Phase 6** | Linux GUI Integration | **Completed** | Wayland & X11 windowing via `winit` + `wgpu` (`softbuffer` fallback), `CVDisplayLink` cadence, `kdialog`/`zenity` file panels |
 | **Phase 7** | Flutter & Metal Compatibility | **Completed** | `FlutterMacOS.framework` embedder, `unloved-metal` CPU object model, MSL uniform/shadow/blit support, `CoreText` metrics |
 | **Phase 8** | LocalSend (v0.1) | **Completed** | Unmodified `LocalSend.app` renders Light/Dark UI, scrolls, picks files via `kdialog`, discovers LAN peers, and transfers files both ways over HTTPS mTLS |
-| **Phase 9** | Native `.dmg` Support (v0.2) | **In Progress** | Pure-Rust UDIF + zlib + HFS+/HFSX reader (`unloved-dmg`), caching, and direct `unloved run App.dmg` / `inspect` / `deps` / `compatibility` |
-| **Phase 10** | Broader App & Codec Support | Planned | APFS, LZFSE/bzip2/LZMA DMGs, binary plist (`bplist00`), broader AppKit/Auto Layout, `arm64` execution research |
+| **Phase 9** | Native `.dmg` Support (v0.2) | **Completed** | Pure-Rust UDIF + zlib + HFS+/HFSX reader (`unloved-dmg`), caching, and direct `unloved run App.dmg` / `inspect` / `deps` / `compatibility` |
+| **Phase 10** | SwiftUI, SwiftData & Maccy 2.8.0 (v0.3) | **In Progress** | `unloved-swiftui`, `unloved-swiftdata`, `unloved-appintents`, `NSTimer`, Carbon hotkeys, Wayland `NSPasteboard`, `__swift5_proto` `View.body` evaluator; Maccy 2.8.0 boots cleanly & runs live clipboard host view |
+| **Phase 11** | Full `AttributeGraph`, Codecs & ARM64 | Planned | Full SwiftUI `AttributeGraph` / `_makeView` lowering, APFS, LZFSE/bzip2/LZMA DMGs, binary plist (`bplist00`), `arm64` execution research |
 
 ## LocalSend Milestones (`v0.1` — Completed)
 
@@ -38,5 +39,16 @@
 - [x] **DMG-03**: Read-only HFS+/HFSX volume header, extents overflow B-tree, catalog B-tree, and safe `.app` extraction (preserving symlinks & POSIX exec bits)
 - [x] **DMG-04**: Persistent extraction cache under `$XDG_CACHE_HOME/unloved/dmg/` with completion marker
 - [x] **DMG-05**: CLI integration for `inspect`, `deps`, `compatibility`, and `run` with `--app` and `--no-cache`
-- [ ] **DMG-06**: Validate full interactive execution & release `v0.2`
+- [x] **DMG-06**: Validate full interactive execution & release `v0.2`
 - [ ] **DMG-07**: Future codecs & filesystems: `LZFSE`, `bzip2`, `ADC`, `LZMA`, and read-only `APFS`
+
+## v0.3 Milestones — SwiftUI, SwiftData & Maccy 2.8.0
+
+- [x] **SW-01**: Resolve all 2,579/2,579 `Maccy 2.8.0` symbols (0 missing) with standalone `unloved-swiftui`, `unloved-swiftdata`, and `unloved-appintents` crates
+- [x] **SW-02**: Fix `swiftcc` `r13` ABI handling across `SwiftData`, `_SetStorage`, `State`/`Binding`/`FocusState`, and generic Swift class `SuperclassType` (`FloatingPanel -> NSPanel -> NSWindow`)
+- [x] **SW-03**: Fix symbolic generic HLE metadata resolution so `NSHostingView<FloatingPanelRootView<ContentView>>` and all generic types retain real type arguments
+- [x] **SW-04**: Real `NSTimer` (`CFRunLoopTimer`), Carbon global hotkey registry (`winit`-wired), and Wayland `NSPasteboard` (`wl-paste` / `wl-copy`) bridge
+- [x] **SW-05**: General `HostingViewAdapter`, `ab_glyph` SwiftUI renderer, `ViewNode` builders, `__swift5_proto` discovery of all 66 `SwiftUI.View` types, and live `FloatingPanelRootView.body -> ContentView.body` execution
+- [x] **SW-06**: Interactive `450x800` `'Maccy'` window with live Wayland clipboard history, search filtering, and click-to-copy-back
+- [ ] **SW-07**: Lower remaining 64 opaque SwiftUI `AttributeGraph` views into native `ViewNode` trees
+- [ ] **SW-08**: Isolate and fix underlying glibc inline heap corruption (currently mitigated by `tikv-jemallocator`)

@@ -8,7 +8,8 @@
 | Objective-C test | `x86_64` | Functional | Compiled with `clang --target=x86_64-apple-macos13.0 -fobjc-arc -fblocks`; runs via `unloved run` |
 | Foundation test | `x86_64` | Functional | `NSString`, `@"..."` constant strings, `NSMutableArray`, `NSProcessInfo`, `NSLog`, `@autoreleasepool` |
 | **LocalSend.app** (Flutter) | `x86_64` | **Functional** | UI, Light/Dark mode, scrolling, LAN discovery, real `kdialog` file picker, bidirectional HTTPS mTLS transfers verified (PC → Phone 67 ms, Phone → PC multi-file 18 ms) |
-| **LocalSend-1.19.1.dmg** | `x86_64` | **Partially working** (v0.2 WIP) | Pure-Rust UDIF+zlib+HFS+ inspection & extraction verified; boots all 26 images, `MainMenu.nib`, Flutter VM, and opens window directly from `.dmg` |
+| **LocalSend-1.19.1.dmg** | `x86_64` | **Functional** | Pure-Rust UDIF+zlib+HFS+ inspection & extraction verified; boots all 26 images, `MainMenu.nib`, Flutter VM, and opens window directly from `.dmg` (`v0.2`) |
+| **Maccy 2.8.0** (SwiftUI + SwiftData) | `x86_64` | **Partially working** | 2,579/2,579 symbols resolved (0 missing); discovers all 66 `SwiftUI.View` types from `__swift5_proto`; executes `FloatingPanelRootView.body -> ContentView.body` live under `swiftcc`; opens `450x800` `'Maccy'` window with live Wayland clipboard sync, filtering, and click-to-copy-back (`AttributeGraph` lowering WIP) |
 | ARM64 / Apple Silicon apps | `arm64` | Inspection only | Mach-O inspection works; execution not yet implemented |
 
 Status definitions: `Not tested` | `Unsupported` | `Partially working` | `Launches` | `Functional` | `Fully tested`.
@@ -29,11 +30,12 @@ Status definitions: `Not tested` | `Unsupported` | `Partially working` | `Launch
 | Networking & Security | `unloved-networking`, `unloved-security` | **Implemented** | `sockaddr`/`addrinfo`/`setsockopt`, UDP/TCP sockets, `kqueue`/`kevent` (`epoll`), `CommonCrypto`, `Security.framework` |
 | Dynamic Linker | `unloved-linker` | **Implemented** | Multi-dylib `@rpath`/`@loader_path` loader, export trie, chained fixups, opcode binding, initializers, tagged guest `dlopen`/`dlsym` |
 | Objective-C | `unloved-objc` | **Implemented** | `objc_msgSend`/`Super2`/`stret` asm trampolines, class realization, relative method lists, ARC, weak refs, associated objects |
-| Swift Runtime | `unloved-swift` | **Implemented** | Metadata/VWTs, ARC, `String`/`Array`/`Dictionary`/`URL` bridging, `_SwiftValue` boxing, `swift_dynamicCast`, `swiftcc` x86_64 thunks |
-| CoreFoundation & Foundation | `unloved-corefoundation`, `unloved-foundation` | **Implemented** | Toll-free `CFString`/`NSString`, `CFArray`/`NSArray`, `CFDictionary`/`NSDictionary`, `CFData`/`NSData`, `CFNumber`/`NSNumber`, `CFURL`/`NSURL`, `CFBundle`/`NSBundle`, `CFRunLoop`/`NSRunLoop`, `NSFileManager`, `NSProcessInfo` |
+| Swift Runtime | `unloved-swift` | **Implemented** | Metadata/VWTs, ARC, `String`/`Array`/`Dictionary`/`URL` bridging, `_SwiftValue` boxing, `swift_dynamicCast`, symbolic generic resolution (`So<len><name>C`, `y...G`, HLE generics), `swiftcc` x86_64 thunks, concurrency/dispatch/Foundation extras |
+| SwiftUI, SwiftData & AppIntents | `unloved-swiftui`, `unloved-swiftdata`, `unloved-appintents` | **Partially implemented (v0.3)** | `ViewNode` IR & `ab_glyph` renderer, `State`/`Binding`/`FocusState`/`EnvironmentValues`, `ObservationRegistrar`, `__swift5_proto` `View` discovery & `View.body` evaluator, `ModelContainer`/`ModelContext` CRUD + JSON persistence, `AppIntents` HLE; full `AttributeGraph` lowering WIP |
+| CoreFoundation & Foundation | `unloved-corefoundation`, `unloved-foundation` | **Implemented** | Toll-free `CFString`/`NSString`, `CFArray`/`NSArray`, `CFDictionary`/`NSDictionary`, `CFData`/`NSData`, `CFNumber`/`NSNumber`, `CFURL`/`NSURL`, `CFBundle`/`NSBundle`, `CFRunLoop`/`NSRunLoop`, `NSTimer` (`CFRunLoopTimer`), `NSFileManager`, `NSProcessInfo` |
 | CoreGraphics & CoreText | `unloved-coregraphics`, `unloved-coretext` | **Implemented** | Geometry, bitmap contexts, SFNT font tables (`ttf-parser`), glyph rasterization (`ab_glyph`), fallback lookup |
 | Metal | `unloved-metal` | **Implemented** | CPU-backed object model, ordered render/blit encoders, MSL uniform/struct layouts, Skia shadow LUTs, glyph-atlas blits, `IOSurface` |
-| AppKit & Windowing | `unloved-appkit`, `unloved-graphics`, `unloved-window` | **Implemented** | `NIBArchive` loader, `NSApplication`/`NSWindow`/`NSView`/`CALayer`/`NSEvent`, `CVDisplayLink`, `FlutterRunLoop` bridge, `kdialog`/`zenity` `NSOpenPanel`/`NSSavePanel`, `winit` + `wgpu` (`softbuffer` fallback) |
+| AppKit & Windowing | `unloved-appkit`, `unloved-graphics`, `unloved-window` | **Implemented** | `NIBArchive` loader, `NSApplication`/`NSWindow`/`NSPanel`/`NSView`/`CALayer`/`NSEvent`, `HostingViewAdapter`, Wayland `NSPasteboard` (`wl-paste`/`wl-copy`), Carbon hotkeys (`winit`), `CVDisplayLink`, `FlutterRunLoop` bridge, `kdialog`/`zenity` `NSOpenPanel`/`NSSavePanel`, `winit` + `wgpu` (`softbuffer` fallback) |
 
 ## Known Limitations
 

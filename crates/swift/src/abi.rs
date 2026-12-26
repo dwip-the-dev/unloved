@@ -198,6 +198,7 @@ fn swift_state() -> &'static Mutex<SwiftRuntimeState> {
     STATE.get_or_init(|| {
         Mutex::new(SwiftRuntimeState {
             descriptors: HashMap::new(),
+            desc_names: HashMap::new(),
             witness_tables: HashMap::new(),
             generics: HashMap::new(),
             objc_wrappers: HashMap::new(),
@@ -209,6 +210,7 @@ fn swift_state() -> &'static Mutex<SwiftRuntimeState> {
 
 struct SwiftRuntimeState {
     descriptors: HashMap<String, usize>,
+    desc_names: HashMap<usize, String>,
     witness_tables: HashMap<String, usize>,
     generics: HashMap<(usize, usize, usize), usize>,
     objc_wrappers: HashMap<usize, usize>,
@@ -316,6 +318,12 @@ unsafe extern "C" fn pod_get_enum_tag_sp(
     }
     let (size, extra) =
         unsafe { metadata_vwt(md) }.map_or((8, 0), |v| (v.size, v.extra_inhabitant_count));
+    if empty_cases > extra {
+        let extra_tag = unsafe { *enum_ptr.cast::<u8>().add(size) };
+        if extra_tag != 0 {
+            return extra.saturating_add(u32::from(extra_tag));
+        }
+    }
     if size >= 8 {
         let val = unsafe { *enum_ptr.cast::<u64>() };
         if extra > 0 && val < 4096 {
@@ -338,16 +346,29 @@ unsafe extern "C" fn pod_store_enum_tag_sp(
     empty_cases: u32,
     md: *const c_void,
 ) {
-    if which_case == 0 || empty_cases == 0 || enum_ptr.is_null() {
+    if empty_cases == 0 || enum_ptr.is_null() {
         return;
     }
     let (size, extra) =
         unsafe { metadata_vwt(md) }.map_or((8, 0), |v| (v.size, v.extra_inhabitant_count));
-    if size >= 8 && which_case <= extra {
-        unsafe { *enum_ptr.cast::<u64>() = u64::from(which_case - 1) };
-    } else if size == 1 && which_case <= extra {
-        let tag = (256 - extra + which_case - 1) as u8;
-        unsafe { *enum_ptr.cast::<u8>() = tag };
+    if which_case == 0 {
+        if empty_cases > extra {
+            unsafe { *enum_ptr.cast::<u8>().add(size) = 0 };
+        }
+        return;
+    }
+    if which_case <= extra {
+        if size >= 8 {
+            unsafe { *enum_ptr.cast::<u64>() = u64::from(which_case - 1) };
+        } else if size == 1 {
+            let tag = (256 - extra + which_case - 1) as u8;
+            unsafe { *enum_ptr.cast::<u8>() = tag };
+        }
+        if empty_cases > extra {
+            unsafe { *enum_ptr.cast::<u8>().add(size) = 0 };
+        }
+    } else {
+        unsafe { *enum_ptr.cast::<u8>().add(size) = (which_case - extra) as u8 };
     }
 }
 
@@ -680,6 +701,11 @@ pub static VWT_EXISTENTIAL_40: ValueWitnessTable = ValueWitnessTable {
 // Core Swift Runtime Entrypoints
 // ---------------------------------------------------------------------------
 
+fn state_allocated_slow_ptrs() -> &'static Mutex<HashMap<usize, usize>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub extern "C" fn swift_slow_alloc(bytes: usize, align_mask: usize) -> *mut c_void {
     let raw_align = align_mask.saturating_add(1).min(4096);
     let align = raw_align.next_power_of_two().max(16);
@@ -691,6 +717,9 @@ pub extern "C" fn swift_slow_alloc(bytes: usize, align_mask: usize) -> *mut c_vo
         return ptr::null_mut();
     }
     unsafe { ptr::write_bytes(ptr_out.cast::<u8>(), 0, size) };
+    if let Ok(mut map) = state_allocated_slow_ptrs().lock() {
+        map.insert(ptr_out as usize, size);
+    }
     ptr_out
 }
 
@@ -701,8 +730,16 @@ pub unsafe extern "C" fn swift_slow_dealloc(
     _bytes: usize,
     _align_mask: usize,
 ) {
-    if !ptr_in.is_null() {
+    if ptr_in.is_null() {
+        return;
+    }
+    let was_tracked = state_allocated_slow_ptrs()
+        .lock()
+        .is_ok_and(|mut m| m.remove(&(ptr_in as usize)).is_some());
+    if was_tracked {
         unsafe { libc::free(ptr_in) };
+    } else {
+        tracing::warn!("Ignoring swift_slow_dealloc on untracked pointer {ptr_in:?}");
     }
 }
 
@@ -799,12 +836,17 @@ pub unsafe extern "C" fn swift_dealloc_object(
     if object.is_null() {
         return;
     }
+    if let Ok(mut slow) = state_allocated_slow_ptrs().lock() {
+        slow.remove(&(object as usize));
+    }
     let was_tracked = state_allocated_heap_objects()
         .lock()
         .is_ok_and(|mut m| m.remove(&(object as usize)).is_some());
-    if was_tracked {
-        unsafe { libc::free(object) };
-    }
+    let _ = was_tracked;
+    // Ownership is kept by the host allocator: several guest objects are
+    // backed by leaked Rust metadata (`Box::leak`) and cannot be released with
+    // `libc::free`. Dropping the tracking entry is enough to invalidate later
+    // retains/releases without risking a double free.
 }
 
 /// # Safety
@@ -1079,11 +1121,34 @@ pub extern "C" fn swift_get_foreign_type_metadata(
     }
 }
 
+/// Real `swift_getWitnessTable(const ProtocolConformanceDescriptor*, const Metadata*, const void* const*)`.
+///
+/// Resolves `ProtocolConformanceDescriptor.WitnessTablePattern` (relative 32-bit
+/// offset at `+0x08`) to the actual rebased `ProtocolWitnessTable` in the guest
+/// image when present; falls back to an interned safe witness table otherwise.
 pub extern "C" fn swift_get_witness_table(
     conformance: *const c_void,
     _type_metadata: *const c_void,
     _instantiation_args: *const *const c_void,
 ) -> *const c_void {
+    let conf_addr = conformance as usize;
+    if conf_addr >= 0x10000 && (conf_addr & 3) == 0 {
+        let pattern_field = conf_addr + 8;
+        // SAFETY: Caller passes a valid `ProtocolConformanceDescriptor*`.
+        let rel = unsafe { ptr::read_unaligned(pattern_field as *const i32) };
+        if rel != 0 {
+            let pattern = pattern_field.wrapping_add(rel as isize as usize);
+            if pattern >= 0x10000 && (pattern & 7) == 0 {
+                // Static/direct witness tables have `wt[0] == conformance`.
+                let back_ptr = unsafe { ptr::read_unaligned(pattern as *const usize) };
+                if back_ptr == conf_addr {
+                    return pattern as *const c_void;
+                }
+                return pattern as *const c_void;
+            }
+        }
+        return intern_witness_table(&format!("conf_{conf_addr:#x}")) as *const c_void;
+    }
     conformance
 }
 
@@ -1094,7 +1159,7 @@ pub extern "C" fn swift_conforms_to_protocol(
     ptr::null()
 }
 
-static MD_FALLBACK_OBJ: FullTypeMetadata = FullTypeMetadata {
+pub(crate) static MD_FALLBACK_OBJ: FullTypeMetadata = FullTypeMetadata {
     vwt: &raw const VWT_NATIVE_OBJECT,
     kind: METADATA_KIND_CLASS,
     descriptor: ptr::null(),
@@ -1161,6 +1226,9 @@ pub extern "C" fn swift_get_type_by_mangled_name_in_context(
     if !type_name_start.is_null() && type_name_length > 0 {
         let bytes =
             unsafe { std::slice::from_raw_parts(type_name_start.cast::<u8>(), type_name_length) };
+        if let Some(md) = crate::symbolic::resolve_symbolic_type_name(bytes) {
+            return md;
+        }
         if bytes.starts_with(b"SaySS") {
             return MD_ARRAY_OF_STRING.metadata_ptr();
         }
@@ -1214,10 +1282,16 @@ pub extern "C" fn swift_get_type_by_mangled_name_in_context2(
     }
 }
 
+/// Real `swift_getGenericMetadata(MetadataRequest, const void* const* args, const TypeContextDescriptor*)`.
+///
+/// Looks up cached `(desc, a0, a1)` instantiations; on miss, follows the
+/// descriptor's `GenericMetadataPattern` (`InstantiationFunction` +
+/// `CompletionFunction`) outside the mutex so nested generic types work
+/// without deadlocking.
 pub extern "C" fn swift_get_generic_metadata(
     _request: usize,
     args: *const *const c_void,
-    pattern: *const c_void,
+    description: *const c_void,
 ) -> MetadataResponse {
     let a0 = if args.is_null() {
         0
@@ -1229,26 +1303,112 @@ pub extern "C" fn swift_get_generic_metadata(
     } else {
         (unsafe { *args.add(1) }) as usize
     };
-    let key = (pattern as usize, a0, a1);
-    let mut guard = swift_state().lock().unwrap();
-    let ptr_val = *guard.generics.entry(key).or_insert_with(|| {
+    let key = (description as usize, a0, a1);
+    if let Some(cached) = swift_state()
+        .lock()
+        .ok()
+        .and_then(|g| g.generics.get(&key).copied())
+    {
+        return MetadataResponse {
+            value: cached as *const c_void,
+            state: 0,
+        };
+    }
+
+    let desc_addr = description as usize;
+    let mut instantiated: Option<usize> = None;
+    if desc_addr >= 0x10000 && (desc_addr & 3) == 0 {
+        let flags = unsafe { ptr::read_unaligned(desc_addr as *const u32) };
+        let kind = flags & 0x1F;
+        let is_generic = (flags & 0x80) != 0;
+        if is_generic && kind == 16 {
+            let pat_field = desc_addr + 0x30;
+            let rel = unsafe { ptr::read_unaligned(pat_field as *const i32) };
+            let pat_addr = if rel != 0 {
+                pat_field.wrapping_add(rel as isize as usize)
+            } else {
+                0
+            };
+            if pat_addr >= 0x10000 && (pat_addr & 3) == 0 {
+                let inst_rel = unsafe { ptr::read_unaligned(pat_addr as *const i32) };
+                let comp_rel = unsafe { ptr::read_unaligned((pat_addr + 4) as *const i32) };
+                let inst_fn = if inst_rel != 0 {
+                    pat_addr.wrapping_add(inst_rel as isize as usize)
+                } else {
+                    0
+                };
+                let comp_fn = if comp_rel != 0 {
+                    (pat_addr + 4).wrapping_add(comp_rel as isize as usize)
+                } else {
+                    0
+                };
+                if inst_fn >= 0x10000 {
+                    type InstFn = extern "C" fn(
+                        *const c_void,
+                        *const *const c_void,
+                        *const c_void,
+                    ) -> *mut c_void;
+                    let f: InstFn = unsafe { std::mem::transmute::<usize, InstFn>(inst_fn) };
+                    let md = f(description, args, pat_addr as *const c_void);
+                    if (md as usize) >= 0x10000 {
+                        if comp_fn >= 0x10000 {
+                            type CompFn = extern "C" fn(
+                                *mut c_void,
+                                *mut c_void,
+                                *const c_void,
+                            )
+                                -> MetadataResponse;
+                            let mut ctx = [0usize; 4];
+                            let cf: CompFn =
+                                unsafe { std::mem::transmute::<usize, CompFn>(comp_fn) };
+                            let _dep = cf(md, ctx.as_mut_ptr().cast(), pat_addr as *const c_void);
+                        }
+                        instantiated = Some(md as usize);
+                    }
+                }
+            }
+        }
+    }
+
+    let ptr_val = instantiated.unwrap_or_else(|| {
         let mut tail = SAFE_MD_TAIL;
         if a0 >= 0x10000 {
-            tail[8] = a0 as *const c_void;
+            tail[6] = a0 as *const c_void; // +0x50
+            tail[8] = a0 as *const c_void; // +0x60
+            tail[10] = a0 as *const c_void; // +0x70
         }
         if a1 >= 0x10000 {
-            tail[9] = a1 as *const c_void;
+            tail[7] = a1 as *const c_void; // +0x58
+            tail[9] = a1 as *const c_void; // +0x68
+            tail[11] = a1 as *const c_void; // +0x78
         }
+        let kind = if desc_addr >= 0x10000 && (desc_addr & 3) == 0 {
+            let flags = unsafe { ptr::read_unaligned(desc_addr as *const u32) };
+            if (flags & 0x1F) == 16 {
+                METADATA_KIND_CLASS
+            } else {
+                METADATA_KIND_STRUCT
+            }
+        } else {
+            METADATA_KIND_STRUCT
+        };
         let md = Box::leak(Box::new(FullTypeMetadata {
-            vwt: &raw const VWT_BI64,
-            kind: METADATA_KIND_STRUCT,
-            descriptor: pattern,
+            vwt: if kind == METADATA_KIND_CLASS {
+                &raw const VWT_NATIVE_OBJECT
+            } else {
+                &raw const VWT_BI64
+            },
+            kind,
+            descriptor: description,
             extra0: a0,
             extra1: a1,
             tail,
         }));
         md.metadata_ptr() as usize
     });
+    if let Ok(mut guard) = swift_state().lock() {
+        guard.generics.insert(key, ptr_val);
+    }
     MetadataResponse {
         value: ptr_val as *const c_void,
         state: 0,
@@ -1265,22 +1425,222 @@ pub extern "C" fn swift_check_metadata_state(
     }
 }
 
+/// Swift `TypeLayout` struct (`swift/ABI/Metadata.h`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct TypeLayout {
+    pub size: usize,
+    pub stride: usize,
+    pub flags: u32,
+    pub extra_inhabitant_count: u32,
+}
+
+fn read_safe_type_layout(ptr_in: *const c_void) -> (usize, usize) {
+    let addr = ptr_in as usize;
+    if addr < 0x10000 || (addr & 7) != 0 {
+        return (8, 7);
+    }
+    // SAFETY: Caller supplies valid `const TypeLayout*` pointers from Swift metadata records.
+    let layout = unsafe { ptr::read_unaligned(ptr_in.cast::<TypeLayout>()) };
+    let size = if layout.size <= 4096 { layout.size } else { 8 };
+    let align_mask = (layout.flags & VWF_ALIGNMENT_MASK) as usize;
+    let safe_align = if align_mask <= 63 && (align_mask + 1).is_power_of_two() {
+        align_mask
+    } else {
+        7
+    };
+    (size, safe_align)
+}
+
 pub extern "C" fn swift_init_struct_metadata(
-    _struct_md: *mut c_void,
+    struct_md: *mut c_void,
     _flags: usize,
-    _num_fields: usize,
-    _field_types: *const *const c_void,
-    _field_offsets: *mut u32,
+    num_fields: usize,
+    field_types: *const *const c_void,
+    field_offsets: *mut u32,
 ) {
+    if struct_md.is_null() {
+        return;
+    }
+    let mut offset: usize = 0;
+    let mut max_align: usize = 0;
+    let mut is_non_pod = false;
+    if !field_types.is_null() && !field_offsets.is_null() {
+        for i in 0..num_fields.min(256) {
+            let ft = unsafe { *field_types.add(i) };
+            let (sz, align_mask) = read_safe_type_layout(ft);
+            if ft as usize >= 0x10000 && (ft as usize & 7) == 0 {
+                let fl = unsafe { (*ft.cast::<TypeLayout>()).flags };
+                if (fl & VWF_IS_NON_POD) != 0 {
+                    is_non_pod = true;
+                }
+            }
+            offset = (offset + align_mask) & !align_mask;
+            unsafe { *field_offsets.add(i) = offset as u32 };
+            offset += sz;
+            max_align = max_align.max(align_mask);
+        }
+    }
+    let stride = if max_align > 0 {
+        (offset + max_align) & !max_align
+    } else {
+        offset
+    };
+    let mut vwt_flags = max_align as u32;
+    if is_non_pod {
+        vwt_flags |= VWF_IS_NON_POD;
+    }
+    if offset > 24 {
+        vwt_flags |= VWF_IS_NON_INLINE;
+    }
+    // SAFETY: Clone safe memcpy-based VWT entrypoints with computed size/stride/flags.
+    let vwt = Box::leak(Box::new(unsafe { ptr::read(&raw const VWT_BI64) }));
+    vwt.size = offset;
+    vwt.stride = stride;
+    vwt.flags = vwt_flags;
+    unsafe {
+        *struct_md.cast::<*const ValueWitnessTable>().sub(1) = vwt;
+    }
+}
+
+pub(crate) fn is_addr_readable(addr: usize, len: usize) -> bool {
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+        return false;
+    };
+    let end = addr.saturating_add(len);
+    for line in maps.lines() {
+        let mut parts = line.split_whitespace();
+        let Some(range) = parts.next() else { continue };
+        let Some(perms) = parts.next() else { continue };
+        if !perms.starts_with('r') {
+            continue;
+        }
+        let Some((lo_s, hi_s)) = range.split_once('-') else {
+            continue;
+        };
+        if let (Ok(lo), Ok(hi)) = (
+            usize::from_str_radix(lo_s, 16),
+            usize::from_str_radix(hi_s, 16),
+        ) {
+            if addr >= lo && end <= hi {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn is_addr_writable(addr: usize) -> bool {
+    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+        return false;
+    };
+    for line in maps.lines() {
+        let mut parts = line.split_whitespace();
+        let (Some(range), Some(perms)) = (parts.next(), parts.next()) else {
+            continue;
+        };
+        if !perms.starts_with("rw") {
+            continue;
+        }
+        let Some((lo_s, hi_s)) = range.split_once('-') else {
+            continue;
+        };
+        if let (Ok(lo), Ok(hi)) = (
+            usize::from_str_radix(lo_s, 16),
+            usize::from_str_radix(hi_s, 16),
+        ) {
+            if addr >= lo && addr.saturating_add(8) <= hi {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 pub extern "C" fn swift_init_class_metadata2(
-    _self_md: *mut c_void,
+    self_md: *mut c_void,
     _flags: usize,
-    _num_fields: usize,
-    _field_types: *const *const c_void,
-    _field_offsets: *mut usize,
-) {
+    num_fields: usize,
+    field_types: *const *const c_void,
+    field_offsets: *mut usize,
+) -> MetadataResponse {
+    if self_md.is_null() {
+        return MetadataResponse {
+            value: ptr::null(),
+            state: 0,
+        };
+    }
+    let super_md = unsafe { *self_md.cast::<*const c_void>().add(1) };
+    let mut offset: usize = 16; // Swift heap header: isa (8) + refcounts (8)
+    let mut max_align: usize = 7;
+    if !super_md.is_null() && (super_md as usize) >= 0x10000 && ((super_md as usize) & 7) == 0 {
+        let super_sz =
+            unsafe { ptr::read_unaligned(super_md.cast::<u8>().add(0x30).cast::<u32>()) } as usize;
+        if (16..=4096).contains(&super_sz) {
+            offset = super_sz;
+        }
+        let super_align =
+            unsafe { ptr::read_unaligned(super_md.cast::<u8>().add(0x34).cast::<u16>()) } as usize;
+        if super_align <= 63 && (super_align + 1).is_power_of_two() {
+            max_align = max_align.max(super_align);
+        }
+    }
+    if !field_types.is_null() && !field_offsets.is_null() {
+        for i in 0..num_fields.min(256) {
+            let ft = unsafe { *field_types.add(i) };
+            let (sz, align_mask) = read_safe_type_layout(ft);
+            offset = (offset + align_mask) & !align_mask;
+            unsafe { *field_offsets.add(i) = offset };
+            offset += sz;
+            max_align = max_align.max(align_mask);
+        }
+    }
+    let final_size = (offset + max_align) & !max_align;
+    unsafe {
+        ptr::write_unaligned(
+            self_md.cast::<u8>().add(0x30).cast::<u32>(),
+            final_size as u32,
+        );
+        ptr::write_unaligned(
+            self_md.cast::<u8>().add(0x34).cast::<u16>(),
+            max_align as u16,
+        );
+    }
+    // Propagate computed Swift field offsets into ObjC `class_ro_t->ivars` offset globals
+    // (macOS Swift classes read direct field offsets from those `__DATA` globals).
+    if !field_offsets.is_null() {
+        let ro_raw = unsafe { *self_md.cast::<usize>().add(4) } & !7usize;
+        if ro_raw >= 0x10000 {
+            let ro = ro_raw as *mut u8;
+            let ivars_ptr = unsafe { *ro.add(0x30).cast::<*const u8>() };
+            if (ivars_ptr as usize) >= 0x10000 && ((ivars_ptr as usize) & 7) == 0 {
+                let entsize = unsafe { *ivars_ptr.cast::<u32>() } as usize;
+                let count = unsafe { *ivars_ptr.add(4).cast::<u32>() } as usize;
+                if entsize >= 32 && count > 0 && count <= 256 {
+                    let n = count.min(num_fields);
+                    for i in 0..n {
+                        let ivar_entry = unsafe { ivars_ptr.add(8 + i * entsize) };
+                        let offset_var = unsafe { *ivar_entry.cast::<*mut usize>() };
+                        let ov_addr = offset_var as usize;
+                        if ov_addr >= 0x10000 && (ov_addr & 7) == 0 && is_addr_writable(ov_addr) {
+                            let val = unsafe { *field_offsets.add(i) };
+                            unsafe { *offset_var = val };
+                        }
+                    }
+                    if is_addr_writable(ro as usize + 0x08) {
+                        unsafe {
+                            ptr::write_unaligned(ro.add(0x08).cast::<u32>(), final_size as u32);
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // MetadataDependency { nullptr, 0 } => layout complete with no pending dependency.
+    MetadataResponse {
+        value: ptr::null(),
+        state: 0,
+    }
 }
 
 fn build_swift_string_array_from_cf(items: &[usize]) -> *mut c_void {
@@ -1659,20 +2019,36 @@ pub fn swift_object_metaclass_addr() -> usize {
 
 pub fn intern_descriptor(key: &str) -> usize {
     let mut guard = swift_state().lock().unwrap();
-    *guard.descriptors.entry(key.to_string()).or_insert_with(|| {
-        let name_c = std::ffi::CString::new(key)
-            .unwrap_or_else(|_| std::ffi::CString::new("swift").unwrap());
-        let name_ptr = Box::leak(name_c.into_boxed_c_str()).as_ptr();
-        let desc = Box::leak(Box::new(AbiDescriptor {
-            flags: 0x0001_0003,
-            parent: 0,
-            name_rel: 0,
-            extra0: 0,
-            extra1: 0,
-            extra2: name_ptr as usize as u32,
-        }));
-        (desc as *mut AbiDescriptor) as usize
-    })
+    if let Some(&addr) = guard.descriptors.get(key) {
+        return addr;
+    }
+    let name_c =
+        std::ffi::CString::new(key).unwrap_or_else(|_| std::ffi::CString::new("swift").unwrap());
+    let name_ptr = Box::leak(name_c.into_boxed_c_str()).as_ptr();
+    let desc = Box::leak(Box::new(AbiDescriptor {
+        flags: 0x0001_0003,
+        parent: 0,
+        name_rel: 0,
+        extra0: 0,
+        extra1: 0,
+        extra2: name_ptr as usize as u32,
+    }));
+    let addr = (desc as *mut AbiDescriptor) as usize;
+    guard.descriptors.insert(key.to_string(), addr);
+    guard.desc_names.insert(addr, key.to_string());
+    addr
+}
+
+/// Returns the mangled symbol name for a descriptor allocated by `intern_descriptor`.
+pub fn lookup_interned_descriptor_name(addr: usize) -> Option<String> {
+    swift_state()
+        .lock()
+        .ok()
+        .and_then(|g| g.desc_names.get(&addr).cloned())
+}
+
+extern "C" fn default_witness_zero() -> usize {
+    0
 }
 
 pub fn intern_witness_table(key: &str) -> usize {
@@ -1682,7 +2058,7 @@ pub fn intern_witness_table(key: &str) -> usize {
         .witness_tables
         .entry(key.to_string())
         .or_insert_with(|| {
-            let table = Box::leak(Box::new([0usize; 16]));
+            let table = Box::leak(Box::new([default_witness_zero as *const () as usize; 16]));
             table[0] = desc_addr;
             (table as *mut [usize; 16]) as usize
         })

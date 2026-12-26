@@ -18,6 +18,7 @@ use std::sync::Arc;
 
 use thiserror::Error;
 use tracing::{debug, error, info, warn};
+use unloved_appintents::resolve_appintents_symbol;
 use unloved_appkit::{ensure_appkit_initialized, resolve_appkit_symbol};
 use unloved_corefoundation::resolve_corefoundation_symbol;
 use unloved_coregraphics::resolve_coregraphics_symbol;
@@ -35,6 +36,8 @@ use unloved_networking::resolve_network_symbol;
 use unloved_objc::{realize_guest_objc_sections, resolve_objc_symbol};
 use unloved_security::{ensure_security_initialized, resolve_security_symbol};
 use unloved_swift::{ensure_swift_initialized, resolve_swift_symbol};
+use unloved_swiftdata::resolve_swiftdata_symbol;
+use unloved_swiftui::resolve_swiftui_symbol;
 
 use crate::exports::{parse_export_trie, read_sleb128, read_uleb128, ExportTarget};
 
@@ -158,6 +161,9 @@ impl SymbolResolver {
                 .or_else(|| resolve_network_symbol(symbol))
                 .or_else(|| resolve_objc_symbol(symbol))
                 .or_else(|| resolve_swift_symbol(symbol))
+                .or_else(|| resolve_swiftdata_symbol(symbol))
+                .or_else(|| resolve_appintents_symbol(symbol))
+                .or_else(|| resolve_swiftui_symbol(symbol))
                 .or_else(|| resolve_corefoundation_symbol(symbol))
                 .or_else(|| resolve_foundation_symbol(symbol))
                 .or_else(|| resolve_coregraphics_symbol(symbol))
@@ -186,6 +192,9 @@ impl SymbolResolver {
                 .or_else(|| resolve_security_symbol(symbol))
                 .or_else(|| resolve_network_symbol(symbol))
                 .or_else(|| resolve_swift_symbol(symbol))
+                .or_else(|| resolve_swiftdata_symbol(symbol))
+                .or_else(|| resolve_appintents_symbol(symbol))
+                .or_else(|| resolve_swiftui_symbol(symbol))
                 .or_else(|| resolve_objc_symbol(symbol))
                 .or_else(|| resolve_libsystem_symbol(symbol))
                 .or_else(|| compat_stubs::resolve_compat_stub(symbol));
@@ -205,6 +214,7 @@ pub(crate) fn is_hle_system_library(library: &str) -> bool {
         || library.contains("libsystem_")
         || library.contains("libc++")
         || library.contains("libobjc")
+        || library.contains("libcompression")
 }
 
 pub(crate) fn is_hle_framework(library: &str) -> bool {
@@ -227,6 +237,12 @@ pub(crate) fn is_hle_framework(library: &str) -> bool {
         || library.contains("SystemConfiguration.framework")
         || library.contains("Combine.framework")
         || library.contains("SwiftUI.framework")
+        || library.contains("SwiftData.framework")
+        || library.contains("AppIntents.framework")
+        || library.contains("CoreData.framework")
+        || library.contains("UserNotifications.framework")
+        || library.contains("Vision.framework")
+        || library.contains("WebKit.framework")
         || library.contains("AVFoundation.framework")
         || library.contains("Photos.framework")
         || library.contains("PhotosUI.framework")
@@ -1812,6 +1828,9 @@ extern "C" fn guest_macho_dlsym(
         .or_else(|| resolve_security_symbol(&name))
         .or_else(|| resolve_objc_symbol(&name))
         .or_else(|| resolve_swift_symbol(&name))
+        .or_else(|| resolve_swiftdata_symbol(&name))
+        .or_else(|| resolve_appintents_symbol(&name))
+        .or_else(|| resolve_swiftui_symbol(&name))
         .or_else(|| resolve_network_symbol(&name))
         .or_else(|| resolve_mach_symbol(&name))
         .or_else(|| resolve_libsystem_symbol(&name));

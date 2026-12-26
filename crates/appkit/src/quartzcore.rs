@@ -1044,6 +1044,10 @@ pub fn register_quartzcore_and_extended_appkit() {
             ("setImagePosition:", objc_noop_void as *const () as usize),
             ("setImageScaling:", objc_noop_void as *const () as usize),
             ("setEnabled:", ns_noop_bool_arg as *const () as usize),
+            (
+                "setAccessibilityLabel:",
+                objc_noop_void as *const () as usize,
+            ),
         ],
         &[],
     );
@@ -1057,6 +1061,7 @@ pub fn register_quartzcore_and_extended_appkit() {
             ("setMenu:", nsstatusitem_set_menu as *const () as usize),
             ("setVisible:", ns_noop_bool_arg as *const () as usize),
             ("setLength:", nsstatusitem_set_length as *const () as usize),
+            ("setBehavior:", objc_noop_void as *const () as usize),
             ("popUpStatusItemMenu:", objc_noop_void as *const () as usize),
         ],
         &[],
@@ -1075,6 +1080,62 @@ pub fn register_quartzcore_and_extended_appkit() {
         &[("systemStatusBar", nsstatusbar_system as *const () as usize)],
     );
 
+    extern "C" fn nspanel_standard_button(_this: Id, _cmd: Sel, _btn: usize) -> Id {
+        ptr::null_mut()
+    }
+    extern "C" fn nspanel_set_size(_this: Id, _cmd: Sel, _sz: unloved_coregraphics::CGSize) {}
+    extern "C" fn nspanel_set_point(_this: Id, _cmd: Sel, _pt: unloved_coregraphics::CGPoint) {}
+    register_native_class(
+        "NSPanel",
+        Some("NSWindow"),
+        obj_sz,
+        &[
+            ("setFloatingPanel:", ns_noop_bool_arg as *const () as usize),
+            (
+                "setHidesOnDeactivate:",
+                ns_noop_bool_arg as *const () as usize,
+            ),
+            (
+                "setBecomesKeyOnlyIfNeeded:",
+                ns_noop_bool_arg as *const () as usize,
+            ),
+            ("setWorksWhenModal:", ns_noop_bool_arg as *const () as usize),
+            ("setIdentifier:", objc_noop_void as *const () as usize),
+            (
+                "setAnimationBehavior:",
+                objc_noop_void as *const () as usize,
+            ),
+            (
+                "setCollectionBehavior:",
+                objc_noop_void as *const () as usize,
+            ),
+            ("setTitleVisibility:", objc_noop_void as *const () as usize),
+            (
+                "setTitlebarAppearsTransparent:",
+                ns_noop_bool_arg as *const () as usize,
+            ),
+            (
+                "setMovableByWindowBackground:",
+                ns_noop_bool_arg as *const () as usize,
+            ),
+            ("setBackgroundColor:", objc_noop_void as *const () as usize),
+            (
+                "setTitlebarSeparatorStyle:",
+                objc_noop_void as *const () as usize,
+            ),
+            (
+                "standardWindowButton:",
+                nspanel_standard_button as *const () as usize,
+            ),
+            ("setContentSize:", nspanel_set_size as *const () as usize),
+            ("setFrameOrigin:", nspanel_set_point as *const () as usize),
+            ("orderFrontRegardless", objc_noop_void as *const () as usize),
+            ("makeKey", objc_noop_void as *const () as usize),
+            ("close", objc_noop_void as *const () as usize),
+        ],
+        &[],
+    );
+
     for cls in [
         "CAShapeLayer",
         "CATextLayer",
@@ -1084,7 +1145,6 @@ pub fn register_quartzcore_and_extended_appkit() {
         "NSImageView",
         "NSMenu",
         "NSMenuItem",
-        "NSPanel",
         "NSPasteboard",
         "NSProgressIndicator",
         "NSTextField",
@@ -1111,6 +1171,41 @@ pub fn register_quartzcore_and_extended_appkit() {
                 ("description", objc_noop_id as *const () as usize),
             ],
             &[],
+        );
+    }
+    for cls in [
+        "UNMutableNotificationContent",
+        "UNNotificationRequest",
+        "UNUserNotificationCenter",
+        "VNImageRequestHandler",
+        "VNRecognizeTextRequest",
+        "VNRecognizedText",
+        "VNRecognizedTextObservation",
+        "VNRequest",
+        "WKContentRuleListStore",
+        "WKUserContentController",
+        "WKUserScript",
+        "WKWebView",
+        "WKWebViewConfiguration",
+        "WebPreferences",
+        "WebView",
+    ] {
+        register_native_class(
+            cls,
+            Some("NSObject"),
+            obj_sz,
+            &[
+                ("description", objc_noop_id as *const () as usize),
+                ("setDelegate:", objc_noop_void as *const () as usize),
+                ("delegate", objc_noop_id as *const () as usize),
+            ],
+            &[
+                (
+                    "currentNotificationCenter",
+                    objc_singleton as *const () as usize,
+                ),
+                ("defaultStore", objc_singleton as *const () as usize),
+            ],
         );
     }
     register_native_class(
@@ -1179,7 +1274,46 @@ pub fn resolve_quartzcore_or_extended_appkit(normalized: &str) -> Option<usize> 
     if let Some(&slot) = appkit_constants().get(normalized) {
         return Some(slot);
     }
+    if matches!(
+        normalized,
+        "NSAboutPanelOptionCredits"
+            | "NSEventTrackingRunLoopMode"
+            | "NSFontAttributeName"
+            | "NSForegroundColorAttributeName"
+            | "NSHiddenBinding"
+            | "NSLinkAttributeName"
+            | "NSMaxValueBinding"
+            | "NSMenuDidBeginTrackingNotification"
+            | "NSMenuDidEndTrackingNotification"
+            | "NSParagraphStyleAttributeName"
+            | "NSPasteboardTypeHTML"
+            | "NSPasteboardTypePDF"
+            | "NSPasteboardTypePNG"
+            | "NSPasteboardTypeRTF"
+            | "NSPasteboardTypeTIFF"
+            | "NSTitleBinding"
+            | "NSToolbarFlexibleSpaceItemIdentifier"
+            | "NSValueBinding"
+            | "NSValueTransformerNameBindingOption"
+            | "NSWindowDidBecomeKeyNotification"
+            | "NSWindowDidResignKeyNotification"
+            | "kCACornerCurveContinuous"
+            | "kCAMediaTimingFunctionEaseInEaseOut"
+    ) {
+        static EXTRA: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+        let map = EXTRA.get_or_init(|| Mutex::new(HashMap::new()));
+        let mut guard = map.lock().unwrap();
+        let slot = *guard.entry(normalized.to_string()).or_insert_with(|| {
+            let p = cfstring_from_str(normalized);
+            Box::into_raw(Box::new(p)) as usize
+        });
+        return Some(slot);
+    }
     let addr: usize = match normalized {
+        "NSFontWeightRegular" => {
+            static WEIGHT_REGULAR: f64 = 0.0;
+            (&raw const WEIGHT_REGULAR) as usize
+        }
         "NSBeep" => appkit_nsbeep as *const () as usize,
         "NSAccessibilityPostNotification" => {
             appkit_accessibility_post_notification as *const () as usize

@@ -852,6 +852,9 @@ pub fn resolve_dispatch_symbol(symbol_name: &str) -> Option<usize> {
         "dispatch_once" => darwin_dispatch_once as *const () as usize,
         "dispatch_once_f" => darwin_dispatch_once_f as *const () as usize,
         "dispatch_time" => darwin_dispatch_time as *const () as usize,
+        "dispatch_walltime" => darwin_dispatch_walltime as *const () as usize,
+        "dispatch_queue_get_label" => darwin_dispatch_queue_get_label as *const () as usize,
+        "dispatch_source_set_timer" => darwin_dispatch_source_set_timer as *const () as usize,
         "dispatch_semaphore_create" => darwin_dispatch_semaphore_create as *const () as usize,
         "dispatch_semaphore_signal" => darwin_dispatch_semaphore_signal as *const () as usize,
         "dispatch_semaphore_wait" => darwin_dispatch_semaphore_wait as *const () as usize,
@@ -869,4 +872,33 @@ pub fn resolve_dispatch_symbol(symbol_name: &str) -> Option<usize> {
         _ => return None,
     };
     Some(addr)
+}
+
+extern "C" fn darwin_dispatch_walltime(when: *const libc::timespec, delta: i64) -> u64 {
+    let base_ns = if when.is_null() {
+        let mut ts = libc::timespec {
+            tv_sec: 0,
+            tv_nsec: 0,
+        };
+        // SAFETY: Valid stack `timespec`.
+        unsafe { libc::clock_gettime(libc::CLOCK_REALTIME, &raw mut ts) };
+        (ts.tv_sec as i128) * 1_000_000_000 + ts.tv_nsec as i128
+    } else {
+        // SAFETY: Caller provided non-null `timespec`.
+        let ts = unsafe { &*when };
+        (ts.tv_sec as i128) * 1_000_000_000 + ts.tv_nsec as i128
+    };
+    base_ns.saturating_add(i128::from(delta)).max(0) as u64
+}
+
+extern "C" fn darwin_dispatch_queue_get_label(_queue: *const c_void) -> *const libc::c_char {
+    c"com.apple.main-thread".as_ptr()
+}
+
+extern "C" fn darwin_dispatch_source_set_timer(
+    _source: *mut c_void,
+    _start: u64,
+    _interval: u64,
+    _leeway: u64,
+) {
 }

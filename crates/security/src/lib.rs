@@ -81,7 +81,9 @@ const KSEC_CONSTANTS: &[&str] = &[
     "kSecAttrTokenID",
     "kSecAttrTokenIDSecureEnclave",
     "kSecDigestHMACKeyAttribute",
+    "kSecDigestSHA1",
     "kSecDigestSHA2",
+    "kSecTransformOutputAttributeName",
     "kSecEncryptionMode",
     "kSecGuestAttributeAudit",
     "kSecGuestAttributePid",
@@ -391,9 +393,34 @@ pub fn resolve_security_symbol(symbol_name: &str) -> Option<usize> {
         "SecTrustSetAnchorCertificatesOnly" => {
             sec_trust_set_anchor_certificates_only as *const () as usize
         }
+        "AuthorizationCopyRights" | "AuthorizationRightGet" | "AuthorizationRightSet" => {
+            sec_auth_denied as *const () as usize
+        }
+        "AuthorizationFree" => sec_noop_zero as *const () as usize,
+        "SecCodeCopyDesignatedRequirement" => sec_err_unimplemented as *const () as usize,
+        "SecTransformConnectTransforms"
+        | "SecTransformCreateGroupTransform"
+        | "SecTransformCreateReadTransformWithReadStream"
+        | "SecVerifyTransformCreate" => sec_null as *const () as usize,
         _ => return None,
     };
     Some(addr)
+}
+
+extern "C" fn sec_auth_denied() -> c_int {
+    -60005 // errAuthorizationDenied
+}
+
+extern "C" fn sec_err_unimplemented() -> c_int {
+    ERR_SEC_UNIMPLEMENTED
+}
+
+extern "C" fn sec_noop_zero() -> c_int {
+    0
+}
+
+extern "C" fn sec_null() -> *const c_void {
+    ptr::null()
 }
 
 #[cfg(test)]

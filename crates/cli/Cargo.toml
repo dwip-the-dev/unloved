@@ -19,6 +19,7 @@ clap.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 tracing.workspace = true
+tikv-jemallocator.workspace = true
 unloved-configuration.workspace = true
 unloved-diagnostics.workspace = true
 unloved-dmg.workspace = true

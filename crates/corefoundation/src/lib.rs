@@ -655,6 +655,19 @@ pub unsafe extern "C" fn cf_dictionary_create(
     )
 }
 
+/// Returns a snapshot of `(key, value_ptr)` pairs stored in a `CFDictionary`.
+#[must_use]
+pub fn cf_dictionary_entries(dict: CFDictionaryRef) -> Vec<(String, usize)> {
+    if dict.is_null() {
+        return Vec::new();
+    }
+    // SAFETY: Guarded by `is_cf_box` inside `cf_payload_ref`.
+    match unsafe { cf_payload_ref(dict) } {
+        Some(CfPayload::Dictionary(m)) => m.iter().map(|(k, &v)| (k.clone(), v)).collect(),
+        _ => Vec::new(),
+    }
+}
+
 pub extern "C" fn cf_dictionary_get_count(dict: CFDictionaryRef) -> CFIndex {
     if dict.is_null() {
         return 0;
@@ -1515,12 +1528,28 @@ pub fn resolve_corefoundation_symbol(symbol_name: &str) -> Option<usize> {
                 Box::into_raw(Box::new(p)) as usize
             })
         }
-        "kCFBooleanFalse" => {
+        "kCFBooleanFalse" | "__kCFBooleanFalse" | "___kCFBooleanFalse" => {
             static K_CF_FALSE_SLOT: OnceLock<usize> = OnceLock::new();
             *K_CF_FALSE_SLOT.get_or_init(|| {
                 let p = bool_singleton(false);
                 Box::into_raw(Box::new(p)) as usize
             })
+        }
+        "kCFBundleIdentifierKey" => cf_const_str_slot("CFBundleIdentifier"),
+        "kCFBundleNameKey" => cf_const_str_slot("CFBundleName"),
+        "kCFBundleVersionKey" => cf_const_str_slot("CFBundleVersion"),
+        "NSURLFileSizeKey" => cf_const_str_slot("NSURLFileSizeKey"),
+        "CFBundleCopyInfoDictionaryInDirectory" => {
+            cf_bundle_copy_info_dict_in_dir as *const () as usize
+        }
+        "CFRunLoopObserverCreateWithHandler" => {
+            cf_run_loop_observer_create_with_handler as *const () as usize
+        }
+        "CFStringConvertEncodingToNSStringEncoding" => {
+            cf_string_convert_encoding_to_ns as *const () as usize
+        }
+        "CFStringConvertIANACharSetNameToEncoding" => {
+            cf_string_convert_iana_to_encoding as *const () as usize
         }
         "kCFRunLoopDefaultMode" => cf_default_mode_sym(),
         "kCFRunLoopCommonModes" => cf_common_modes_sym(),
@@ -1668,6 +1697,53 @@ pub fn resolve_corefoundation_symbol(symbol_name: &str) -> Option<usize> {
         _ => return None,
     };
     Some(addr)
+}
+
+fn cf_const_str_slot(value: &'static str) -> usize {
+    static SLOTS: OnceLock<Mutex<HashMap<&'static str, usize>>> = OnceLock::new();
+    let map = SLOTS.get_or_init(|| Mutex::new(HashMap::new()));
+    let mut guard = map.lock().unwrap();
+    *guard.entry(value).or_insert_with(|| {
+        let p = cfstring_from_str(value);
+        Box::into_raw(Box::new(p)) as usize
+    })
+}
+
+extern "C" fn cf_bundle_copy_info_dict_in_dir(_url: CFTypeRef) -> CFDictionaryRef {
+    cf_dictionary_create_mutable(ptr::null(), 0, ptr::null(), ptr::null())
+}
+
+extern "C" fn cf_run_loop_observer_create_with_handler(
+    _allocator: CFTypeRef,
+    _activities: usize,
+    _repeats: u8,
+    _order: isize,
+    _block: *mut c_void,
+) -> CFTypeRef {
+    ptr::null()
+}
+
+extern "C" fn cf_string_convert_encoding_to_ns(encoding: u32) -> usize {
+    match encoding {
+        K_CF_STRING_ENCODING_UTF8 => 4, // NSUTF8StringEncoding
+        0x0600 => 1,                    // NSASCIIStringEncoding
+        0x0201 => 5,                    // NSISOLatin1StringEncoding
+        0x0100 => 10,                   // NSUTF16StringEncoding
+        _ => 4,
+    }
+}
+
+extern "C" fn cf_string_convert_iana_to_encoding(name: CFTypeRef) -> u32 {
+    let Some(s) = cfstring_to_rust(name) else {
+        return 0xffff_ffff; // kCFStringEncodingInvalidId
+    };
+    match s.to_ascii_lowercase().as_str() {
+        "utf-8" | "utf8" => K_CF_STRING_ENCODING_UTF8,
+        "us-ascii" | "ascii" => 0x0600,
+        "iso-8859-1" | "latin1" => 0x0201,
+        "utf-16" | "utf16" => 0x0100,
+        _ => 0xffff_ffff,
+    }
 }
 
 #[cfg(test)]

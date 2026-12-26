@@ -2064,6 +2064,44 @@ pub fn resolve_foundation_symbol(symbol_name: &str) -> Option<usize> {
         "NSUnderlyingErrorKey" => (&raw const classes::NS_UNDERLYING_ERROR_KEY) as usize,
         "NSFileSize" => (&raw const classes::NS_FILE_SIZE_KEY) as usize,
         "NSFileCreationDate" => (&raw const classes::NS_FILE_CREATION_DATE_KEY) as usize,
+        "NSFileGroupOwnerAccountID" => foundation_const_slot("NSFileGroupOwnerAccountID"),
+        "NSFileModificationDate" => foundation_const_slot("NSFileModificationDate"),
+        "NSFileOwnerAccountID" => foundation_const_slot("NSFileOwnerAccountID"),
+        "NSFilePosixPermissions" => foundation_const_slot("NSFilePosixPermissions"),
+        "NSFileType" => foundation_const_slot("NSFileType"),
+        "NSFileTypeDirectory" => foundation_const_slot("NSFileTypeDirectory"),
+        "NSIsNilTransformerName" => foundation_const_slot("NSIsNilTransformerName"),
+        "NSLocalizedRecoveryOptionsErrorKey" => {
+            foundation_const_slot("NSLocalizedRecoveryOptionsErrorKey")
+        }
+        "NSLocalizedRecoverySuggestionErrorKey" => {
+            foundation_const_slot("NSLocalizedRecoverySuggestionErrorKey")
+        }
+        "NSMultipleUnderlyingErrorsKey" => foundation_const_slot("NSMultipleUnderlyingErrorsKey"),
+        "NSPOSIXErrorDomain" => foundation_const_slot("NSPOSIXErrorDomain"),
+        "NSPresentationIntentAttributeName" => {
+            foundation_const_slot("NSPresentationIntentAttributeName")
+        }
+        "NSURLErrorFailingURLErrorKey" => foundation_const_slot("NSURLErrorFailingURLErrorKey"),
+        "NSUbiquitousKeyValueStoreChangedKeysKey" => {
+            foundation_const_slot("NSUbiquitousKeyValueStoreChangedKeysKey")
+        }
+        "NSUbiquitousKeyValueStoreDidChangeExternallyNotification" => {
+            foundation_const_slot("NSUbiquitousKeyValueStoreDidChangeExternallyNotification")
+        }
+        "NSUndoManagerDidRedoChangeNotification" => {
+            foundation_const_slot("NSUndoManagerDidRedoChangeNotification")
+        }
+        "NSUndoManagerDidUndoChangeNotification" => {
+            foundation_const_slot("NSUndoManagerDidUndoChangeNotification")
+        }
+        "NSURLSessionTransferSizeUnknown" => {
+            static UNKNOWN: i64 = -1;
+            (&raw const UNKNOWN) as usize
+        }
+        "NSUserName" => foundation_user_name as *const () as usize,
+        "NSHomeDirectoryForUser" => foundation_home_directory_for_user as *const () as usize,
+        "NSMouseInRect" => foundation_mouse_in_rect as *const () as usize,
         "NSCurrentLocaleDidChangeNotification" => {
             (&raw const classes::NS_CURRENT_LOCALE_DID_CHANGE) as usize
         }
@@ -2087,6 +2125,37 @@ pub fn resolve_foundation_symbol(symbol_name: &str) -> Option<usize> {
         _ => return None,
     };
     Some(addr)
+}
+
+fn foundation_const_slot(name: &'static str) -> usize {
+    static SLOTS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<&'static str, usize>>,
+    > = std::sync::OnceLock::new();
+    let map = SLOTS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+    let mut guard = map.lock().unwrap();
+    *guard.entry(name).or_insert_with(|| {
+        let p = cfstring_from_str(name);
+        Box::into_raw(Box::new(p)) as usize
+    })
+}
+
+extern "C" fn foundation_user_name() -> Id {
+    let name = std::env::var("USER")
+        .or_else(|_| std::env::var("LOGNAME"))
+        .unwrap_or_else(|_| "user".to_string());
+    cfstring_from_str(&name).cast_mut().cast()
+}
+
+extern "C" fn foundation_home_directory_for_user(_user: Id) -> Id {
+    foundation_home_directory()
+}
+
+extern "C" fn foundation_mouse_in_rect(
+    p: classes::NSPoint,
+    r: classes::NSRect,
+    _flipped: bool,
+) -> bool {
+    classes::foundation_point_in_rect(p, r)
 }
 
 #[cfg(test)]

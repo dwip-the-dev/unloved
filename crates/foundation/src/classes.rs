@@ -15,7 +15,8 @@ use unloved_corefoundation::{
     cf_payload_ref, cfstring_from_str, cfstring_to_rust, CfPayload,
 };
 use unloved_objc::{
-    class_get_name, register_native_class, sel_get_name, sel_register_name, Id, ObjcObject, Sel,
+    class_get_name, objc_alloc_instance, objc_get_class, register_native_class, sel_get_name,
+    sel_register_name, Id, ObjcObject, Sel,
 };
 
 pub static mut NS_COCOA_ERROR_DOMAIN: usize = 0;
@@ -416,11 +417,49 @@ extern "C" fn ns_user_defaults_init_with_suite(this: Id, _cmd: Sel, _suite: Id) 
 
 extern "C" fn ns_user_defaults_object_for_key(_this: Id, _cmd: Sel, key: Id) -> Id {
     let k = cfstring_to_rust(key.cast()).unwrap_or_default();
-    user_defaults()
+    if std::env::var_os("UNLOVED_TRACE_DEFAULTS").is_some() {
+        eprintln!("[DEFAULTS] objectForKey: {k}");
+    }
+    let stored = user_defaults()
         .lock()
         .ok()
         .and_then(|m| m.get(&k).copied())
-        .unwrap_or(0) as Id
+        .unwrap_or(0);
+    if stored != 0 {
+        return stored as Id;
+    }
+    // KeyboardShortcuts.Shortcut is Codable with the two Carbon fields.
+    // Maccy provides initial shortcuts through Name(initial:), which writes
+    // them to UserDefaults on first access; seed them when no saved value
+    // exists so global hotkeys are actually registered.
+    let shortcut_json = match k.as_str() {
+        "KeyboardShortcuts_popup" => Some(r#"{"carbonKeyCode":8,"carbonModifiers":768}"#),
+        "KeyboardShortcuts_pin" => Some(r#"{"carbonKeyCode":35,"carbonModifiers":2048}"#),
+        "KeyboardShortcuts_delete" => Some(r#"{"carbonKeyCode":51,"carbonModifiers":2048}"#),
+        "KeyboardShortcuts_togglePreview" => Some(r#"{"carbonKeyCode":49,"carbonModifiers":4096}"#),
+        _ => None,
+    };
+    if let Some(json) = shortcut_json {
+        let cls = unsafe { objc_get_class(c"NSString".as_ptr()) };
+        if !cls.is_null() {
+            let raw = objc_alloc_instance(cls);
+            if !raw.is_null() {
+                let c_json = CString::new(json).unwrap_or_default();
+                let init_sel = sel_register_name(c"initWithUTF8String:".as_ptr());
+                let msg_send = unloved_objc::resolve_objc_symbol("objc_msgSend").unwrap_or(0);
+                let init: extern "C" fn(Id, Sel, *const c_char) -> Id =
+                    unsafe { std::mem::transmute(msg_send) };
+                let obj = init(raw, init_sel, c_json.as_ptr());
+                if !obj.is_null() {
+                    if let Ok(mut m) = user_defaults().lock() {
+                        m.insert(k, obj as usize);
+                    }
+                    return obj;
+                }
+            }
+        }
+    }
+    0 as Id
 }
 
 extern "C" fn ns_user_defaults_set_object(_this: Id, _cmd: Sel, val: Id, key: Id) {
@@ -444,6 +483,21 @@ extern "C" fn ns_user_defaults_set_object(_this: Id, _cmd: Sel, val: Id, key: Id
 
 extern "C" fn ns_user_defaults_remove_object_for_key(this: Id, cmd: Sel, key: Id) {
     ns_user_defaults_set_object(this, cmd, ptr::null_mut(), key);
+}
+
+extern "C" fn ns_user_defaults_register_defaults(_this: Id, _cmd: Sel, dict: Id) {
+    if dict.is_null() {
+        return;
+    }
+    let entries = unloved_corefoundation::cf_dictionary_entries(dict.cast());
+    if let Ok(mut map) = user_defaults().lock() {
+        for (k, v_addr) in entries {
+            if !map.contains_key(&k) && v_addr != 0 {
+                unloved_objc::objc_retain(v_addr as Id);
+                map.insert(k, v_addr);
+            }
+        }
+    }
 }
 
 extern "C" fn ns_user_defaults_dictionary_rep(_this: Id, _cmd: Sel) -> Id {
@@ -1253,6 +1307,21 @@ pub fn register_extended_foundation_classes() {
         &[("UUIDString", nsuuid_uuid_string as *const () as usize)],
         &[("UUID", nsuuid_singleton as *const () as usize)],
     );
+    extern "C" fn ns_notif_add_observer_block(
+        _this: Id,
+        _cmd: Sel,
+        _name: Id,
+        _obj: Id,
+        _queue: Id,
+        _block: Id,
+    ) -> Id {
+        // Return a real NSObject observer token so callers can safely retain/remove it.
+        let cls = unsafe { unloved_objc::objc_get_class(c"NSObject".as_ptr()) };
+        if cls.is_null() {
+            return ptr::null_mut();
+        }
+        unloved_objc::objc_alloc_instance(cls)
+    }
     register_native_class(
         "NSNotificationCenter",
         Some("NSObject"),
@@ -1261,6 +1330,10 @@ pub fn register_extended_foundation_classes() {
             (
                 "addObserver:selector:name:object:",
                 ns_noop_void as *const () as usize,
+            ),
+            (
+                "addObserverForName:object:queue:usingBlock:",
+                ns_notif_add_observer_block as *const () as usize,
             ),
             (
                 "postNotificationName:object:",
@@ -1338,6 +1411,10 @@ pub fn register_extended_foundation_classes() {
             (
                 "removeObjectForKey:",
                 ns_user_defaults_remove_object_for_key as *const () as usize,
+            ),
+            (
+                "registerDefaults:",
+                ns_user_defaults_register_defaults as *const () as usize,
             ),
             (
                 "dictionaryRepresentation",
@@ -1622,11 +1699,159 @@ pub fn register_extended_foundation_classes() {
         ],
     );
 
+    extern "C" fn ns_attr_str_init_with_string_attrs(
+        this: Id,
+        _cmd: Sel,
+        _s: Id,
+        _attrs: Id,
+    ) -> Id {
+        this
+    }
+    register_native_class(
+        "NSAttributedString",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            (
+                "initWithString:attributes:",
+                ns_attr_str_init_with_string_attrs as *const () as usize,
+            ),
+            ("description", ns_noop_id as *const () as usize),
+        ],
+        &[],
+    );
+    struct NsTimerEntry {
+        timer_obj: usize,
+        target: usize,
+        sel: usize,
+        user_info: usize,
+        cf_timer: usize,
+        valid: bool,
+    }
+    fn ns_timers() -> &'static Mutex<HashMap<usize, NsTimerEntry>> {
+        static TIMERS: OnceLock<Mutex<HashMap<usize, NsTimerEntry>>> = OnceLock::new();
+        TIMERS.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+    extern "C" fn ns_timer_callout(_cf_timer: *mut c_void, info: *mut c_void) {
+        let timer_id = info as usize;
+        let call = ns_timers().lock().ok().and_then(|map| {
+            let e = map.get(&timer_id)?;
+            if !e.valid || e.target == 0 || e.sel == 0 {
+                return None;
+            }
+            Some((e.timer_obj, e.target, e.sel))
+        });
+        let Some((timer_obj, target, sel)) = call else {
+            return;
+        };
+        let imp = unloved_objc::objc_lookup_imp_quiet(target as Id, sel as Sel);
+        if imp != 0 {
+            let f: extern "C" fn(Id, Sel, Id) =
+                unsafe { std::mem::transmute::<usize, extern "C" fn(Id, Sel, Id)>(imp) };
+            f(target as Id, sel as Sel, timer_obj as Id);
+        }
+    }
+    extern "C" fn ns_timer_invalidate(this: Id, _cmd: Sel) {
+        let id = this as usize;
+        let cf_timer = ns_timers().lock().ok().and_then(|mut map| {
+            let entry = map.get_mut(&id)?;
+            entry.valid = false;
+            Some(entry.cf_timer)
+        });
+        if let Some(cf) = cf_timer {
+            if cf != 0 {
+                unloved_corefoundation::runloop::rl_timer_invalidate(cf as *mut c_void);
+            }
+        }
+    }
+    extern "C" fn ns_timer_is_valid(this: Id, _cmd: Sel) -> bool {
+        ns_timers()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&(this as usize)).map(|e| e.valid))
+            .unwrap_or(false)
+    }
+    extern "C" fn ns_timer_user_info(this: Id, _cmd: Sel) -> Id {
+        ns_timers()
+            .lock()
+            .ok()
+            .and_then(|map| map.get(&(this as usize)).map(|e| e.user_info as Id))
+            .unwrap_or(ptr::null_mut())
+    }
+    extern "C" fn ns_timer_fire(this: Id, _cmd: Sel) {
+        ns_timer_callout(ptr::null_mut(), this.cast());
+    }
+    extern "C" fn ns_timer_scheduled(
+        cls: Id,
+        _cmd: Sel,
+        interval: f64,
+        target: Id,
+        sel: Sel,
+        user_info: Id,
+        repeats: bool,
+    ) -> Id {
+        let timer_obj = unloved_objc::objc_alloc_instance(cls.cast());
+        if timer_obj.is_null() {
+            return ptr::null_mut();
+        }
+        let now = unloved_corefoundation::cf_absolute_time_get_current();
+        let clamped_interval = interval.max(0.01);
+        let repeat_interval = if repeats { clamped_interval } else { 0.0 };
+        let mut ctx = unloved_corefoundation::runloop::CFRunLoopTimerContext {
+            version: 0,
+            info: timer_obj.cast(),
+            retain: None,
+            release: None,
+            copy_description: None,
+        };
+        let cf_timer = unloved_corefoundation::runloop::rl_timer_create(
+            ptr::null(),
+            now + clamped_interval,
+            repeat_interval,
+            0,
+            0,
+            Some(ns_timer_callout),
+            &raw mut ctx,
+        );
+        if let Ok(mut map) = ns_timers().lock() {
+            map.insert(
+                timer_obj as usize,
+                NsTimerEntry {
+                    timer_obj: timer_obj as usize,
+                    target: target as usize,
+                    sel: sel as usize,
+                    user_info: user_info as usize,
+                    cf_timer: cf_timer as usize,
+                    valid: true,
+                },
+            );
+        }
+        let rl = unloved_corefoundation::runloop::rl_get_main();
+        if !rl.is_null() && !cf_timer.is_null() {
+            unloved_corefoundation::runloop::rl_add_timer(rl, cf_timer, ptr::null());
+        }
+        timer_obj
+    }
+    register_native_class(
+        "NSTimer",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            ("invalidate", ns_timer_invalidate as *const () as usize),
+            ("isValid", ns_timer_is_valid as *const () as usize),
+            ("userInfo", ns_timer_user_info as *const () as usize),
+            ("fire", ns_timer_fire as *const () as usize),
+            ("description", ns_noop_id as *const () as usize),
+        ],
+        &[(
+            "scheduledTimerWithTimeInterval:target:selector:userInfo:repeats:",
+            ns_timer_scheduled as *const () as usize,
+        )],
+    );
     for name in [
         "NSKeyedArchiver",
         "NSKeyedUnarchiver",
         "NSAppleEventManager",
-        "NSAttributedString",
         "NSCharacterSet",
         "NSConstantIntegerNumber",
         "NSDecimalNumber",
@@ -1640,7 +1865,6 @@ pub fn register_extended_foundation_classes() {
         "NSMutableSet",
         "NSSortDescriptor",
         "NSTask",
-        "NSTimer",
         "NSValue",
         "OS_object",
         "OS_dispatch_object",

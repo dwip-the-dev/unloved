@@ -15,10 +15,13 @@ members = [
     "crates/corefoundation",
     "crates/coregraphics",
     "crates/coretext",
+    "crates/appintents",
     "crates/appkit",
     "crates/metal",
     "crates/security",
     "crates/swift",
+    "crates/swiftdata",
+    "crates/swiftui",
     "crates/graphics",
     "crates/window",
     "crates/networking",
@@ -49,6 +52,7 @@ libc = "0.2"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 softbuffer = "0.4"
+tikv-jemallocator = "0.6"
 thiserror = "2.0"
 toml = "1.2"
 tracing = "0.1"
@@ -72,10 +76,13 @@ unloved-foundation = { path = "crates/foundation" }
 unloved-corefoundation = { path = "crates/corefoundation" }
 unloved-coregraphics = { path = "crates/coregraphics" }
 unloved-coretext = { path = "crates/coretext" }
+unloved-appintents = { path = "crates/appintents" }
 unloved-appkit = { path = "crates/appkit" }
 unloved-metal = { path = "crates/metal" }
 unloved-security = { path = "crates/security" }
 unloved-swift = { path = "crates/swift" }
+unloved-swiftdata = { path = "crates/swiftdata" }
+unloved-swiftui = { path = "crates/swiftui" }
 unloved-graphics = { path = "crates/graphics" }
 unloved-window = { path = "crates/window" }
 unloved-networking = { path = "crates/networking" }
