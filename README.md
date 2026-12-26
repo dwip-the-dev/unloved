@@ -48,7 +48,7 @@ Instead, Unloved is a **modular user-space HLE (High-Level Emulation) compatibil
    - Real Objective-C runtime with class/metaclass registration, selector interning, x86_64 assembly trampolines for `objc_msgSend` / `objc_msgSendSuper2` / `objc_msgSend_stret`, weak refs, and associated objects.
    - Swift 5/6 runtime ABI support: metadata/value witness tables, ARC (`swift_retain`/`swift_release`), `String`/`Array`/`Dictionary`/`URL` bridging, `_SwiftValue` heap-boxing for non-inline structs, `swift_dynamicCast`, and `swiftcc` x86_64 thunks (indirect `rax` returns and `r13` `self`).
    - CoreFoundation & Foundation subsets (`CFString`, `CFArray`, `CFDictionary`, `CFURL`, `CFRunLoop`, `NSTimer` backed by `CFRunLoopTimer`, `NSBundle`, `NSFileManager`, `NSProcessInfo`, `NSURL`, `NSSearchPathForDirectoriesInDomains`, etc.).
-   - SwiftUI, SwiftData & AppIntents foundations (`swiftui`, `swiftdata`, `appintents`): `State`/`Binding`/`Bindable`/`FocusState`/`EnvironmentValues`, `Binding(get:set:)`, SwiftUI metadata & field-offset tables (`metadata.rs`), `LocalizedStringKey`/`Color`/`Font`/resilient `FWC` enum tags (`styles.rs`), `UNLOVED_TRACE_SWIFTUI` fallback tracer (`trace.rs`), `ViewNode` builders (`Frame`/`Opacity`/`Border`/`Badge` + flex `Spacer`) & `ab_glyph` renderer, general `__swift5_proto` `SwiftUI.View` discovery & `swiftcc` `View.body` evaluator, `ModelContainer`/`ModelContext` CRUD with JSON persistence, and Wayland/X11-synced `NSPasteboard` (`wl-paste`/`wl-copy`, `xclip`/`xsel` fallback) with persistent JSON history and keyboard shortcuts (`Up`/`Down`/`Enter`, `Ctrl+P` pin, `Ctrl+D` delete, `Ctrl/Cmd+1..9` quick copy).
+   - SwiftUI, SwiftData & AppIntents foundations (`swiftui`, `swiftdata`, `appintents`): `State`/`Binding`/`Bindable`/`FocusState`/`EnvironmentValues`, `Binding(get:set:)`, SwiftUI metadata & field-offset tables (`metadata.rs`), `LocalizedStringKey`/`Color`/`Font`/resilient `FWC` enum tags (`styles.rs`), `compat_syms.rs` (bringing Maccy 2.8.0 SwiftUI fallback stubs from `188` to **`0`**), `UNLOVED_TRACE_SWIFTUI` fallback tracer (`trace.rs`), `ViewNode` builders & `ab_glyph` renderer, general `__swift5_proto` `SwiftUI.View` discovery & `swiftcc` `View.body` evaluator, `ModelContainer`/`ModelContext` CRUD with JSON persistence, and the complete persistent Wayland/X11 `clipboard_ui.rs` host (`Light`/`Dark` Mode, fuzzy search, pinned separation, relative timestamps, item classification, multi-line Preview pane, Preferences view, 2-step `Clear` confirm, `Up`/`Down`/`Home`/`End`/`PageUp`/`PageDown`/`Enter`/`Tab`/`Ctrl+,`/`Ctrl+P`/`Ctrl+D`/`Ctrl/Cmd+1..9`).
    - Carbon global hotkey registry (`RegisterEventHotKey`, `InstallEventHandler`, etc.) wired into `winit` keyboard events.
 
 4. **Graphics, Text, Metal & Desktop Integration (`coregraphics`, `coretext`, `metal`, `appkit`, `graphics`, `window`)**
@@ -145,14 +145,14 @@ cargo test --workspace
 
 ---
 
-## v0.3 Compatibility Matrix
+## v0.4 Compatibility Matrix
 
 | Target | Arch | Status | Notes |
 | --- | --- | --- | --- |
-| **LocalSend.app** (Flutter) | `x86_64` | **Functional** | UI, Light/Dark mode, scrolling, discovery, `kdialog` picker, PC ↔ Phone HTTPS transfers verified |
-| **LocalSend-1.19.1.dmg** | `x86_64` | **Functional** | Runs directly from pure-Rust UDIF+zlib+HFS+ extractor (`v0.2`) |
-| **Maccy 2.8.0** (SwiftUI + SwiftData) | `x86_64` | **Partially working** | 2,579/2,579 symbols resolved (SwiftUI fallbacks reduced 188 → 131); discovers all 66 `SwiftUI.View` types; runs `FloatingPanelRootView.body -> ContentView.body` live; interactive `450x800` `'Maccy'` window with Wayland/X11 clipboard sync, JSON persistence, search, pin/delete, `Up`/`Down`/`Enter`, `Ctrl/Cmd+1..9`, and dynamic `Clear` button (`AttributeGraph` lowering for remaining 64 views WIP) |
-| **Hello World Mach-O** | `x86_64` | **Functional** | Executes and exits cleanly |
+| **LocalSend.app** (Flutter) | `x86_64` | **Functional (Gold)** | UI, Light/Dark mode, scrolling, discovery, `kdialog` picker, PC ↔ Phone HTTPS transfers verified |
+| **LocalSend-1.19.1.dmg** | `x86_64` | **Functional (Gold)** | Runs directly from pure-Rust UDIF+zlib+HFS+ extractor (`v0.2`) |
+| **Maccy 2.8.0** (SwiftUI + SwiftData) | `x86_64` | **Functional (Gold)** | 2,579/2,579 symbols resolved, **0** SwiftUI fallback stubs; discovers 66 `SwiftUI.View` types, runs `FloatingPanelRootView.body -> ContentView.body` live; full Light/Dark Mode, fuzzy search, pinned divider, multi-line Preview pane, Preferences view, Wayland/X11 persistence, 2-step Clear, full keyboard navigation & `Ctrl/Cmd+1..9` quick copy (`AttributeGraph` native lowering of remaining 64 views remains on roadmap) |
+| **Hello World Mach-O** | `x86_64` | **Functional (Silver)** | Executes and exits cleanly |
 | **General macOS apps** | `x86_64` | Experimental | HLE surface grows with each real target app |
 | **ARM64 / Apple Silicon slices** | `arm64` | Inspection only | Execution not yet implemented |
 

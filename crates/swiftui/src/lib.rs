@@ -3,6 +3,8 @@
 //! and basic framebuffer layout/painting).
 
 pub mod builders;
+pub mod clipboard_ui;
+pub mod compat_syms;
 pub mod dynamic;
 pub mod engine;
 pub mod metadata;

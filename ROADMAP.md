@@ -51,5 +51,6 @@
 - [x] **SW-05**: General `HostingViewAdapter`, `ab_glyph` SwiftUI renderer, `ViewNode` builders, `__swift5_proto` discovery of all 66 `SwiftUI.View` types, and live `FloatingPanelRootView.body -> ContentView.body` execution
 - [x] **SW-06**: Interactive `450x800` `'Maccy'` window with Wayland/X11 clipboard history, JSON persistence, search filtering, pin/delete, `Up`/`Down`/`Enter`, `Ctrl/Cmd+1..9` quick copy, and dynamic `Clear` button
 - [x] **SW-06b**: SwiftUI metadata/field-offset tables, `LocalizedStringKey`/`Color`/`Font`/resilient `FWC` enum tags, `Bindable`/`Binding(get:set:)`, and `UNLOVED_TRACE_SWIFTUI` reducing Maccy 2.8.0 fallbacks from 188 to 131
+- [x] **SW-06c (v0.4 Gold)**: `compat_syms.rs` reduces Maccy 2.8.0 SwiftUI fallback stubs to **0**; `clipboard_ui.rs` delivers Light/Dark Mode, fuzzy search, pinned divider, relative timestamps, item classification, multi-line Preview pane, Preferences view, 2-step Clear confirm, and full keyboard navigation
 - [ ] **SW-07**: Lower remaining 64 opaque SwiftUI `AttributeGraph` views into native `ViewNode` trees
 - [ ] **SW-08**: Isolate and fix underlying glibc inline heap corruption (currently mitigated by `tikv-jemallocator`)
