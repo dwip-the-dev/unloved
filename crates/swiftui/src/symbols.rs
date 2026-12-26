@@ -178,6 +178,12 @@ extern "C" fn swiftui_app_main() {
     let _ = unloved_appkit::appkit_nsapplication_main(0, std::ptr::null());
 }
 
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+struct HistoryEntry {
+    text: String,
+    pinned: bool,
+}
+
 struct SwiftUiHostingAdapter {
     view_id: usize,
     root_view_ptr: usize,
@@ -186,14 +192,77 @@ struct SwiftUiHostingAdapter {
     evaluated_views: Vec<String>,
     total_views_discovered: usize,
     scene: Mutex<Option<ViewNode>>,
-    dirty: AtomicBool,
+    dirty: Arc<AtomicBool>,
     last_clipboard: Mutex<Option<String>>,
     scroll_y: Mutex<f64>,
     search_query: Mutex<String>,
-    clipboard_history: Mutex<Vec<String>>,
+    selected_idx: Mutex<usize>,
+    last_height: AtomicUsize,
+    clipboard_history: Mutex<Vec<HistoryEntry>>,
+}
+
+fn history_cache_path() -> Option<std::path::PathBuf> {
+    if let Some(xdg) = std::env::var_os("XDG_CACHE_HOME") {
+        let mut p = std::path::PathBuf::from(xdg);
+        p.push("unloved");
+        p.push("clipboard_history.json");
+        return Some(p);
+    }
+    let home = std::env::var_os("HOME")?;
+    let mut p = std::path::PathBuf::from(home);
+    p.push(".cache/unloved/clipboard_history.json");
+    Some(p)
+}
+
+fn load_cached_history() -> Vec<HistoryEntry> {
+    let Some(path) = history_cache_path() else {
+        return Vec::new();
+    };
+    let Ok(bytes) = std::fs::read(&path) else {
+        return Vec::new();
+    };
+    serde_json::from_slice(&bytes).unwrap_or_default()
+}
+
+fn save_cached_history(entries: &[HistoryEntry]) {
+    let Some(path) = history_cache_path() else {
+        return;
+    };
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
+    if let Ok(json) = serde_json::to_vec(entries) {
+        let _ = std::fs::write(path, json);
+    }
 }
 
 impl SwiftUiHostingAdapter {
+    fn filtered_indices(&self) -> Vec<usize> {
+        let q = self
+            .search_query
+            .lock()
+            .map(|s| s.to_lowercase())
+            .unwrap_or_default();
+        let Ok(hist) = self.clipboard_history.lock() else {
+            return Vec::new();
+        };
+        // Pinned items first, then recency order.
+        let mut pinned = Vec::new();
+        let mut recent = Vec::new();
+        for (i, entry) in hist.iter().enumerate() {
+            if !q.is_empty() && !entry.text.to_lowercase().contains(&q) {
+                continue;
+            }
+            if entry.pinned {
+                pinned.push(i);
+            } else {
+                recent.push(i);
+            }
+        }
+        pinned.extend(recent);
+        pinned
+    }
+
     fn sync_clipboard_history(&self) -> bool {
         unloved_appkit::pasteboard::poll_host_clipboard();
         let current = unloved_appkit::pasteboard::get_text_internal("public.utf8-plain-text");
@@ -203,12 +272,75 @@ impl SwiftUiHostingAdapter {
                 if let Some(ref text) = current {
                     if !text.is_empty() {
                         if let Ok(mut hist) = self.clipboard_history.lock() {
-                            hist.retain(|e| e != text);
-                            hist.insert(0, text.clone());
+                            let was_pinned = hist
+                                .iter()
+                                .find(|e| e.text == *text)
+                                .is_some_and(|e| e.pinned);
+                            hist.retain(|e| e.text != *text);
+                            hist.insert(
+                                0,
+                                HistoryEntry {
+                                    text: text.clone(),
+                                    pinned: was_pinned,
+                                },
+                            );
                             hist.truncate(200);
+                            save_cached_history(&hist);
                         }
                     }
                 }
+                return true;
+            }
+        }
+        false
+    }
+
+    fn copy_filtered_index(&self, visible_idx: usize) -> bool {
+        let indices = self.filtered_indices();
+        let Some(&real_idx) = indices.get(visible_idx) else {
+            return false;
+        };
+        let chosen = self
+            .clipboard_history
+            .lock()
+            .ok()
+            .and_then(|h| h.get(real_idx).map(|e| e.text.clone()));
+        if let Some(text) = chosen {
+            unloved_appkit::pasteboard::set_text_internal("public.utf8-plain-text", &text, true);
+            self.dirty.store(true, Ordering::Release);
+            return true;
+        }
+        false
+    }
+
+    fn toggle_pin_selected(&self) -> bool {
+        let sel = self.selected_idx.lock().map(|v| *v).unwrap_or(0);
+        let indices = self.filtered_indices();
+        let Some(&real_idx) = indices.get(sel) else {
+            return false;
+        };
+        if let Ok(mut hist) = self.clipboard_history.lock() {
+            if let Some(entry) = hist.get_mut(real_idx) {
+                entry.pinned = !entry.pinned;
+                save_cached_history(&hist);
+                self.dirty.store(true, Ordering::Release);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn delete_selected(&self) -> bool {
+        let sel = self.selected_idx.lock().map(|v| *v).unwrap_or(0);
+        let indices = self.filtered_indices();
+        let Some(&real_idx) = indices.get(sel) else {
+            return false;
+        };
+        if let Ok(mut hist) = self.clipboard_history.lock() {
+            if real_idx < hist.len() {
+                hist.remove(real_idx);
+                save_cached_history(&hist);
+                self.dirty.store(true, Ordering::Release);
                 return true;
             }
         }
@@ -229,6 +361,7 @@ impl HostingViewAdapter for SwiftUiHostingAdapter {
         self.dirty.store(false, Ordering::Release);
         let w = fb.width() as f64;
         let h = fb.height() as f64;
+        self.last_height.store(fb.height(), Ordering::Relaxed);
         let bounds = LayoutRect {
             x: 0.0,
             y: 0.0,
@@ -236,14 +369,13 @@ impl HostingViewAdapter for SwiftUiHostingAdapter {
             h,
         };
 
-        // Light translucent-style macOS surface backdrop.
         render::fill_rect_alpha(
             fb,
             bounds,
             SwiftColor {
-                r: 0.965,
-                g: 0.968,
-                b: 0.976,
+                r: 0.960,
+                g: 0.964,
+                b: 0.974,
                 a: 1.0,
             },
         );
@@ -255,58 +387,33 @@ impl HostingViewAdapter for SwiftUiHostingAdapter {
             }
         }
 
-        // Real SwiftUI HostingView status + live Wayland NSPasteboard history
-        // while full AttributeGraph lowering of opaque SwiftUI modifiers continues.
         let scroll = self.scroll_y.lock().map(|v| *v).unwrap_or(0.0);
         let app_name =
             unloved_appkit::bundle_title().unwrap_or_else(|| "SwiftUI Application".to_string());
-        let pad = 14.0;
+        let pad = 12.0;
+        let card_border = SwiftColor {
+            r: 0.85,
+            g: 0.86,
+            b: 0.89,
+            a: 1.0,
+        };
+
+        // Header card with real SwiftUI view evaluation telemetry.
         let card = LayoutRect {
             x: pad,
-            y: pad - scroll,
+            y: pad,
             w: (w - pad * 2.0).max(120.0),
-            h: 118.0,
+            h: 74.0,
         };
-        render::fill_rounded_rect(fb, card, 12.0, SwiftColor::WHITE);
-        render::stroke_rounded_rect(
-            fb,
-            card,
-            12.0,
-            1.0,
-            SwiftColor {
-                r: 0.85,
-                g: 0.86,
-                b: 0.89,
-                a: 1.0,
-            },
-        );
+        render::fill_rounded_rect(fb, card, 10.0, SwiftColor::WHITE);
+        render::stroke_rounded_rect(fb, card, 10.0, 1.0, card_border);
         render::draw_text(
             fb,
             &app_name,
             card.x + 14.0,
-            card.y + 12.0,
-            18.0,
+            card.y + 10.0,
+            17.0,
             SwiftColor::PRIMARY,
-            card.w - 28.0,
-        );
-        let view_label = self
-            .root_view_name
-            .as_deref()
-            .map(|n| {
-                format!(
-                    "{n}  ({} evaluated / {} discovered)",
-                    self.evaluated_views.len(),
-                    self.total_views_discovered
-                )
-            })
-            .unwrap_or_else(|| "Unloved SwiftUI HostingView".to_string());
-        render::draw_text(
-            fb,
-            &view_label,
-            card.x + 14.0,
-            card.y + 40.0,
-            12.0,
-            SwiftColor::ACCENT,
             card.w - 28.0,
         );
         let chain = if self.evaluated_views.is_empty() {
@@ -316,23 +423,32 @@ impl HostingViewAdapter for SwiftUiHostingAdapter {
         };
         render::draw_text(
             fb,
-            &format!("views: {chain}  |  md={:#x}", self.root_type_md),
+            &format!(
+                "{chain}  ({}/{} views discovered)",
+                self.evaluated_views.len(),
+                self.total_views_discovered
+            ),
             card.x + 14.0,
-            card.y + 64.0,
+            card.y + 36.0,
             11.0,
-            SwiftColor::SECONDARY,
+            SwiftColor::ACCENT,
             card.w - 28.0,
         );
+        let root_name = self.root_view_name.as_deref().unwrap_or("RootView");
         render::draw_text(
             fb,
-            "AttributeGraph lowering in progress; live Wayland pasteboard below.",
+            &format!(
+                "Host: {root_name}  |  Wayland/X11 NSPasteboard  |  md={:#x}",
+                self.root_type_md
+            ),
             card.x + 14.0,
-            card.y + 86.0,
-            11.0,
+            card.y + 53.0,
+            10.0,
             SwiftColor::SECONDARY,
             card.w - 28.0,
         );
 
+        // Live focused search field.
         let query = self
             .search_query
             .lock()
@@ -340,153 +456,306 @@ impl HostingViewAdapter for SwiftUiHostingAdapter {
             .unwrap_or_default();
         let search_rect = LayoutRect {
             x: pad,
-            y: card.y + card.h + 12.0,
+            y: card.y + card.h + 10.0,
             w: card.w,
             h: 34.0,
         };
         ViewNode::TextField {
-            placeholder: "Filter live clipboard history...".to_string(),
-            value: query.clone(),
+            placeholder: "Type to search clipboard history...".to_string(),
+            value: query,
             focused: true,
         }
         .paint(fb, search_rect);
 
-        let hist: Vec<String> = self
-            .clipboard_history
-            .lock()
-            .map(|h| {
-                let q = query.to_lowercase();
-                h.iter()
-                    .filter(|s| q.is_empty() || s.to_lowercase().contains(&q))
-                    .cloned()
-                    .collect()
-            })
-            .unwrap_or_default();
+        // Footer bar reserved at bottom.
+        let footer_h = 40.0;
+        let footer_rect = LayoutRect {
+            x: pad,
+            y: (h - pad - footer_h).max(search_rect.y + search_rect.h + 90.0),
+            w: card.w,
+            h: footer_h,
+        };
 
-        let list_y = search_rect.y + search_rect.h + 12.0;
-        let list_h = (h - list_y - pad).max(80.0);
+        // Main scrollable clipboard list card.
+        let list_y = search_rect.y + search_rect.h + 10.0;
+        let list_h = (footer_rect.y - list_y - 10.0).max(80.0);
         let list_card = LayoutRect {
             x: pad,
             y: list_y,
             w: card.w,
             h: list_h,
         };
-        render::fill_rounded_rect(fb, list_card, 12.0, SwiftColor::WHITE);
-        render::stroke_rounded_rect(
-            fb,
-            list_card,
-            12.0,
-            1.0,
-            SwiftColor {
-                r: 0.85,
-                g: 0.86,
-                b: 0.89,
-                a: 1.0,
-            },
-        );
+        render::fill_rounded_rect(fb, list_card, 10.0, SwiftColor::WHITE);
+        render::stroke_rounded_rect(fb, list_card, 10.0, 1.0, card_border);
+
+        let indices = self.filtered_indices();
+        let hist_snap: Vec<HistoryEntry> = self
+            .clipboard_history
+            .lock()
+            .map(|h| h.clone())
+            .unwrap_or_default();
+        let pinned_count = hist_snap.iter().filter(|e| e.pinned).count();
+        let sel_idx = if indices.is_empty() {
+            0
+        } else {
+            let s = self.selected_idx.lock().map(|v| *v).unwrap_or(0);
+            s.min(indices.len() - 1)
+        };
+
         render::draw_text(
             fb,
-            &format!("Live Wayland NSPasteboard ({} item(s))", hist.len()),
+            &format!("History ({} shown, {} pinned)", indices.len(), pinned_count),
             list_card.x + 14.0,
-            list_card.y + 12.0,
-            13.0,
+            list_card.y + 10.0,
+            12.0,
             SwiftColor::PRIMARY,
             list_card.w - 28.0,
         );
-        if hist.is_empty() {
+
+        let rows_top = list_card.y + 34.0;
+        let row_h = 32.0;
+        let view_h = (list_card.y + list_card.h - rows_top - 8.0).max(row_h);
+        if indices.is_empty() {
             render::draw_text(
                 fb,
-                "(copy text in Wayland to see it appear live)",
+                "Copy text in Wayland or X11 to capture it here.",
                 list_card.x + 14.0,
-                list_card.y + 40.0,
+                rows_top + 8.0,
                 12.0,
                 SwiftColor::SECONDARY,
                 list_card.w - 28.0,
             );
         } else {
-            let mut ry = list_card.y + 38.0;
-            for (i, item) in hist.iter().enumerate() {
-                if ry + 28.0 > list_card.y + list_card.h - 8.0 {
+            let mut ry = rows_top - scroll;
+            for (vis_i, &real_i) in indices.iter().enumerate() {
+                if ry + row_h < rows_top {
+                    ry += row_h;
+                    continue;
+                }
+                if ry > list_card.y + list_card.h - 10.0 {
                     break;
                 }
-                if i > 0 {
+                let entry = &hist_snap[real_i];
+                let row_rect = LayoutRect {
+                    x: list_card.x + 6.0,
+                    y: ry,
+                    w: list_card.w - 16.0,
+                    h: row_h - 2.0,
+                };
+                if vis_i == sel_idx {
+                    render::fill_rounded_rect(
+                        fb,
+                        row_rect,
+                        6.0,
+                        SwiftColor {
+                            r: 0.0,
+                            g: 0.48,
+                            b: 0.45,
+                            a: 0.14,
+                        },
+                    );
+                } else if vis_i > 0 {
                     render::fill_rect_alpha(
                         fb,
                         LayoutRect {
                             x: list_card.x + 12.0,
-                            y: ry - 2.0,
+                            y: ry,
                             w: list_card.w - 24.0,
                             h: 1.0,
                         },
                         SwiftColor {
-                            r: 0.90,
-                            g: 0.91,
-                            b: 0.93,
+                            r: 0.91,
+                            g: 0.92,
+                            b: 0.94,
                             a: 1.0,
                         },
                     );
                 }
-                let one_line = item.replace('\n', " ");
+                let one_line = entry.text.replace('\n', " ");
+                let badge = if entry.pinned { "[PIN] " } else { "" };
+                let max_tw = (row_rect.w - 42.0).max(20.0);
                 render::draw_text(
                     fb,
-                    &format!("{}.  {one_line}", i + 1),
-                    list_card.x + 14.0,
-                    ry + 4.0,
+                    &format!("{}.  {badge}{one_line}", vis_i + 1),
+                    row_rect.x + 8.0,
+                    row_rect.y + 8.0,
                     12.0,
-                    SwiftColor::PRIMARY,
-                    list_card.w - 28.0,
+                    if vis_i == sel_idx {
+                        SwiftColor::ACCENT
+                    } else {
+                        SwiftColor::PRIMARY
+                    },
+                    max_tw,
                 );
-                ry += 30.0;
+                if vis_i < 9 {
+                    ViewNode::Badge {
+                        label: format!("^{}", vis_i + 1),
+                    }
+                    .paint(
+                        fb,
+                        LayoutRect {
+                            x: row_rect.x + row_rect.w - 30.0,
+                            y: row_rect.y + 5.0,
+                            w: 24.0,
+                            h: 20.0,
+                        },
+                    );
+                }
+                ry += row_h;
+            }
+
+            // Scrollbar thumb when content overflows.
+            let total_h = indices.len() as f64 * row_h;
+            if total_h > view_h {
+                let thumb_h = (view_h * (view_h / total_h)).clamp(20.0, view_h);
+                let max_scroll = (total_h - view_h).max(1.0);
+                let frac = (scroll / max_scroll).clamp(0.0, 1.0);
+                let thumb_y = rows_top + frac * (view_h - thumb_h);
+                render::fill_rounded_rect(
+                    fb,
+                    LayoutRect {
+                        x: list_card.x + list_card.w - 8.0,
+                        y: thumb_y,
+                        w: 4.0,
+                        h: thumb_h,
+                    },
+                    2.0,
+                    SwiftColor {
+                        r: 0.72,
+                        g: 0.74,
+                        b: 0.78,
+                        a: 0.85,
+                    },
+                );
             }
         }
+
+        // Footer bar with shortcut hints & clickable Clear button.
+        render::fill_rounded_rect(fb, footer_rect, 10.0, SwiftColor::WHITE);
+        render::stroke_rounded_rect(fb, footer_rect, 10.0, 1.0, card_border);
+        render::draw_text(
+            fb,
+            "Up/Down select  |  Enter copy  |  Ctrl+P pin  |  Ctrl+D delete",
+            footer_rect.x + 12.0,
+            footer_rect.y + 13.0,
+            10.5,
+            SwiftColor::SECONDARY,
+            (footer_rect.w - 88.0).max(20.0),
+        );
+        ViewNode::Button {
+            id: 9001,
+            label: "Clear".to_string(),
+        }
+        .paint(
+            fb,
+            LayoutRect {
+                x: footer_rect.x + footer_rect.w - 66.0,
+                y: footer_rect.y + 7.0,
+                w: 58.0,
+                h: 26.0,
+            },
+        );
+
         let _ = self.view_id;
         let _ = self.root_view_ptr;
     }
 
     fn on_click(&self, x: f64, y: f64) -> bool {
+        let pad = 12.0;
+        let h = self.last_height.load(Ordering::Relaxed).max(200) as f64;
+        let footer_top = (h - pad - 40.0).max(220.0);
+        let rows_top = pad + 74.0 + 10.0 + 34.0 + 10.0 + 34.0;
         let scroll = self.scroll_y.lock().map(|v| *v).unwrap_or(0.0);
-        let list_top = 14.0 - scroll + 118.0 + 12.0 + 34.0 + 12.0 + 38.0;
-        if x >= 14.0 && y >= list_top {
-            let idx = ((y - list_top) / 30.0) as usize;
-            let chosen = self.clipboard_history.lock().ok().and_then(|h| {
-                let q = self
-                    .search_query
-                    .lock()
-                    .map(|s| s.to_lowercase())
-                    .unwrap_or_default();
-                h.iter()
-                    .filter(|s| q.is_empty() || s.to_lowercase().contains(&q))
-                    .nth(idx)
-                    .cloned()
-            });
-            if let Some(text) = chosen {
-                unloved_appkit::pasteboard::set_text_internal(
-                    "public.utf8-plain-text",
-                    &text,
-                    true,
-                );
-                self.dirty.store(true, Ordering::Release);
-                return true;
+        // Check Clear button in bottom-right footer region.
+        if y >= footer_top && y <= footer_top + 40.0 && x >= 340.0 {
+            if let Ok(mut hist) = self.clipboard_history.lock() {
+                hist.retain(|e| e.pinned);
+                save_cached_history(&hist);
             }
+            self.dirty.store(true, Ordering::Release);
+            return true;
+        }
+        if x >= pad && y >= rows_top && y < footer_top - 10.0 {
+            let idx = ((y - rows_top + scroll) / 32.0) as usize;
+            if let Ok(mut s) = self.selected_idx.lock() {
+                *s = idx;
+            }
+            return self.copy_filtered_index(idx);
         }
         false
     }
 
-    fn on_key_down(&self, key_code: u16, chars: &str, _modifier_flags: u64) -> bool {
-        // macOS Backspace (51) / Delete
+    fn on_key_down(&self, key_code: u16, chars: &str, modifier_flags: u64) -> bool {
+        let ctrl_or_cmd = (modifier_flags & ((1 << 18) | (1 << 20))) != 0;
+        // Ctrl+1..Ctrl+9 / Cmd+1..Cmd+9 quick copy shortcuts (matches ^1..^9 badges)
+        if ctrl_or_cmd {
+            let slot = match key_code {
+                18 => Some(0),
+                19 => Some(1),
+                20 => Some(2),
+                21 => Some(3),
+                23 => Some(4),
+                22 => Some(5),
+                26 => Some(6),
+                28 => Some(7),
+                25 => Some(8),
+                _ => None,
+            };
+            if let Some(idx) = slot {
+                return self.copy_filtered_index(idx);
+            }
+        }
+        // Ctrl+P / Cmd+P -> pin/unpin selected item.
+        if ctrl_or_cmd && (key_code == 35 || chars.eq_ignore_ascii_case("p")) {
+            return self.toggle_pin_selected();
+        }
+        // Ctrl+D / Cmd+D -> delete selected item.
+        if ctrl_or_cmd && (key_code == 2 || chars.eq_ignore_ascii_case("d")) {
+            return self.delete_selected();
+        }
+        // Up (126) / Down (125) arrow navigation.
+        if key_code == 126 {
+            if let Ok(mut s) = self.selected_idx.lock() {
+                *s = s.saturating_sub(1);
+                self.dirty.store(true, Ordering::Release);
+                return true;
+            }
+        }
+        if key_code == 125 {
+            let max_i = self.filtered_indices().len().saturating_sub(1);
+            if let Ok(mut s) = self.selected_idx.lock() {
+                *s = (*s + 1).min(max_i);
+                self.dirty.store(true, Ordering::Release);
+                return true;
+            }
+        }
+        // Return (36) -> copy selected item.
+        if key_code == 36 {
+            let sel = self.selected_idx.lock().map(|v| *v).unwrap_or(0);
+            return self.copy_filtered_index(sel);
+        }
         if let Ok(mut q) = self.search_query.lock() {
             if key_code == 51 {
                 q.pop();
+                if let Ok(mut s) = self.selected_idx.lock() {
+                    *s = 0;
+                }
                 self.dirty.store(true, Ordering::Release);
                 return true;
             }
             if key_code == 53 {
                 q.clear();
+                if let Ok(mut s) = self.selected_idx.lock() {
+                    *s = 0;
+                }
                 self.dirty.store(true, Ordering::Release);
                 return true;
             }
-            if !chars.is_empty() && chars.chars().all(|c| !c.is_control()) {
+            if !ctrl_or_cmd && !chars.is_empty() && chars.chars().all(|c| !c.is_control()) {
                 q.push_str(chars);
+                if let Ok(mut s) = self.selected_idx.lock() {
+                    *s = 0;
+                }
                 self.dirty.store(true, Ordering::Release);
                 return true;
             }
@@ -496,7 +765,9 @@ impl HostingViewAdapter for SwiftUiHostingAdapter {
 
     fn on_scroll(&self, delta_y: f64) -> bool {
         if let Ok(mut s) = self.scroll_y.lock() {
-            *s = (*s - delta_y * 24.0).clamp(0.0, 400.0);
+            let total_rows = self.filtered_indices().len() as f64;
+            let max_scroll = (total_rows * 32.0 - 420.0).max(0.0);
+            *s = (*s - delta_y * 28.0).clamp(0.0, max_scroll);
             self.dirty.store(true, Ordering::Release);
             return true;
         }
@@ -598,6 +869,11 @@ extern "C" fn swiftui_nshosting_view_init_impl(
             "NSHostingView initialized: view={view:p} rootView={root_view:p} type_md={resolved_md:#x} has_scene={}",
             initial_scene.is_some()
         );
+        let dirty = Arc::new(AtomicBool::new(true));
+        let dirty_cb = Arc::clone(&dirty);
+        crate::dynamic::register_redraw_listener(Box::new(move || {
+            dirty_cb.store(true, Ordering::Release);
+        }));
         let adapter = Arc::new(SwiftUiHostingAdapter {
             view_id: view as usize,
             root_view_ptr: root_view as usize,
@@ -606,11 +882,13 @@ extern "C" fn swiftui_nshosting_view_init_impl(
             evaluated_views,
             total_views_discovered,
             scene: Mutex::new(initial_scene),
-            dirty: AtomicBool::new(true),
+            dirty,
             last_clipboard: Mutex::new(None),
             scroll_y: Mutex::new(0.0),
             search_query: Mutex::new(String::new()),
-            clipboard_history: Mutex::new(Vec::new()),
+            selected_idx: Mutex::new(0),
+            last_height: AtomicUsize::new(800),
+            clipboard_history: Mutex::new(load_cached_history()),
         });
         register_hosting_view_adapter(view as usize, adapter);
     }
@@ -668,6 +946,12 @@ pub fn resolve_swiftui_framework_symbol(normalized: &str) -> Option<usize> {
         return None;
     }
 
+    if let Some(addr) = crate::metadata::resolve_metadata_symbol(normalized) {
+        return Some(addr);
+    }
+    if let Some(addr) = crate::styles::resolve_style_symbol(normalized) {
+        return Some(addr);
+    }
     if let Some(addr) = crate::dynamic::resolve_dynamic_symbol(normalized) {
         return Some(addr);
     }
@@ -750,7 +1034,10 @@ pub fn resolve_swiftui_framework_symbol(normalized: &str) -> Option<usize> {
         s if s.contains("StateObject") || s.contains("LazyState") => {
             swiftui_alloc_box as *const () as usize
         }
-        _ => swiftui_zero as *const () as usize,
+        _ => {
+            crate::trace::record_fallback(normalized);
+            swiftui_zero as *const () as usize
+        }
     };
     Some(addr)
 }

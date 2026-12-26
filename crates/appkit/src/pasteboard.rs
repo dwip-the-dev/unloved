@@ -89,7 +89,86 @@ fn write_wayland_text(text: &str) {
     }
 }
 
-/// Polls the host Wayland clipboard if at least [`POLL_INTERVAL`] has elapsed.
+fn read_x11_text() -> Option<String> {
+    std::env::var_os("DISPLAY")?;
+    if let Ok(out) = Command::new("xclip")
+        .args(["-o", "-selection", "clipboard"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+    {
+        if out.status.success() {
+            if let Ok(text) = String::from_utf8(out.stdout) {
+                if !text.is_empty() {
+                    return Some(text);
+                }
+            }
+        }
+    }
+    let out = Command::new("xsel")
+        .args(["--clipboard", "--output"])
+        .stdin(Stdio::null())
+        .stderr(Stdio::null())
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let text = String::from_utf8(out.stdout).ok()?;
+    if text.is_empty() {
+        None
+    } else {
+        Some(text)
+    }
+}
+
+fn write_x11_text(text: &str) {
+    if std::env::var_os("DISPLAY").is_none() {
+        return;
+    }
+    let mut spawned = Command::new("xclip")
+        .args(["-selection", "clipboard"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok();
+    if spawned.is_none() {
+        spawned = Command::new("xsel")
+            .args(["--clipboard", "--input"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .ok();
+    }
+    if let Some(mut child) = spawned {
+        if let Some(mut stdin) = child.stdin.take() {
+            let _ = stdin.write_all(text.as_bytes());
+        }
+        std::thread::spawn(move || {
+            let _ = child.wait();
+        });
+    }
+}
+
+fn read_host_text() -> Option<String> {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        read_wayland_text().or_else(read_x11_text)
+    } else {
+        read_x11_text()
+    }
+}
+
+fn write_host_text(text: &str) {
+    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
+        write_wayland_text(text);
+    } else {
+        write_x11_text(text);
+    }
+}
+
+/// Polls the host Wayland/X11 clipboard if at least [`POLL_INTERVAL`] has elapsed.
 pub fn poll_host_clipboard() {
     let should_poll = pb_state()
         .lock()
@@ -101,7 +180,7 @@ pub fn poll_host_clipboard() {
     if let Ok(mut st) = pb_state().lock() {
         st.last_poll = Some(Instant::now());
     }
-    let Some(host_text) = read_wayland_text() else {
+    let Some(host_text) = read_host_text() else {
         return;
     };
     if let Ok(mut st) = pb_state().lock() {
@@ -115,8 +194,8 @@ pub fn poll_host_clipboard() {
 }
 
 /// Stores UTF-8 text in the in-memory pasteboard (and optionally mirrors it to
-/// the Wayland clipboard when `mirror_wayland` is `true`).
-pub fn set_text_internal(pb_type: &str, text: &str, mirror_wayland: bool) {
+/// the host Wayland/X11 clipboard when `mirror_host` is `true`).
+pub fn set_text_internal(pb_type: &str, text: &str, mirror_host: bool) {
     let key = normalize_type(pb_type).to_string();
     if let Ok(mut st) = pb_state().lock() {
         st.items.insert(key.clone(), text.as_bytes().to_vec());
@@ -125,8 +204,8 @@ pub fn set_text_internal(pb_type: &str, text: &str, mirror_wayland: bool) {
         }
         st.change_count += 1;
     }
-    if mirror_wayland && normalize_type(pb_type) == TYPE_UTF8_PLAIN {
-        write_wayland_text(text);
+    if mirror_host && normalize_type(pb_type) == TYPE_UTF8_PLAIN {
+        write_host_text(text);
     }
 }
 

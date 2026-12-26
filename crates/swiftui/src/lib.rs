@@ -5,8 +5,11 @@
 pub mod builders;
 pub mod dynamic;
 pub mod engine;
+pub mod metadata;
 pub mod render;
+pub mod styles;
 pub mod symbols;
+pub mod trace;
 
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -117,6 +120,24 @@ pub enum ViewNode {
         id: u64,
         label: String,
     },
+    Frame {
+        width: Option<f64>,
+        height: Option<f64>,
+        child: Box<ViewNode>,
+    },
+    Opacity {
+        alpha: f64,
+        child: Box<ViewNode>,
+    },
+    Border {
+        color: SwiftColor,
+        radius: f64,
+        width: f64,
+        child: Box<ViewNode>,
+    },
+    Badge {
+        label: String,
+    },
 }
 
 /// Measured bounding rectangle during layout.
@@ -139,7 +160,17 @@ impl ViewNode {
                 value, font_size, ..
             } => (render::measure_text(value, *font_size), font_size * 1.35),
             ViewNode::Button { label, .. } => (render::measure_text(label, 13.0) + 24.0, 28.0),
+            ViewNode::Badge { label } => (render::measure_text(label, 11.0) + 12.0, 20.0),
             ViewNode::TextField { .. } => (200.0, 32.0),
+            ViewNode::Frame {
+                width,
+                height,
+                child,
+            } => {
+                let (cw, ch) = child.measure();
+                (width.unwrap_or(cw), height.unwrap_or(ch))
+            }
+            ViewNode::Opacity { child, .. } | ViewNode::Border { child, .. } => child.measure(),
             ViewNode::ZStack { children } => {
                 let mut max_w = 0.0f64;
                 let mut max_h = 0.0f64;
@@ -216,9 +247,32 @@ impl ViewNode {
                 child.paint(fb, inner);
             }
             ViewNode::VStack { spacing, children } => {
+                let total_gaps = if children.len() > 1 {
+                    *spacing * (children.len() - 1) as f64
+                } else {
+                    0.0
+                };
+                let mut fixed_h = 0.0f64;
+                let mut spacers = 0usize;
+                for ch in children {
+                    if matches!(ch, ViewNode::Spacer { .. }) {
+                        spacers += 1;
+                    } else {
+                        fixed_h += ch.measure().1;
+                    }
+                }
+                let spacer_h = if spacers > 0 {
+                    ((bounds.h - fixed_h - total_gaps) / spacers as f64).max(0.0)
+                } else {
+                    0.0
+                };
                 let mut y = bounds.y;
                 for ch in children {
-                    let (_, h) = ch.measure();
+                    let h = if let ViewNode::Spacer { min_length } = ch {
+                        spacer_h.max(*min_length)
+                    } else {
+                        ch.measure().1
+                    };
                     ch.paint(
                         fb,
                         LayoutRect {
@@ -232,9 +286,32 @@ impl ViewNode {
                 }
             }
             ViewNode::HStack { spacing, children } => {
+                let total_gaps = if children.len() > 1 {
+                    *spacing * (children.len() - 1) as f64
+                } else {
+                    0.0
+                };
+                let mut fixed_w = 0.0f64;
+                let mut spacers = 0usize;
+                for ch in children {
+                    if matches!(ch, ViewNode::Spacer { .. }) {
+                        spacers += 1;
+                    } else {
+                        fixed_w += ch.measure().0;
+                    }
+                }
+                let spacer_w = if spacers > 0 {
+                    ((bounds.w - fixed_w - total_gaps) / spacers as f64).max(0.0)
+                } else {
+                    0.0
+                };
                 let mut x = bounds.x;
                 for ch in children {
-                    let (w, _) = ch.measure();
+                    let w = if let ViewNode::Spacer { min_length } = ch {
+                        spacer_w.max(*min_length)
+                    } else {
+                        ch.measure().0
+                    };
                     ch.paint(
                         fb,
                         LayoutRect {
@@ -246,6 +323,58 @@ impl ViewNode {
                     );
                     x += w + *spacing;
                 }
+            }
+            ViewNode::Frame {
+                width,
+                height,
+                child,
+            } => {
+                let target = LayoutRect {
+                    x: bounds.x,
+                    y: bounds.y,
+                    w: width.unwrap_or(bounds.w),
+                    h: height.unwrap_or(bounds.h),
+                };
+                child.paint(fb, target);
+            }
+            ViewNode::Opacity { alpha, child } => {
+                if *alpha > 0.01 {
+                    child.paint(fb, bounds);
+                }
+            }
+            ViewNode::Border {
+                color,
+                radius,
+                width,
+                child,
+            } => {
+                child.paint(fb, bounds);
+                render::stroke_rounded_rect(fb, bounds, *radius, *width, *color);
+            }
+            ViewNode::Badge { label } => {
+                render::fill_rounded_rect(
+                    fb,
+                    bounds,
+                    4.0,
+                    SwiftColor {
+                        r: 0.90,
+                        g: 0.91,
+                        b: 0.94,
+                        a: 1.0,
+                    },
+                );
+                let tw = render::measure_text(label, 11.0);
+                let tx = bounds.x + ((bounds.w - tw) * 0.5).max(4.0);
+                let ty = bounds.y + ((bounds.h - 13.0) * 0.5).max(2.0);
+                render::draw_text(
+                    fb,
+                    label,
+                    tx,
+                    ty,
+                    11.0,
+                    SwiftColor::SECONDARY,
+                    (bounds.w - 6.0).max(4.0),
+                );
             }
             ViewNode::ZStack { children } => {
                 for ch in children {

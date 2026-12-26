@@ -2539,6 +2539,8 @@ name = "unloved-swiftui"
 version = "0.1.0"
 dependencies = [
  "ab_glyph",
+ "serde",
+ "serde_json",
  "thiserror 2.0.21",
  "tracing",
  "unloved-appkit",

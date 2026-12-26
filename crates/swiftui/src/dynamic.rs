@@ -339,7 +339,54 @@ extern "C" fn state_projected_binding() {
     );
 }
 
-/// Resolves SwiftUI `State`, `Binding`, `FocusState`, and `EnvironmentValues` symbols.
+extern "C" fn env_get_font() -> u64 {
+    with_env(|e| e.font_size.round() as u64)
+}
+extern "C" fn env_set_font(v: u64) {
+    let sz = (v & 0xFFFF) as f64;
+    if sz >= 6.0 {
+        with_env_mut(|e| e.font_size = sz);
+    }
+}
+extern "C" fn env_get_line_limit() -> isize {
+    with_env(|e| e.line_limit.unwrap_or(0))
+}
+extern "C" fn env_set_line_limit(v: isize) {
+    with_env_mut(|e| e.line_limit = if v > 0 { Some(v) } else { None });
+}
+extern "C" fn env_get_dismiss() -> usize {
+    0
+}
+extern "C" fn env_subscript_get(key_md: usize) -> usize {
+    with_env(|e| {
+        e.custom
+            .get(&key_md)
+            .and_then(|b| b.first().copied())
+            .unwrap_or(0) as usize
+    })
+}
+extern "C" fn env_subscript_set(val: u8, key_md: usize) {
+    with_env_mut(|e| {
+        e.custom.insert(key_md, vec![val]);
+    });
+}
+extern "C" fn binding_init_get_set(
+    _get_fn: usize,
+    _get_ctx: usize,
+    _set_fn: usize,
+    _set_ctx: usize,
+) -> StateHandle {
+    let slot_id = alloc_state_slot(&[0u8; 8]);
+    StateHandle { slot_id, ptr: 0 }
+}
+extern "C" fn bindable_passthrough(obj: *mut c_void) -> *mut c_void {
+    obj
+}
+extern "C" fn env_observable_init(md: *const c_void) -> *const c_void {
+    md
+}
+
+/// Resolves SwiftUI `State`, `Binding`, `Bindable`, `FocusState`, and `EnvironmentValues` symbols.
 #[must_use]
 pub fn resolve_dynamic_symbol(normalized: &str) -> Option<usize> {
     let addr = match normalized {
@@ -377,7 +424,36 @@ pub fn resolve_dynamic_symbol(normalized: &str) -> Option<usize> {
         }
         "$s7SwiftUI17EnvironmentValuesV9isEnabledSbvg" => env_get_is_enabled as *const () as usize,
         "$s7SwiftUI17EnvironmentValuesV9isEnabledSbvs" => env_set_is_enabled as *const () as usize,
+        "$s7SwiftUI17EnvironmentValuesV4fontAA4FontVSgvg" => env_get_font as *const () as usize,
+        "$s7SwiftUI17EnvironmentValuesV4fontAA4FontVSgvs" => env_set_font as *const () as usize,
+        "$s7SwiftUI17EnvironmentValuesV9lineLimitSiSgvg" => {
+            env_get_line_limit as *const () as usize
+        }
+        "$s7SwiftUI17EnvironmentValuesV9lineLimitSiSgvs" => {
+            env_set_line_limit as *const () as usize
+        }
+        "$s7SwiftUI17EnvironmentValuesV7dismissAA13DismissActionVvg" => {
+            env_get_dismiss as *const () as usize
+        }
+        "$s7SwiftUI17EnvironmentValuesVy5ValueQzxmcAA0C3KeyRzluig" => {
+            env_subscript_get as *const () as usize
+        }
+        "$s7SwiftUI17EnvironmentValuesVy5ValueQzxmcAA0C3KeyRzluis" => {
+            env_subscript_set as *const () as usize
+        }
+        "$s7SwiftUI11EnvironmentVyACyxGxmcRlzC11Observation10ObservableRzlufC" => {
+            env_observable_init as *const () as usize
+        }
         "$s7SwiftUI5StateV12wrappedValueACyxGx_tcfC" => state_init_wrapped as *const () as usize,
+        "$s7SwiftUI7BindingV3get3setACyxGxyc_yxctcfC" => {
+            binding_init_get_set as *const () as usize
+        }
+        "$s7SwiftUI8BindableV12wrappedValuexvg"
+        | "$s7SwiftUI8BindableV14projectedValueACyxGvg"
+        | "$s7SwiftUI8BindableVAARlzC11Observation10ObservableRzlE12wrappedValueACyxGx_tcfC"
+        | "$s7SwiftUI8BindableVAARlzClE13dynamicMemberAA7BindingVyqd__Gs24ReferenceWritableKeyPathCyxqd__G_tcluig" => {
+            bindable_passthrough as *const () as usize
+        }
         "$s7SwiftUI5StateV12wrappedValuexvg"
         | "$s7SwiftUI9LazyStateV12wrappedValuexvg"
         | "$s7SwiftUI7BindingV12wrappedValuexvg"
@@ -392,6 +468,7 @@ pub fn resolve_dynamic_symbol(normalized: &str) -> Option<usize> {
         }
         "$s7SwiftUI5StateV14projectedValueAA7BindingVyxGvg"
         | "$s7SwiftUI9LazyStateV14projectedValueAA7BindingVyxGvg"
+        | "$s7SwiftUI7BindingV14projectedValueACyxGvg"
         | "$s7SwiftUI7BindingV13dynamicMemberACyqd__Gs15WritableKeyPathCyxqd__G_tcluig"
         | "$s7SwiftUI10FocusStateV14projectedValueAC7BindingVyx_Gvg"
         | "$s7SwiftUI10FocusStateV7BindingV14projectedValueAEyx_Gvg" => {
