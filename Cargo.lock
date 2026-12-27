@@ -2384,6 +2384,7 @@ name = "unloved-foundation"
 version = "0.1.0"
 dependencies = [
  "libc",
+ "quick-xml",
  "thiserror 2.0.21",
  "tracing",
  "unloved-corefoundation",

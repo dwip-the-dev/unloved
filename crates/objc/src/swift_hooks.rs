@@ -74,9 +74,12 @@ pub unsafe extern "C" fn class_create_instance(cls: *mut ObjcClass, extra_bytes:
         return ptr::null_mut();
     }
     let inst_sz = class_get_instance_size(cls).max(std::mem::size_of::<ObjcObject>());
-    let total = inst_sz.saturating_add(extra_bytes);
-    // SAFETY: Zero-initialized instance matching Cocoa `calloc` convention.
-    let obj = unsafe { libc::calloc(1, total) }.cast::<ObjcObject>();
+    let total = (inst_sz.saturating_add(extra_bytes) + 15) & !15;
+    let layout = match std::alloc::Layout::from_size_align(total, 16) {
+        Ok(l) => l,
+        Err(_) => return ptr::null_mut(),
+    };
+    let obj = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<ObjcObject>();
     if !obj.is_null() {
         // SAFETY: Newly allocated `ObjcObject`.
         unsafe { (*obj).isa = cls };
@@ -118,8 +121,8 @@ pub unsafe extern "C" fn object_dispose(obj: Id) -> Id {
     if !obj.is_null() {
         // SAFETY: Destructs associated objects then frees heap buffer.
         unsafe {
-            let mem = objc_destruct_instance(obj);
-            libc::free(mem);
+            let _mem = objc_destruct_instance(obj);
+            // Rust/jemalloc-backed host instance; do not cross-free via glibc.
         }
     }
     ptr::null_mut()

@@ -432,20 +432,29 @@ pub extern "C" fn swift_store_enum_tag_single_payload_generic(
     }
 }
 
+#[repr(C)]
+pub struct SwiftErrorTriple {
+    pub value: *const c_void,
+    pub metadata: *const c_void,
+    pub witness: *const c_void,
+}
+
+/// Real 3-arg Swift ABI: `swift_getErrorValue(err, out_scratch, out_triple)`.
 pub extern "C" fn swift_get_error_value(
     error_obj: *const c_void,
     out_scratch: *mut *mut c_void,
-    out_src: *mut *const c_void,
-    out_type: *mut *const c_void,
+    out_triple: *mut SwiftErrorTriple,
 ) {
     if !out_scratch.is_null() {
         unsafe { *out_scratch = error_obj.cast_mut() };
     }
-    if !out_src.is_null() {
-        unsafe { *out_src = error_obj };
-    }
-    if !out_type.is_null() {
-        unsafe { *out_type = MD_INT.metadata_ptr() };
+    if !out_triple.is_null() {
+        unsafe {
+            (*out_triple).value = error_obj;
+            (*out_triple).metadata = MD_INT.metadata_ptr();
+            (*out_triple).witness =
+                crate::core_extra::default_protocol_witness_table() as *const c_void;
+        }
     }
 }
 
@@ -1141,6 +1150,34 @@ pub extern "C" fn swift_dispatch_queue_async(
 ) {
 }
 
+/// Swift `DispatchQueue.sync(execute:)` trampoline.
+///
+/// Swift's x86_64 ABI passes the indirect generic result in `rax`, the closure
+/// invoke pointer in `rdi`, a pointer to the thick-function pair in `rsi`, the
+/// generic metadata in `rdx` and the error-out pointer in `r12`.  The closure
+/// itself expects its boxed context (the `rsi` pointer) in `r13`.
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    ".global unloved_swift_dispatch_sync",
+    ".type unloved_swift_dispatch_sync, @function",
+    "unloved_swift_dispatch_sync:",
+    "  push rbp",
+    "  mov rbp, rsp",
+    "  push r12",
+    "  push r13",
+    "  mov r8, rsi",
+    "  mov r9, rax",
+    "  mov r10, r12",
+    "  mov r13, r8",
+    "  mov rax, r9",
+    "  mov r12, r10",
+    "  call rdi",
+    "  pop r13",
+    "  pop r12",
+    "  pop rbp",
+    "  ret",
+);
+
 pub extern "C" fn swift_print(
     _items: *const c_void,
     _sep: u64,
@@ -1320,6 +1357,9 @@ pub fn resolve_extra_symbol(normalized: &str) -> Option<usize> {
         "$sSo17OS_dispatch_queueC8DispatchE5async5group3qos5flags7executeySo0a1_b1_F0CSg_AC0D3QoSVAC0D13WorkItemFlagsVyyXBtF" => {
             swift_dispatch_queue_async as *const () as usize
         }
+        "$sSo17OS_dispatch_queueC8DispatchE4sync7executexxyKXE_tKlF" => {
+            swift_dispatch_queue_sync_shim() as usize
+        }
         "$sSo17OS_dispatch_queueC8DispatchE20AutoreleaseFrequencyO7inherityA2EmFWC" => {
             static AUTORELEASE_INHERIT: u32 = 0;
             (&raw const AUTORELEASE_INHERIT) as usize
@@ -1345,4 +1385,19 @@ pub fn resolve_extra_symbol(normalized: &str) -> Option<usize> {
         _ => return None,
     };
     Some(addr)
+}
+
+#[cfg(target_arch = "x86_64")]
+extern "C" {
+    fn unloved_swift_dispatch_sync();
+}
+
+#[cfg(target_arch = "x86_64")]
+fn swift_dispatch_queue_sync_shim() -> *const () {
+    unloved_swift_dispatch_sync as *const ()
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn swift_dispatch_queue_sync_shim() -> *const () {
+    swift_noop_ret_zero as *const ()
 }

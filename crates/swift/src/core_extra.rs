@@ -14,8 +14,8 @@ use crate::abi::{
 };
 use crate::overlays::{swift_string_builtin_literal, swift_string_to_rust, SwiftString};
 
-/// `swift_isaMask`: identity mask on x86_64 non-pointer-ISA linux compatibility mode.
-static SWIFT_ISA_MASK: usize = usize::MAX;
+/// `swift_isaMask`: mask for Swift tagged pointers on x86_64 non-pointer-ISA linux compatibility mode.
+static SWIFT_ISA_MASK: usize = 0x0000_7fff_ffff_fff8;
 
 static MD_TUPLE_GENERIC: FullTypeMetadata = FullTypeMetadata {
     vwt: &raw const VWT_ANY,
@@ -274,7 +274,61 @@ extern "C" fn swift_update_class_metadata2(
     crate::abi::swift_init_class_metadata2(md, flags, num_fields, fields, offsets)
 }
 
-extern "C" fn swift_init_enum_single_payload() {}
+extern "C" fn swift_noop() {}
+
+/// Real `swift_initEnumMetadataSinglePayload(enum_md, flags, payload_layout, empty_cases)`.
+///
+/// Computes the true enum `size`, `stride`, `flags`, and `extra_inhabitant_count`
+/// so callers allocating `Optional<T>` / single-payload enums reserve space for
+/// the extra tag byte when `payload.extra_inhabitant_count < empty_cases`.
+extern "C" fn swift_init_enum_single_payload(
+    enum_md: *mut c_void,
+    _flags: usize,
+    payload_layout: *const crate::abi::TypeLayout,
+    empty_cases: usize,
+) {
+    if enum_md.is_null() || payload_layout.is_null() {
+        return;
+    }
+    let layout = unsafe { ptr::read_unaligned(payload_layout) };
+    let payload_sz = if layout.size <= 4096 { layout.size } else { 8 };
+    let align_mask = (layout.flags & crate::abi::VWF_ALIGNMENT_MASK) as usize;
+    let safe_align = if align_mask <= 63 && (align_mask + 1).is_power_of_two() {
+        align_mask
+    } else {
+        7
+    };
+    let payload_extra = layout.extra_inhabitant_count as usize;
+    let (enum_sz, enum_extra) = if empty_cases <= payload_extra {
+        (payload_sz, payload_extra - empty_cases)
+    } else {
+        let extra_cases = empty_cases - payload_extra;
+        let tag_bytes = if extra_cases < 256 {
+            1
+        } else if extra_cases < 65_536 {
+            2
+        } else {
+            4
+        };
+        (payload_sz.saturating_add(tag_bytes), 0)
+    };
+    let enum_stride = (enum_sz + safe_align) & !safe_align;
+    let mut vwt_flags = (layout.flags & (crate::abi::VWF_ALIGNMENT_MASK | crate::abi::VWF_IS_NON_POD))
+        | (safe_align as u32);
+    if enum_sz > 24 {
+        vwt_flags |= crate::abi::VWF_IS_NON_INLINE;
+    }
+    let vwt = Box::leak(Box::new(unsafe {
+        ptr::read(&raw const crate::abi::VWT_BI64)
+    }));
+    vwt.size = enum_sz;
+    vwt.stride = enum_stride.max(1);
+    vwt.flags = vwt_flags;
+    vwt.extra_inhabitant_count = enum_extra.min(u32::MAX as usize) as u32;
+    unsafe {
+        *enum_md.cast::<*const crate::abi::ValueWitnessTable>().sub(1) = vwt;
+    }
+}
 extern "C" fn swift_store_enum_multi_payload() {}
 extern "C" fn swift_is_escaping_closure_noop() {}
 
@@ -312,6 +366,38 @@ extern "C" fn swift_stdlib_random(buf: *mut c_void, nbytes: usize) {
         return;
     }
     let _ = unsafe { unloved_darwin::crypto::cc_random_generate_bytes(buf, nbytes) };
+}
+
+/// Swift 5/6 `String.Index._rawBits` stores the UTF-8 byte offset in bits 16..63
+/// (bits 0..13 are flags/scalar cache, bits 14..15 are UTF-16 transcoded offset).
+const SWIFT_STRING_INDEX_SHIFT: u64 = 1 << 16;
+
+extern "C" fn swift_string_index_after(idx: u64) -> u64 {
+    idx.saturating_add(SWIFT_STRING_INDEX_SHIFT)
+}
+
+extern "C" fn swift_string_index_before(idx: u64) -> u64 {
+    idx.saturating_sub(SWIFT_STRING_INDEX_SHIFT)
+}
+
+extern "C" fn swift_string_index_offset_by(idx: u64, off: isize) -> u64 {
+    let cur = (idx >> 16) as i64;
+    let next = cur.saturating_add(off as i64).max(0) as u64;
+    let flags = idx & (SWIFT_STRING_INDEX_SHIFT - 1);
+    (next << 16) | flags
+}
+
+extern "C" fn swift_string_utf8_distance(from: u64, to: u64) -> isize {
+    ((to >> 16) as i64 - (from >> 16) as i64) as isize
+}
+
+extern "C" fn swift_string_utf8_subscript(idx: u64, a: u64, b: u64) -> u8 {
+    let s = swift_string_to_rust(SwiftString {
+        count_and_flags: a,
+        object: b,
+    });
+    let off = (idx >> 16) as usize;
+    s.as_bytes().get(off).copied().unwrap_or(0)
 }
 
 extern "C" fn swift_string_lowercased(s: SwiftString) -> SwiftString {
@@ -408,7 +494,7 @@ pub fn resolve_core_extra_symbol(sym: &str) -> Option<usize> {
         }
         "swift_stdlib_random" => swift_stdlib_random as *const () as usize,
         "swift_getAtKeyPath" | "swift_setAtReferenceWritableKeyPath" => {
-            swift_init_enum_single_payload as *const () as usize
+            swift_noop as *const () as usize
         }
 
         // Standard library implemented helpers
@@ -416,6 +502,22 @@ pub fn resolve_core_extra_symbol(sym: &str) -> Option<usize> {
         "$ss6HasherV8_combineyys6UInt16VF" => hasher_combine_u16 as *const () as usize,
         "$ss6HasherV8_combineyys6UInt32VF" => hasher_combine_u32 as *const () as usize,
         "$sSS10lowercasedSSyF" => swift_string_lowercased as *const () as usize,
+        "$sSS5index5afterSS5IndexVAD_tF" | "$sSS8UTF8ViewV13_foreignIndex5afterSS0D0VAF_tF" => {
+            swift_string_index_after as *const () as usize
+        }
+        "$sSS5index6beforeSS5IndexVAD_tF" => swift_string_index_before as *const () as usize,
+        "$sSS5index_8offsetBySS5IndexVAD_SitF"
+        | "$sSS8UTF8ViewV13_foreignIndex_8offsetBySS0D0VAF_SitF"
+        | "$sSS9UTF16ViewV5index_8offsetBySS5IndexVAF_SitF" => {
+            swift_string_index_offset_by as *const () as usize
+        }
+        "$sSS8distance4from2toSiSS5IndexV_ADtF"
+        | "$sSs8UTF8ViewV8distance4from2toSiSS5IndexV_AGtF" => {
+            swift_string_utf8_distance as *const () as usize
+        }
+        "$sSS8UTF8ViewV17_foreignSubscript8positions5UInt8VSS5IndexV_tF" => {
+            swift_string_utf8_subscript as *const () as usize
+        }
         "$sSS9hasSuffixySbSSF" => swift_string_has_suffix as *const () as usize,
         "$sSJ8isLetterSbvg" => swift_char_is_letter as *const () as usize,
         "$ss22_minimumMergeRunLengthyS2iF" => swift_minimum_merge_run_length as *const () as usize,

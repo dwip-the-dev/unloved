@@ -16,7 +16,7 @@ use thiserror::Error;
 pub use abi::{ObjcClass, ObjcObject, ObjcSuper};
 pub use runtime::{
     class_add_method, class_get_name, class_get_superclass, class_image_path, is_registered_class,
-    is_tracked_objc_object, objc_alloc_instance, objc_allocate_class_pair, objc_autorelease,
+    is_tracked_objc_object, objc_alloc_instance, objc_allocation_size, objc_allocate_class_pair, objc_autorelease,
     objc_autorelease_pool_pop, objc_autorelease_pool_push, objc_get_class, objc_get_meta_class,
     objc_lookup_imp_quiet, objc_register_class_pair, objc_release, objc_retain, object_get_class,
     realize_guest_objc_sections, realize_guest_objc_sections_with_path, register_block_runtime,

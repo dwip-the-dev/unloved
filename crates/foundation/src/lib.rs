@@ -7,6 +7,7 @@
 //! and Linux host APIs, plus `NSLog`.
 
 pub mod classes;
+pub mod plist;
 
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
@@ -611,6 +612,15 @@ extern "C" fn nsdict_with_dictionary(cls: Id, _cmd: Sel, other: Id) -> Id {
     nsdict_init_with_dictionary(cls, ptr::null(), other)
 }
 
+extern "C" fn nsdict_init_with_contents_of_file(_this: Id, _cmd: Sel, path: Id) -> Id {
+    let p = cfstring_to_rust(path.cast()).unwrap_or_default();
+    plist::parse_plist_file(std::path::Path::new(&p)).unwrap_or(ptr::null_mut())
+}
+
+extern "C" fn nsdict_with_contents_of_file(_cls: Id, _cmd: Sel, path: Id) -> Id {
+    nsdict_init_with_contents_of_file(_cls, ptr::null(), path)
+}
+
 extern "C" fn nsdict_count(this: Id, _cmd: Sel) -> usize {
     cf_dictionary_get_count(this.cast()).max(0) as usize
 }
@@ -785,6 +795,10 @@ fn register_nsdictionary() {
             nsdict_init_with_dictionary as *const () as usize,
         ),
         (
+            "initWithContentsOfFile:",
+            nsdict_init_with_contents_of_file as *const () as usize,
+        ),
+        (
             "fileModificationDate",
             nsdict_file_modification_date as *const () as usize,
         ),
@@ -797,6 +811,10 @@ fn register_nsdictionary() {
         ("objectForKey:", nsdict_object_for_key as *const () as usize),
         (
             "objectForKeyedSubscript:",
+            nsdict_object_for_key as *const () as usize,
+        ),
+        (
+            "__swift_objectForKeyedSubscript:",
             nsdict_object_for_key as *const () as usize,
         ),
         (
@@ -837,6 +855,10 @@ fn register_nsdictionary() {
         (
             "dictionaryWithObjects:forKeys:count:",
             nsdict_with_objects_for_keys_count as *const () as usize,
+        ),
+        (
+            "dictionaryWithContentsOfFile:",
+            nsdict_with_contents_of_file as *const () as usize,
         ),
     ];
     register_native_class("NSDictionary", Some("NSObject"), 64, inst, cls);
@@ -1527,6 +1549,8 @@ extern "C" fn nsbundle_path_for_resource_of_type(this: Id, _cmd: Sel, name: Id, 
         bundle_path.join(&filename),
         bundle_path.join("Contents/Resources").join(&filename),
         bundle_path.join("Resources").join(&filename),
+        bundle_path.join("Versions/A/Resources").join(&filename),
+        bundle_path.join("Versions/Current/Resources").join(&filename),
         bundle_path
             .join("Contents/Frameworks/App.framework/Resources")
             .join(&filename),
@@ -1548,7 +1572,48 @@ extern "C" fn nsbundle_path_for_resource_of_type(this: Id, _cmd: Sel, name: Id, 
     ptr::null_mut()
 }
 
-extern "C" fn nsbundle_for_class(_cls: Id, _cmd: Sel, _cls_obj: Id) -> Id {
+fn enclosing_bundle_dir(image_path: &str) -> Option<std::path::PathBuf> {
+    let mut cur = std::path::Path::new(image_path);
+    while let Some(parent) = cur.parent() {
+        let ext = parent
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or_default();
+        if matches!(ext, "framework" | "app" | "bundle" | "appex") {
+            return Some(parent.to_path_buf());
+        }
+        cur = parent;
+    }
+    None
+}
+
+fn bundle_for_path(path: &std::path::Path) -> Id {
+    let s = path.to_string_lossy();
+    let url = unloved_corefoundation::cf_url_create_with_file_system_path(
+        ptr::null(),
+        cfstring_from_str(&s),
+        0,
+        1,
+    );
+    if url.is_null() {
+        return nsbundle_main(ptr::null_mut(), ptr::null());
+    }
+    let b = unloved_corefoundation::cf_bundle_create(ptr::null(), url);
+    if b.is_null() {
+        nsbundle_main(ptr::null_mut(), ptr::null())
+    } else {
+        b.cast_mut().cast()
+    }
+}
+
+extern "C" fn nsbundle_for_class(_cls: Id, _cmd: Sel, cls_obj: Id) -> Id {
+    if !cls_obj.is_null() {
+        if let Some(img) = unloved_objc::class_image_path(cls_obj.cast()) {
+            if let Some(bundle_dir) = enclosing_bundle_dir(&img) {
+                return bundle_for_path(&bundle_dir);
+            }
+        }
+    }
     nsbundle_main(ptr::null_mut(), ptr::null())
 }
 
@@ -1612,7 +1677,31 @@ extern "C" fn nsbundle_is_loaded(_this: Id, _cmd: Sel) -> bool {
     true
 }
 
-extern "C" fn nsbundle_with_identifier(_cls: Id, _cmd: Sel, _identifier: Id) -> Id {
+extern "C" fn nsbundle_with_identifier(_cls: Id, _cmd: Sel, identifier: Id) -> Id {
+    if let Some(want_id) = cfstring_to_rust(identifier.cast()) {
+        let main = nsbundle_main(ptr::null_mut(), ptr::null());
+        if let Some(CfPayload::Bundle(main_path)) = unsafe { cf_payload_ref(main.cast()) } {
+            let fw_dir = main_path.join("Contents/Frameworks");
+            if let Ok(entries) = std::fs::read_dir(&fw_dir) {
+                for ent in entries.flatten() {
+                    let p = ent.path();
+                    if p.extension().and_then(|e| e.to_str()) != Some("framework") {
+                        continue;
+                    }
+                    for plist in [
+                        p.join("Versions/A/Resources/Info.plist"),
+                        p.join("Resources/Info.plist"),
+                    ] {
+                        if let Ok(txt) = std::fs::read_to_string(&plist) {
+                            if txt.contains(&format!("<string>{want_id}</string>")) {
+                                return bundle_for_path(&p);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     nsbundle_main(ptr::null_mut(), ptr::null())
 }
 

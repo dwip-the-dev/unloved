@@ -64,6 +64,7 @@ struct ViewState {
     layer: usize,
     wants_layer: bool,
     autoresizing_mask: usize,
+    identifier: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -875,6 +876,10 @@ extern "C" fn nsapp_terminate(_this: Id, _cmd: Sel, _sender: Id) {
     unloved_darwin::darwin_exit(0);
 }
 
+extern "C" fn nsapp_layout_direction(_this: Id, _cmd: Sel) -> isize {
+    0 // NSUserInterfaceLayoutDirectionLeftToRight
+}
+
 fn register_nsapplication() {
     register_native_class(
         "NSDockTile",
@@ -896,6 +901,10 @@ fn register_nsapplication() {
             ("setDelegate:", nsapp_set_delegate as *const () as usize),
             ("delegate", nsapp_delegate as *const () as usize),
             ("mainMenu", nsapp_main_menu as *const () as usize),
+            (
+                "userInterfaceLayoutDirection",
+                nsapp_layout_direction as *const () as usize,
+            ),
             ("mainWindow", nsapp_main_or_key_window as *const () as usize),
             ("keyWindow", nsapp_main_or_key_window as *const () as usize),
             ("windows", nsapp_windows as *const () as usize),
@@ -971,6 +980,7 @@ fn default_view_state(frame: CGRect) -> ViewState {
         layer: 0,
         wants_layer: false,
         autoresizing_mask: 0,
+        identifier: None,
     }
 }
 
@@ -1700,6 +1710,30 @@ extern "C" fn nsview_add_subview(this: Id, _cmd: Sel, subview: Id) {
     }
 }
 
+extern "C" fn nsview_set_identifier(this: Id, _cmd: Sel, identifier: Id) {
+    let value = if identifier.is_null() {
+        None
+    } else {
+        Some(cfstring_to_rust(identifier.cast()).unwrap_or_default())
+    };
+    if let Ok(mut st) = state().lock() {
+        let entry = st
+            .view_data
+            .entry(this as usize)
+            .or_insert_with(|| default_view_state(unloved_coregraphics::CG_RECT_ZERO));
+        entry.identifier = value;
+    }
+}
+
+extern "C" fn nsview_identifier(this: Id, _cmd: Sel) -> Id {
+    state()
+        .lock()
+        .ok()
+        .and_then(|st| st.view_data.get(&(this as usize)).and_then(|v| v.identifier.clone()))
+        .map(|s| unloved_corefoundation::cfstring_from_str(&s).cast_mut().cast())
+        .unwrap_or(ptr::null_mut())
+}
+
 extern "C" fn nsview_set_wants_layer(this: Id, _cmd: Sel, flag: bool) {
     if let Ok(mut st) = state().lock() {
         let entry = st
@@ -1997,6 +2031,10 @@ extern "C" fn nsview_convert_point_backing(this: Id, _cmd: Sel, pt: CGPoint) -> 
     }
 }
 
+extern "C" fn nsview_noop_ret_nil(_this: Id, _cmd: Sel) -> Id {
+    ptr::null_mut()
+}
+
 fn register_nsview() {
     register_native_class(
         "NSView",
@@ -2046,6 +2084,11 @@ fn register_nsview() {
                 nsview_convert_point_backing as *const () as usize,
             ),
             ("window", nsview_window as *const () as usize),
+            (
+                "setIdentifier:",
+                nsview_set_identifier as *const () as usize,
+            ),
+            ("identifier", nsview_identifier as *const () as usize),
             ("addSubview:", nsview_add_subview as *const () as usize),
             ("drawRect:", nsview_draw_rect as *const () as usize),
             (
@@ -2085,6 +2128,22 @@ fn register_nsview() {
             ),
             ("addTrackingArea:", nsview_noop_arg as *const () as usize),
             ("removeTrackingArea:", nsview_noop_arg as *const () as usize),
+            (
+                "setAccessibilityElement:",
+                nsview_noop_arg as *const () as usize,
+            ),
+            (
+                "setTranslatesAutoresizingMaskIntoConstraints:",
+                nsview_noop_arg as *const () as usize,
+            ),
+            ("widthAnchor", nsview_noop_ret_nil as *const () as usize),
+            ("heightAnchor", nsview_noop_ret_nil as *const () as usize),
+            ("topAnchor", nsview_noop_ret_nil as *const () as usize),
+            ("bottomAnchor", nsview_noop_ret_nil as *const () as usize),
+            ("leadingAnchor", nsview_noop_ret_nil as *const () as usize),
+            ("trailingAnchor", nsview_noop_ret_nil as *const () as usize),
+            ("centerXAnchor", nsview_noop_ret_nil as *const () as usize),
+            ("centerYAnchor", nsview_noop_ret_nil as *const () as usize),
             (
                 "registerForDraggedTypes:",
                 nsview_noop_arg as *const () as usize,
@@ -2126,6 +2185,42 @@ extern "C" fn nscolor_white(cls: Id, _cmd: Sel) -> Id {
 }
 extern "C" fn nscolor_black(cls: Id, _cmd: Sel) -> Id {
     make_nscolor(cls, 0.0, 0.0, 0.0, 1.0)
+}
+extern "C" fn nscolor_orange(cls: Id, _cmd: Sel) -> Id {
+    make_nscolor(cls, 1.0, 0.58, 0.0, 1.0)
+}
+extern "C" fn nscolor_yellow(cls: Id, _cmd: Sel) -> Id {
+    make_nscolor(cls, 1.0, 0.80, 0.0, 1.0)
+}
+extern "C" fn nscolor_pink(cls: Id, _cmd: Sel) -> Id {
+    make_nscolor(cls, 1.0, 0.18, 0.33, 1.0)
+}
+extern "C" fn nscolor_purple(cls: Id, _cmd: Sel) -> Id {
+    make_nscolor(cls, 0.69, 0.32, 0.87, 1.0)
+}
+extern "C" fn nscolor_teal(cls: Id, _cmd: Sel) -> Id {
+    make_nscolor(cls, 0.19, 0.69, 0.78, 1.0)
+}
+extern "C" fn nscolor_indigo(cls: Id, _cmd: Sel) -> Id {
+    make_nscolor(cls, 0.35, 0.34, 0.84, 1.0)
+}
+extern "C" fn nscolor_brown(cls: Id, _cmd: Sel) -> Id {
+    make_nscolor(cls, 0.64, 0.52, 0.37, 1.0)
+}
+extern "C" fn nscolor_gray(cls: Id, _cmd: Sel) -> Id {
+    make_nscolor(cls, 0.56, 0.56, 0.58, 1.0)
+}
+extern "C" fn nscolor_light_gray(cls: Id, _cmd: Sel) -> Id {
+    make_nscolor(cls, 0.67, 0.67, 0.67, 1.0)
+}
+extern "C" fn nscolor_dark_gray(cls: Id, _cmd: Sel) -> Id {
+    make_nscolor(cls, 0.33, 0.33, 0.33, 1.0)
+}
+extern "C" fn nscolor_cyan(cls: Id, _cmd: Sel) -> Id {
+    make_nscolor(cls, 0.0, 1.0, 1.0, 1.0)
+}
+extern "C" fn nscolor_magenta(cls: Id, _cmd: Sel) -> Id {
+    make_nscolor(cls, 1.0, 0.0, 1.0, 1.0)
 }
 
 extern "C" fn nscolor_set_fill(this: Id, _cmd: Sel) {
@@ -2219,6 +2314,12 @@ extern "C" fn nscolor_get_rgba(
     }
 }
 
+extern "C" fn nscolor_with_alpha(this: Id, _cmd: Sel, alpha: f64) -> Id {
+    let (r, g, b, _) = nscolor_components(this);
+    let cls = unsafe { unloved_objc::objc_get_class(c"NSColor".as_ptr()) };
+    make_nscolor(cls.cast(), r, g, b, alpha)
+}
+
 extern "C" fn nscolorspace_srgb(cls: Id, _cmd: Sel) -> Id {
     static SRGB: OnceLock<usize> = OnceLock::new();
     *SRGB.get_or_init(|| objc_alloc_instance(cls.cast()) as usize) as Id
@@ -2253,6 +2354,10 @@ fn register_nscolor() {
             (
                 "colorUsingColorSpace:",
                 nscolor_using_color_space as *const () as usize,
+            ),
+            (
+                "colorWithAlphaComponent:",
+                nscolor_with_alpha as *const () as usize,
             ),
             (
                 "colorUsingColorSpaceName:",
@@ -2305,10 +2410,31 @@ fn register_nscolor() {
             ),
             ("labelColor", nscolor_black as *const () as usize),
             ("secondaryLabelColor", nscolor_black as *const () as usize),
+            ("quaternaryLabelColor", nscolor_light_gray as *const () as usize),
+            ("textColor", nscolor_black as *const () as usize),
             (
                 "windowBackgroundColor",
                 nscolor_window_bg as *const () as usize,
             ),
+            ("systemRedColor", nscolor_red as *const () as usize),
+            ("systemGreenColor", nscolor_green as *const () as usize),
+            ("systemOrangeColor", nscolor_orange as *const () as usize),
+            ("systemYellowColor", nscolor_yellow as *const () as usize),
+            ("systemPinkColor", nscolor_pink as *const () as usize),
+            ("systemPurpleColor", nscolor_purple as *const () as usize),
+            ("systemTealColor", nscolor_teal as *const () as usize),
+            ("systemIndigoColor", nscolor_indigo as *const () as usize),
+            ("systemBrownColor", nscolor_brown as *const () as usize),
+            ("systemGrayColor", nscolor_gray as *const () as usize),
+            ("orangeColor", nscolor_orange as *const () as usize),
+            ("yellowColor", nscolor_yellow as *const () as usize),
+            ("purpleColor", nscolor_purple as *const () as usize),
+            ("grayColor", nscolor_gray as *const () as usize),
+            ("lightGrayColor", nscolor_light_gray as *const () as usize),
+            ("darkGrayColor", nscolor_dark_gray as *const () as usize),
+            ("cyanColor", nscolor_cyan as *const () as usize),
+            ("magentaColor", nscolor_magenta as *const () as usize),
+            ("brownColor", nscolor_brown as *const () as usize),
         ],
     );
 }

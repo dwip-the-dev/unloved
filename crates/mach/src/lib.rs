@@ -5,6 +5,8 @@
 //! Mach operations return explicit errors (`KERN_NOT_SUPPORTED`) rather than
 //! faking success.
 
+pub mod host_stats;
+
 use std::collections::HashMap;
 use std::ffi::{c_int, c_uint, c_void};
 use std::ptr;
@@ -575,6 +577,12 @@ pub fn resolve_mach_symbol(symbol_name: &str) -> Option<usize> {
         "semaphore_signal" => mach_semaphore_signal as *const () as usize,
         "semaphore_wait" => mach_semaphore_wait as *const () as usize,
         "semaphore_timedwait" => mach_semaphore_timedwait as *const () as usize,
+        "host_info" => host_stats::mach_host_info as *const () as usize,
+        "host_statistics" => host_stats::mach_host_statistics as *const () as usize,
+        "host_statistics64" => host_stats::mach_host_statistics64 as *const () as usize,
+        "host_processor_info" => host_stats::mach_host_processor_info as *const () as usize,
+        "proc_pidpath" => host_stats::darwin_proc_pidpath as *const () as usize,
+        "proc_pid_rusage" => host_stats::darwin_proc_pid_rusage as *const () as usize,
         _ => return None,
     };
     Some(addr)

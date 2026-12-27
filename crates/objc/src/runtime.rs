@@ -444,10 +444,9 @@ extern "C" fn nsobject_dealloc(obj: Id, _cmd: Sel) {
     let was_tracked = registry()
         .write()
         .is_ok_and(|mut reg| reg.refcounts.remove(&(obj as usize)).is_some());
-    if was_tracked {
-        // SAFETY: Instances allocated by `objc_alloc_instance` use `libc::calloc`.
-        unsafe { libc::free(obj.cast()) };
-    }
+    let _ = was_tracked;
+    // Host-side ObjC instances use Rust/jemalloc allocations; keep them alive
+    // rather than calling glibc free on the wrong allocator.
 }
 
 extern "C" fn nsobject_conforms_to_protocol(_obj: Id, _cmd: Sel, _proto: *mut c_void) -> bool {
@@ -552,8 +551,12 @@ pub extern "C" fn objc_alloc_instance(cls: *mut ObjcClass) -> Id {
         .and_then(|reg| reg.classes.get(&(cls as usize)).map(|c| c.instance_size))
         .unwrap_or(std::mem::size_of::<ObjcObject>())
         .max(std::mem::size_of::<ObjcObject>());
-    // SAFETY: Allocates zeroed instance memory freed in `nsobject_dealloc`.
-    let raw = unsafe { libc::calloc(1, size) }.cast::<ObjcObject>();
+    let size = (size + 15) & !15;
+    let layout = match std::alloc::Layout::from_size_align(size, 16) {
+        Ok(l) => l,
+        Err(_) => return ptr::null_mut(),
+    };
+    let raw = unsafe { std::alloc::alloc_zeroed(layout) }.cast::<ObjcObject>();
     if raw.is_null() {
         return ptr::null_mut();
     }
@@ -574,6 +577,25 @@ pub fn is_tracked_objc_object(obj: Id) -> bool {
     registry()
         .read()
         .is_ok_and(|reg| reg.refcounts.contains_key(&addr) || reg.classes.contains_key(&addr))
+}
+
+/// Returns the instance size of a host-allocated Objective-C object, if tracked.
+#[must_use]
+pub fn objc_allocation_size(obj: Id) -> Option<usize> {
+    if obj.is_null() || is_tagged_pointer(obj as usize) {
+        return None;
+    }
+    let reg = registry().read().ok()?;
+    if !reg.refcounts.contains_key(&(obj as usize)) {
+        return None;
+    }
+    let cls = unsafe { (*obj).isa } as usize;
+    Some(
+        reg.classes
+            .get(&cls)
+            .map_or(std::mem::size_of::<ObjcObject>(), |c| c.instance_size)
+            .max(std::mem::size_of::<ObjcObject>()),
+    )
 }
 
 /// # Safety

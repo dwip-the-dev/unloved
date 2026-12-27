@@ -558,6 +558,18 @@ extern "C" fn objc_ret_false(_this: Id, _cmd: Sel) -> bool {
     false
 }
 
+extern "C" fn objc_empty_array(_this: Id, _cmd: Sel) -> Id {
+    unsafe {
+        unloved_corefoundation::cf_array_create(ptr::null(), ptr::null(), 0, ptr::null())
+            .cast_mut()
+            .cast()
+    }
+}
+
+extern "C" fn objc_alloc_init_self(cls: Id, _cmd: Sel) -> Id {
+    unloved_objc::objc_alloc_instance(cls.cast())
+}
+
 extern "C" fn nsrunningapp_localized_name(_this: Id, _cmd: Sel) -> Id {
     let main_bundle = unloved_corefoundation::cf_bundle_get_main_bundle();
     let sel = unloved_objc::sel_register_name(c"objectForInfoDictionaryKey:".as_ptr());
@@ -855,6 +867,7 @@ pub fn register_quartzcore_and_extended_appkit() {
             ("removeFromSuperlayer", objc_noop_void as *const () as usize),
             ("setFrame:", objc_noop_void as *const () as usize),
             ("setBounds:", objc_noop_void as *const () as usize),
+            ("setCornerRadius:", objc_noop_void as *const () as usize),
             (
                 "setContentsScale:",
                 calayer_set_contents_scale as *const () as usize,
@@ -1021,6 +1034,10 @@ pub fn register_quartzcore_and_extended_appkit() {
             ("setSize:", nsimage_set_size as *const () as usize),
             ("setTemplate:", ns_noop_bool_arg as *const () as usize),
             ("isTemplate", objc_noop_id as *const () as usize),
+            (
+                "imageWithSymbolConfiguration:",
+                nsimage_init_ret as *const () as usize,
+            ),
             ("description", objc_noop_id as *const () as usize),
         ],
         &[
@@ -1044,6 +1061,10 @@ pub fn register_quartzcore_and_extended_appkit() {
             ("setImagePosition:", objc_noop_void as *const () as usize),
             ("setImageScaling:", objc_noop_void as *const () as usize),
             ("setEnabled:", ns_noop_bool_arg as *const () as usize),
+            ("setBezelStyle:", objc_noop_void as *const () as usize),
+            ("setContentTintColor:", objc_noop_void as *const () as usize),
+            ("setBordered:", ns_noop_bool_arg as *const () as usize),
+            ("setFocusRingType:", objc_noop_void as *const () as usize),
             (
                 "setAccessibilityLabel:",
                 objc_noop_void as *const () as usize,
@@ -1137,6 +1158,126 @@ pub fn register_quartzcore_and_extended_appkit() {
     );
 
     for cls in [
+        "NSBox",
+        "NSClipView",
+        "NSColorWell",
+        "NSControl",
+        "NSGridView",
+        "NSPopUpButton",
+        "NSScrollView",
+        "NSSegmentedControl",
+        "NSSlider",
+        "NSStackView",
+        "NSStepper",
+        "NSSwitch",
+        "NSTabView",
+        "NSTableCellView",
+        "NSTableView",
+        "NSVisualEffectView",
+    ] {
+        register_native_class(
+            cls,
+            Some("NSView"),
+            obj_sz,
+            &[
+                ("addArrangedSubview:", objc_noop_void as *const () as usize),
+                (
+                    "removeArrangedSubview:",
+                    objc_noop_void as *const () as usize,
+                ),
+                (
+                    "insertArrangedSubview:atIndex:",
+                    objc_noop_void as *const () as usize,
+                ),
+                ("arrangedSubviews", objc_empty_array as *const () as usize),
+                ("setOrientation:", objc_noop_void as *const () as usize),
+                ("setSpacing:", objc_noop_void as *const () as usize),
+                ("setAlignment:", objc_noop_void as *const () as usize),
+                ("setDistribution:", objc_noop_void as *const () as usize),
+                ("setEdgeInsets:", objc_noop_void as *const () as usize),
+                (
+                    "setDetachesHiddenViews:",
+                    objc_noop_void as *const () as usize,
+                ),
+                (
+                    "setHuggingPriority:forOrientation:",
+                    objc_noop_void as *const () as usize,
+                ),
+                (
+                    "setTranslatesAutoresizingMaskIntoConstraints:",
+                    ns_noop_bool_arg as *const () as usize,
+                ),
+                ("setClipsToBounds:", ns_noop_bool_arg as *const () as usize),
+                ("setState:", objc_noop_void as *const () as usize),
+                ("state", nsevent_zero_usize as *const () as usize),
+                ("setTarget:", objc_noop_void as *const () as usize),
+                ("setAction:", objc_noop_void as *const () as usize),
+                ("setTitle:", objc_noop_void as *const () as usize),
+                ("setEnabled:", objc_noop_void as *const () as usize),
+                ("setHidden:", objc_noop_void as *const () as usize),
+                ("setTag:", objc_noop_void as *const () as usize),
+                ("tag", nsevent_zero_usize as *const () as usize),
+                ("setFont:", objc_noop_void as *const () as usize),
+                ("setDoubleValue:", objc_noop_void as *const () as usize),
+                ("setMinValue:", objc_noop_void as *const () as usize),
+                ("setMaxValue:", objc_noop_void as *const () as usize),
+                ("setIncrement:", objc_noop_void as *const () as usize),
+                ("setValueWraps:", ns_noop_bool_arg as *const () as usize),
+                ("setControlSize:", objc_noop_void as *const () as usize),
+                ("widthAnchor", objc_noop_id as *const () as usize),
+                ("heightAnchor", objc_noop_id as *const () as usize),
+                ("topAnchor", objc_noop_id as *const () as usize),
+                ("bottomAnchor", objc_noop_id as *const () as usize),
+                ("leadingAnchor", objc_noop_id as *const () as usize),
+                ("trailingAnchor", objc_noop_id as *const () as usize),
+                ("centerXAnchor", objc_noop_id as *const () as usize),
+                ("centerYAnchor", objc_noop_id as *const () as usize),
+                ("description", objc_noop_id as *const () as usize),
+            ],
+            &[(
+                "stackViewWithViews:",
+                objc_alloc_init_self as *const () as usize,
+            )],
+        );
+    }
+
+    for cls in [
+        "NSAlert",
+        "NSBackgroundActivityScheduler",
+        "NSBitmapImageRep",
+        "NSClickGestureRecognizer",
+        "NSColorPanel",
+        "NSGradient",
+        "NSImageSymbolConfiguration",
+        "NSLayoutConstraint",
+        "NSMutableParagraphStyle",
+        "NSShadow",
+        "NSTabViewItem",
+        "NSTableColumn",
+        "NSWorkspaceOpenConfiguration",
+    ] {
+        register_native_class(
+            cls,
+            Some("NSObject"),
+            obj_sz,
+            &[
+                ("description", objc_noop_id as *const () as usize),
+                ("setActive:", objc_noop_void as *const () as usize),
+            ],
+            &[
+                (
+                    "activateConstraints:",
+                    objc_noop_void as *const () as usize,
+                ),
+                (
+                    "configurationWithTextStyle:scale:",
+                    objc_alloc_init_self as *const () as usize,
+                ),
+            ],
+        );
+    }
+
+    for cls in [
         "CAShapeLayer",
         "CATextLayer",
         "CATransaction",
@@ -1168,6 +1309,34 @@ pub fn register_quartzcore_and_extended_appkit() {
                 ("setClipsToBounds:", ns_noop_bool_arg as *const () as usize),
                 ("setNeedsDisplay:", objc_noop_void as *const () as usize),
                 ("setBackgroundColor:", objc_noop_void as *const () as usize),
+                ("setEditable:", ns_noop_bool_arg as *const () as usize),
+                ("setSelectable:", ns_noop_bool_arg as *const () as usize),
+                ("setBezeled:", ns_noop_bool_arg as *const () as usize),
+                ("setDrawsBackground:", ns_noop_bool_arg as *const () as usize),
+                ("setWantsLayer:", ns_noop_bool_arg as *const () as usize),
+                (
+                    "setCanDrawSubviewsIntoLayer:",
+                    ns_noop_bool_arg as *const () as usize,
+                ),
+                ("setStringValue:", objc_noop_void as *const () as usize),
+                ("setTextColor:", objc_noop_void as *const () as usize),
+                ("setAlignment:", objc_noop_void as *const () as usize),
+                ("setFont:", objc_noop_void as *const () as usize),
+                ("setUsesSingleLineMode:", ns_noop_bool_arg as *const () as usize),
+                (
+                    "setMaximumNumberOfLines:",
+                    objc_noop_void as *const () as usize,
+                ),
+                ("setFocusRingType:", objc_noop_void as *const () as usize),
+                ("setDelegate:", objc_noop_void as *const () as usize),
+                ("setEnabled:", ns_noop_bool_arg as *const () as usize),
+                (
+                    "setTranslatesAutoresizingMaskIntoConstraints:",
+                    ns_noop_bool_arg as *const () as usize,
+                ),
+                ("widthAnchor", objc_noop_id as *const () as usize),
+                ("heightAnchor", objc_noop_id as *const () as usize),
+                ("cell", objc_noop_id as *const () as usize),
                 ("description", objc_noop_id as *const () as usize),
             ],
             &[],
@@ -1198,6 +1367,10 @@ pub fn register_quartzcore_and_extended_appkit() {
                 ("description", objc_noop_id as *const () as usize),
                 ("setDelegate:", objc_noop_void as *const () as usize),
                 ("delegate", objc_noop_id as *const () as usize),
+                (
+                    "removeDeliveredNotificationsWithIdentifiers:",
+                    objc_noop_void as *const () as usize,
+                ),
             ],
             &[
                 (

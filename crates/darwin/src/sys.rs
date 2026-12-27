@@ -182,7 +182,47 @@ pub unsafe extern "C" fn darwin_sysctl(
     match (mib[0], mib[1]) {
         (1, 1) => write_sysctl_bytes(b"Darwin\0", oldp, oldlenp), // KERN_OSTYPE
         (1, 2) => write_sysctl_bytes(b"23.0.0\0", oldp, oldlenp), // KERN_OSRELEASE
+        (1, 10) => {
+            // KERN_HOSTNAME
+            let mut host = std::fs::read_to_string("/etc/hostname")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|_| "linux".to_string());
+            if host.is_empty() {
+                host = "linux".to_string();
+            }
+            host.push('\0');
+            write_sysctl_bytes(host.as_bytes(), oldp, oldlenp)
+        }
+        (1, 21) => {
+            // KERN_BOOTTIME (struct timeval { tv_sec: i64, tv_usec: i64 })
+            let btime: i64 = std::fs::read_to_string("/proc/stat")
+                .ok()
+                .and_then(|s| {
+                    s.lines()
+                        .find_map(|l| l.strip_prefix("btime ").and_then(|v| v.trim().parse().ok()))
+                })
+                .unwrap_or(0);
+            let mut tv = [0u8; 16];
+            tv[..8].copy_from_slice(&btime.to_ne_bytes());
+            write_sysctl_bytes(&tv, oldp, oldlenp)
+        }
         (6, 1) => write_sysctl_bytes(b"x86_64\0", oldp, oldlenp), // HW_MACHINE
+        (6, 2) => {
+            // HW_MODEL (real Linux DMI product name when readable)
+            let mut model = std::fs::read_to_string("/sys/class/dmi/id/product_name")
+                .map(|s| s.trim().to_string())
+                .unwrap_or_default();
+            if model.is_empty() {
+                model = std::fs::read_to_string("/sys/class/dmi/id/board_name")
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or_default();
+            }
+            if model.is_empty() {
+                model = "Linux x86_64".to_string();
+            }
+            model.push('\0');
+            write_sysctl_bytes(model.as_bytes(), oldp, oldlenp)
+        }
         (6, 3) => {
             // HW_NCPU
             let ncpu = std::thread::available_parallelism()
@@ -191,6 +231,21 @@ pub unsafe extern "C" fn darwin_sysctl(
             write_sysctl_u32(ncpu, oldp, oldlenp)
         }
         (6, 7) => write_sysctl_u32(4096, oldp, oldlenp), // HW_PAGESIZE
+        (6, 24) => {
+            // HW_MEMSIZE (u64 bytes from /proc/meminfo)
+            let mem_bytes: u64 = std::fs::read_to_string("/proc/meminfo")
+                .ok()
+                .and_then(|s| {
+                    s.lines().find_map(|l| {
+                        l.strip_prefix("MemTotal:")
+                            .and_then(|rest| rest.split_whitespace().next())
+                            .and_then(|kb| kb.parse::<u64>().ok())
+                            .map(|kb| kb.saturating_mul(1024))
+                    })
+                })
+                .unwrap_or(0);
+            write_sysctl_bytes(&mem_bytes.to_ne_bytes(), oldp, oldlenp)
+        }
         _ => {
             set_darwin_errno(DARWIN_ENOSYS);
             -1

@@ -235,22 +235,58 @@ pub struct RepairResult {
     pub repaired: bool,
 }
 
-extern "C" fn swift_string_from_utf8_repairing_abi(buf: *const u8, len: usize) -> RepairResult {
-    if buf.is_null() || len == 0 {
-        return RepairResult {
+extern "C" fn swift_string_from_utf8_repairing_inner(
+    buf: *const u8,
+    len: usize,
+    out: *mut RepairResult,
+) {
+    let res = if buf.is_null() || len == 0 {
+        RepairResult {
             s: swift_string_from_bytes(b"", true),
             repaired: false,
+        }
+    } else {
+        let slice = unsafe { std::slice::from_raw_parts(buf, len) };
+        let (cow, repaired) = match std::str::from_utf8(slice) {
+            Ok(s) => (std::borrow::Cow::Borrowed(s), false),
+            Err(_) => (String::from_utf8_lossy(slice), true),
         };
-    }
-    let slice = unsafe { std::slice::from_raw_parts(buf, len) };
-    let (cow, repaired) = match std::str::from_utf8(slice) {
-        Ok(s) => (std::borrow::Cow::Borrowed(s), false),
-        Err(_) => (String::from_utf8_lossy(slice), true),
+        RepairResult {
+            s: swift_string_from_bytes(cow.as_bytes(), cow.is_ascii()),
+            repaired,
+        }
     };
-    RepairResult {
-        s: swift_string_from_bytes(cow.as_bytes(), cow.is_ascii()),
-        repaired,
+    if !out.is_null() {
+        unsafe { *out = res };
     }
+}
+
+/// SwiftCC thunk for `String._fromUTF8Repairing(_:) -> (result: String, repairsMade: Bool)`.
+/// SwiftCC returns the 3-scalar tuple directly in `(rax, rdx, cl)` instead of using an `sret` pointer.
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+extern "C" fn swift_string_from_utf8_repairing_abi() {
+    std::arch::naked_asm!(
+        "sub rsp, 40",
+        "mov rdx, rsp",
+        "call {inner}",
+        "mov rax, [rsp]",
+        "mov rdx, [rsp + 8]",
+        "movzx ecx, byte ptr [rsp + 16]",
+        "add rsp, 40",
+        "ret",
+        inner = sym swift_string_from_utf8_repairing_inner,
+    );
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn swift_string_from_utf8_repairing_abi(buf: *const u8, len: usize) -> RepairResult {
+    let mut out = RepairResult {
+        s: swift_string_from_bytes(b"", true),
+        repaired: false,
+    };
+    swift_string_from_utf8_repairing_inner(buf, len, &raw mut out);
+    out
 }
 
 extern "C" fn swift_string_object_shared_utf8(a: u64, b: u64) -> PairUsize {
@@ -360,6 +396,62 @@ extern "C" fn swift_uuid_string(_uuid: *const c_void) -> SwiftString {
 extern "C" fn swift_nw_path_status(_path: *const c_void) -> u8 {
     // NWPath.Status.satisfied = 1
     1
+}
+
+extern "C" fn swift_dispatch_queue_init() -> *mut c_void {
+    swift_alloc_object(MD_INT.metadata_ptr(), 48, 7)
+}
+
+/// Swift `Array._allocateBufferUninitialized(minimumCapacity:)` and
+/// `ContiguousArray._allocateBufferUninitialized(minimumCapacity:)`.
+///
+/// Exact x86_64 SwiftCC ABI: `rdi = minimumCapacity`, `rsi = element_metadata`.
+/// Returns a `_ContiguousArrayStorage<Element>*` with header size
+/// `(32 + align_mask) & !align_mask` and payload `cap * stride`.
+pub extern "C" fn swift_array_allocate_buffer_uninitialized(
+    min_cap: isize,
+    elem_md: *const c_void,
+) -> *mut c_void {
+    let cap = min_cap.max(0) as usize;
+    let (stride, align_mask) = if !elem_md.is_null() {
+        let vwt = unsafe { *elem_md.cast::<*const ValueWitnessTable>().offset(-1) };
+        if !vwt.is_null() {
+            let s = unsafe { (*vwt).stride.max(1) };
+            let a = unsafe { ((*vwt).flags & 0xff) as usize };
+            (s, a)
+        } else {
+            (8, 7)
+        }
+    } else {
+        (8, 7)
+    };
+    let header_size = (32 + align_mask) & !align_mask;
+    let total_size = header_size.saturating_add(cap.saturating_mul(stride));
+    let storage = swift_alloc_object(
+        crate::overlays::MD_ARRAY.metadata_ptr(),
+        total_size.max(32),
+        align_mask.max(7),
+    );
+    if !storage.is_null() {
+        unsafe {
+            let words = storage.cast::<usize>();
+            *words.add(2) = 0;
+            *words.add(3) = cap << 1;
+        }
+    }
+    storage
+}
+
+extern "C" fn swift_array_cond_bridge_from_objc(
+    ns_array: Id,
+    out: *mut *mut c_void,
+    elem_md: *const c_void,
+) -> bool {
+    let bridged = swift_array_bridge_from_objc(ns_array, elem_md);
+    if !out.is_null() {
+        unsafe { *out = bridged };
+    }
+    !bridged.is_null()
 }
 
 extern "C" fn swift_nw_path_monitor_init() -> *mut c_void {
@@ -1012,10 +1104,13 @@ pub fn resolve_network_and_ui_symbol(normalized: &str) -> Option<usize> {
         "$ss18_DictionaryStorageC6resize8original8capacity4moveAByxq_Gs05__RawaB0C_SiSbtFZ" => {
             swift_dict_storage_resize as *const () as usize
         }
+        "$sSa28_allocateBufferUninitialized15minimumCapacitys06_ArrayB0VyxGSi_tFZ" => {
+            swift_array_allocate_buffer_uninitialized as *const () as usize
+        }
+        "$ss17_bridgeCocoaArrayySayxGyXllF" => swift_array_bridge_from_objc as *const () as usize,
         "$sSH13_rawHashValue4seedS2i_tFTj"
         | "$sSR5start5countSRyxGSPyxGSg_SitcfC"
         | "$sSS10describingSSx_tclufC"
-        | "$sSa28_allocateBufferUninitialized15minimumCapacitys06_ArrayB0VyxGSi_tFZ"
         | "$sSzsE11descriptionSSvg"
         | "$ss10_HashTableV12previousHole6beforeAB6BucketVAF_tF"
         | "$ss10debugPrint_9separator10terminatoryypd_S2StF"
@@ -1030,7 +1125,6 @@ pub fn resolve_network_and_ui_symbol(normalized: &str) -> Option<usize> {
         | "$ss12_ArrayBufferV9_isNativeSbvg"
         | "$ss15ContiguousArrayVyAByxGqd__c7ElementQyd__RszSTRd__lufC"
         | "$ss15_print_unlockedyyx_q_zts16TextOutputStreamR_r0_lF"
-        | "$ss17_bridgeCocoaArrayySayxGyXllF"
         | "$ss19_HasContiguousBytesP010withUnsafeC0yqd__qd__SWKXEKlFTj"
         | "$ss19_HasContiguousBytesP09_providesbC6NoCopySbvgTj"
         | "$ss22_ContiguousArrayBufferV19firstElementAddressSpyxGvg"
@@ -1144,8 +1238,10 @@ pub fn resolve_network_and_ui_symbol(normalized: &str) -> Option<usize> {
         "$sSo8NSNumberC10FoundationE14booleanLiteralABSb_tcfC" => {
             swift_nsnumber_bool_literal as *const () as usize
         }
+        "$sSa10FoundationE34_conditionallyBridgeFromObjectiveC_6resultSbSo7NSArrayC_SayxGSgztFZ" => {
+            swift_array_cond_bridge_from_objc as *const () as usize
+        }
         "$sSD10FoundationE26_forceBridgeFromObjectiveC_6resultySo12NSDictionaryC_SDyxq_GSgztFZ"
-        | "$sSa10FoundationE34_conditionallyBridgeFromObjectiveC_6resultSbSo7NSArrayC_SayxGSgztFZ"
         | "$sSo11NSPredicateC10FoundationE6format_ABSSh_s7CVarArg_pdtcfC"
         | "$sSo9NSDecimala10FoundationE11FormatStyleV8CurrencyV4code6localeAGSS_AC6LocaleVtcfC"
         | "$sSo9NSDecimala10FoundationE11FormatStyleV8CurrencyV6localeAC6LocaleVvg"
@@ -1208,7 +1304,6 @@ pub fn resolve_network_and_ui_symbol(normalized: &str) -> Option<usize> {
         | "$s2os6LoggerV9logObjectSo03OS_a1_C0Cvg"
         | "$s2os6LoggerV9subsystem8categoryACSS_SStcfC"
         | "$sSo17OS_dispatch_groupC8DispatchE6notify3qos5flags5queue7executeyAC0D3QoSV_AC0D13WorkItemFlagsVSo0a1_b1_H0CyyXBtF"
-        | "$sSo17OS_dispatch_queueC8DispatchE5label3qos10attributes20autoreleaseFrequency6targetABSS_AC0D3QoSVAbCE10AttributesVAbCE011AutoreleaseI0OABSgtcfC"
         | "$s2os0A4_log_3dso0B0__ySo0a1_B7_type_ta_SVSo03OS_a1_B0Cs12StaticStringVs7CVarArg_pdtF"
         | "$s2os6LoggerVyACSo03OS_A4_logCcfC"
         | "$sSo13os_log_type_ta0A0E5debugABvgZ"
@@ -1224,6 +1319,9 @@ pub fn resolve_network_and_ui_symbol(normalized: &str) -> Option<usize> {
         | "$sSo8NSObjectC10ObjectiveCE13_rawHashValue4seedS2i_tF"
         | "$sSo8NSObjectC10ObjectiveCE4hash4intoys6HasherVz_tF" => {
             stub_zero as *const () as usize
+        }
+        "$sSo17OS_dispatch_queueC8DispatchE5label3qos10attributes20autoreleaseFrequency6targetABSS_AC0D3QoSVAbCE10AttributesVAbCE011AutoreleaseI0OABSgtcfC" => {
+            swift_dispatch_queue_init as *const () as usize
         }
         "$s10ObjectiveC8SelectorV2eeoiySbAC_ACtFZ" => {
             crate::overlays::swift_objc_nsobject_eq as *const () as usize

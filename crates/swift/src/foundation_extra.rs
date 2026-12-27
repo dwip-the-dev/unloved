@@ -209,6 +209,58 @@ extern "C" fn string_capitalized(s: SwiftString) -> SwiftString {
     rust_to_swift_string(&out)
 }
 
+extern "C" fn string_components_by_charset_inner(
+    self_str: *const SwiftString,
+    _charset: *const c_void,
+) -> *mut c_void {
+    if self_str.is_null() {
+        return (&raw const crate::overlays::SWIFT_EMPTY_ARRAY_STORAGE) as *mut c_void;
+    }
+    let s = swift_string_to_rust(unsafe { std::ptr::read_unaligned(self_str) });
+    let parts: Vec<&str> = s.split(|c: char| c.is_whitespace()).collect();
+    if parts.is_empty() {
+        return (&raw const crate::overlays::SWIFT_EMPTY_ARRAY_STORAGE) as *mut c_void;
+    }
+    let storage = crate::abi::swift_alloc_object(
+        crate::overlays::MD_ARRAY.metadata_ptr(),
+        32 + parts.len() * 16,
+        7,
+    );
+    if storage.is_null() {
+        return (&raw const crate::overlays::SWIFT_EMPTY_ARRAY_STORAGE) as *mut c_void;
+    }
+    unsafe {
+        let words = storage.cast::<usize>();
+        *words.add(2) = parts.len();
+        *words.add(3) = parts.len() << 1;
+        let elems = words.add(4).cast::<SwiftString>();
+        for (i, part) in parts.iter().enumerate() {
+            std::ptr::write_unaligned(elems.add(i), rust_to_swift_string(part));
+        }
+    }
+    storage
+}
+
+/// SwiftCC thunk for `StringProtocol.components(separatedBy: CharacterSet) -> [String]`.
+/// Passes `self` pointer in `r13` and `CharacterSet` in `rdi`.
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+extern "C" fn string_components_separated_by_charset() {
+    std::arch::naked_asm!(
+        "mov rsi, rdi",
+        "mov rdi, r13",
+        "jmp {inner}",
+        inner = sym string_components_by_charset_inner,
+    );
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn string_components_separated_by_charset(
+    _charset: *const c_void,
+) -> *mut c_void {
+    (&raw const crate::overlays::SWIFT_EMPTY_ARRAY_STORAGE) as *mut c_void
+}
+
 extern "C" fn string_removing_percent_encoding(s: SwiftString) -> SwiftString {
     let rust = swift_string_to_rust(s);
     let bytes = rust.as_bytes();
@@ -336,6 +388,9 @@ pub fn resolve_foundation_extra_symbol(sym: &str) -> Option<usize> {
         }
         "$sSy10FoundationE18trimmingCharacters2inSSAA12CharacterSetV_tF" => {
             string_trim_chars as *const () as usize
+        }
+        "$sSy10FoundationE10components11separatedBySaySSGAA12CharacterSetV_tF" => {
+            string_components_separated_by_charset as *const () as usize
         }
         "$sSy10FoundationE11capitalizedSSvg" => string_capitalized as *const () as usize,
         "$sSy10FoundationE23removingPercentEncodingSSSgvg" => {

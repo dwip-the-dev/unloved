@@ -11,6 +11,7 @@ mod compat_stubs;
 pub mod compatibility;
 pub mod exports;
 pub mod lazy_trap;
+pub mod stats_hle;
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -33,7 +34,7 @@ use unloved_mach::resolve_mach_symbol;
 use unloved_macho::{parse_bytes, Architecture, DependencyKind, MachFile, MachOError, MachOImage};
 use unloved_metal::{ensure_metal_initialized, resolve_metal_symbol};
 use unloved_networking::resolve_network_symbol;
-use unloved_objc::{realize_guest_objc_sections, resolve_objc_symbol};
+use unloved_objc::{realize_guest_objc_sections_with_path, resolve_objc_symbol};
 use unloved_security::{ensure_security_initialized, resolve_security_symbol};
 use unloved_swift::{ensure_swift_initialized, resolve_swift_symbol};
 use unloved_swiftdata::resolve_swiftdata_symbol;
@@ -150,6 +151,10 @@ impl SymbolResolver {
             return Some(addr);
         }
 
+        if matches!(normalized, "malloc_size" | "_malloc_size") {
+            return Some(safe_malloc_size as *const () as usize);
+        }
+
         if is_hle_system_library(library) {
             ensure_foundation_initialized();
             ensure_appkit_initialized();
@@ -170,6 +175,7 @@ impl SymbolResolver {
                 .or_else(|| resolve_coretext_symbol(symbol))
                 .or_else(|| resolve_appkit_symbol(symbol))
                 .or_else(|| resolve_metal_symbol(symbol))
+                .or_else(|| stats_hle::resolve_stats_hle_symbol(symbol))
                 .or_else(|| compat_stubs::resolve_compat_stub(symbol));
         }
 
@@ -197,6 +203,7 @@ impl SymbolResolver {
                 .or_else(|| resolve_swiftui_symbol(symbol))
                 .or_else(|| resolve_objc_symbol(symbol))
                 .or_else(|| resolve_libsystem_symbol(symbol))
+                .or_else(|| stats_hle::resolve_stats_hle_symbol(symbol))
                 .or_else(|| compat_stubs::resolve_compat_stub(symbol));
         }
 
@@ -204,7 +211,8 @@ impl SymbolResolver {
             return resolve_libsystem_symbol(symbol);
         }
 
-        compat_stubs::resolve_compat_stub(symbol)
+        stats_hle::resolve_stats_hle_symbol(symbol)
+            .or_else(|| compat_stubs::resolve_compat_stub(symbol))
     }
 }
 
@@ -213,6 +221,7 @@ pub(crate) fn is_hle_system_library(library: &str) -> bool {
         || library.contains("libSystem")
         || library.contains("libsystem_")
         || library.contains("libc++")
+        || library.contains("libIOReport")
         || library.contains("libobjc")
         || library.contains("libcompression")
 }
@@ -248,6 +257,14 @@ pub(crate) fn is_hle_framework(library: &str) -> bool {
         || library.contains("PhotosUI.framework")
         || library.contains("StoreKit.framework")
         || library.contains("ServiceManagement.framework")
+        || library.contains("CoreAudio.framework")
+        || library.contains("LocalAuthentication.framework")
+        || library.contains("WidgetKit.framework")
+        || library.contains("DiskArbitration.framework")
+        || library.contains("CoreBluetooth.framework")
+        || library.contains("IOBluetooth.framework")
+        || library.contains("CoreLocation.framework")
+        || library.contains("Charts.framework")
         || library.contains("IOKit.framework")
         || library.contains("CoreMedia.framework")
         || library.contains("Network.framework")
@@ -379,6 +396,7 @@ impl DynamicLinker {
                 })
                 .collect();
 
+            let unit_path = units[idx].path.clone();
             let target_mapped = &mut units[idx].mapped;
 
             let mut unit_summary = LinkSummary::default();
@@ -413,7 +431,7 @@ impl DynamicLinker {
             }
 
             setup_tlv_for_unit(&image, &bytes, target_mapped)?;
-            realize_objc_for_unit(&image, target_mapped);
+            realize_objc_for_unit(&image, target_mapped, Some(unit_path.as_str()));
             total_summary.rebased_pointers += unit_summary.rebased_pointers;
             total_summary.bound_symbols += unit_summary.bound_symbols;
             total_summary
@@ -611,7 +629,22 @@ impl<'a> GuestExportLookup<'a> {
             let dep_slot = (lib_ordinal - 1) as usize;
             (*self.dep_indices.get(dep_slot)?)?
         };
-        self.resolve_in_unit(target_unit, symbol, 0)
+        if let Some(addr) = self.resolve_in_unit(target_unit, symbol, 0) {
+            return Some(addr);
+        }
+        // Flat lookup (`lib_ordinal <= 0`, e.g. `-2`) or stripped self-reexports:
+        // search all other loaded guest images before falling through to HLE.
+        if lib_ordinal <= 0 {
+            for idx in 0..self.tables.len() {
+                if idx == target_unit {
+                    continue;
+                }
+                if let Some(addr) = self.resolve_in_unit(idx, symbol, 0) {
+                    return Some(addr);
+                }
+            }
+        }
+        None
     }
 
     fn resolve_in_unit(&self, unit_idx: usize, symbol: &str, depth: usize) -> Option<usize> {
@@ -881,7 +914,7 @@ fn setup_tlv_for_unit(
     Ok(())
 }
 
-fn realize_objc_for_unit(image: &MachOImage, mapped: &MappedImage) {
+fn realize_objc_for_unit(image: &MachOImage, mapped: &MappedImage, image_path: Option<&str>) {
     ensure_foundation_initialized();
     ensure_appkit_initialized();
     let mut objc_sections = Vec::new();
@@ -899,7 +932,7 @@ fn realize_objc_for_unit(image: &MachOImage, mapped: &MappedImage) {
     }
     if !objc_sections.is_empty() {
         // SAFETY: Section addresses come from validated mapped segments before `finalize_protections`.
-        unsafe { realize_guest_objc_sections(&objc_sections) };
+        unsafe { realize_guest_objc_sections_with_path(&objc_sections, image_path) };
     }
 }
 
@@ -1620,6 +1653,9 @@ fn resolve_import_address(
         return Ok(0);
     }
     error!("Missing symbol: {symbol} (required by {library})");
+    if std::env::var_os("UNLOVED_TRACE_MISSING").is_some() {
+        return Ok(0);
+    }
     Err(LinkerError::MissingSymbol {
         library: library.to_string(),
         symbol: symbol.to_string(),
@@ -1861,4 +1897,16 @@ pub fn install_guest_dl_hooks() {
         }
     }
     unloved_darwin::math::set_guest_dl_hooks(guest_macho_dlopen, guest_macho_dlsym);
+}
+
+/// Darwin `malloc_size`: returns tracked Swift/ObjC allocation sizes without
+/// passing foreign heap pointers to glibc's `malloc_usable_size`.
+extern "C" fn safe_malloc_size(ptr: *const std::ffi::c_void) -> usize {
+    if let Some(n) = unloved_swift::abi::swift_allocation_size(ptr) {
+        return n;
+    }
+    if let Some(n) = unloved_objc::objc_allocation_size(ptr.cast_mut().cast()) {
+        return n;
+    }
+    0
 }

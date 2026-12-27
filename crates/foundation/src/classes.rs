@@ -405,6 +405,346 @@ extern "C" fn ns_default_center(cls: Id, _cmd: Sel) -> Id {
     *CENTER.get_or_init(|| unloved_objc::objc_alloc_instance(cls_addr as _) as usize) as Id
 }
 
+#[derive(Clone)]
+struct NotificationObserver {
+    _id: u64,
+    observer: usize,
+    selector: usize,
+    name: Option<NotificationNameKey>,
+    object: usize,
+    block: usize,
+}
+
+type NotificationNameKey = (Option<String>, usize);
+
+struct NotificationInfo {
+    name: usize,
+    object: usize,
+    user_info: usize,
+}
+
+struct NotificationState {
+    next_id: u64,
+    observers: Vec<NotificationObserver>,
+    notifications: HashMap<usize, NotificationInfo>,
+}
+
+fn notification_state() -> &'static Mutex<NotificationState> {
+    static STATE: OnceLock<Mutex<NotificationState>> = OnceLock::new();
+    STATE.get_or_init(|| {
+        Mutex::new(NotificationState {
+            next_id: 1,
+            observers: Vec::new(),
+            notifications: HashMap::new(),
+        })
+    })
+}
+
+fn notification_name_key(name: Id) -> Option<NotificationNameKey> {
+    if name.is_null() {
+        None
+    } else {
+        Some((
+            cfstring_to_rust(name.cast()),
+            name as usize,
+        ))
+    }
+}
+
+fn notification_names_equal(
+    a: &NotificationNameKey,
+    b: &NotificationNameKey,
+) -> bool {
+    match (&a.0, &b.0) {
+        (Some(a), Some(b)) => a == b,
+        _ => a.1 == b.1,
+    }
+}
+
+fn new_notification_token() -> Id {
+    let cls = unsafe { objc_get_class(c"NSObject".as_ptr()) };
+    if cls.is_null() {
+        return ptr::null_mut();
+    }
+    objc_alloc_instance(cls)
+}
+
+fn register_notification_observer(observer: NotificationObserver) {
+    if let Ok(mut state) = notification_state().lock() {
+        state.observers.push(observer);
+    }
+}
+
+extern "C" fn ns_notif_add_observer_selector(
+    _this: Id,
+    _cmd: Sel,
+    observer: Id,
+    selector: Sel,
+    name: Id,
+    object: Id,
+) {
+    if observer.is_null() || selector.is_null() {
+        return;
+    }
+    let id = {
+        let mut state = match notification_state().lock() {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1);
+        id
+    };
+    register_notification_observer(NotificationObserver {
+        _id: id,
+        observer: observer as usize,
+        selector: selector as usize,
+        name: notification_name_key(name),
+        object: object as usize,
+        block: 0,
+    });
+}
+
+extern "C" fn ns_notif_add_observer_block(
+    _this: Id,
+    _cmd: Sel,
+    name: Id,
+    object: Id,
+    _queue: Id,
+    block: Id,
+) -> Id {
+    // Return a real NSObject observer token so callers can safely retain/remove it.
+    let token = new_notification_token();
+    if token.is_null() {
+        return ptr::null_mut();
+    }
+    if !block.is_null() {
+        unloved_objc::objc_retain(block);
+    }
+    let id = {
+        let mut state = match notification_state().lock() {
+            Ok(s) => s,
+            Err(_) => return token,
+        };
+        let id = state.next_id;
+        state.next_id = state.next_id.wrapping_add(1);
+        id
+    };
+    register_notification_observer(NotificationObserver {
+        _id: id,
+        observer: token as usize,
+        selector: 0,
+        name: notification_name_key(name),
+        object: object as usize,
+        block: block as usize,
+    });
+    token
+}
+
+fn remove_notification_observers(mut predicate: impl FnMut(&NotificationObserver) -> bool) {
+    let removed: Vec<NotificationObserver> = {
+        let mut state = match notification_state().lock() {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        let mut removed = Vec::new();
+        let mut kept = Vec::with_capacity(state.observers.len());
+        for obs in state.observers.drain(..) {
+            if predicate(&obs) {
+                removed.push(obs);
+            } else {
+                kept.push(obs);
+            }
+        }
+        state.observers = kept;
+        removed
+    };
+    for obs in removed {
+        if obs.block != 0 {
+            unloved_objc::objc_release(obs.block as Id);
+        }
+    }
+}
+
+extern "C" fn ns_notif_remove_observer(_this: Id, _cmd: Sel, observer: Id) {
+    if observer.is_null() {
+        return;
+    }
+    let observer = observer as usize;
+    remove_notification_observers(|o| o.observer == observer);
+}
+
+extern "C" fn ns_notif_remove_observer_name_object(
+    _this: Id,
+    _cmd: Sel,
+    observer: Id,
+    name: Id,
+    object: Id,
+) {
+    if observer.is_null() {
+        return;
+    }
+    let observer = observer as usize;
+    let name_key = notification_name_key(name);
+    let name_is_nil = name.is_null();
+    let object_is_nil = object.is_null();
+    let object = object as usize;
+    remove_notification_observers(|o| {
+        if o.observer != observer {
+            return false;
+        }
+        if !name_is_nil {
+            let Some(obs_name) = o.name.as_ref() else {
+                return false;
+            };
+            let Some(req_name) = name_key.as_ref() else {
+                return false;
+            };
+            if !notification_names_equal(obs_name, req_name) {
+                return false;
+            }
+        }
+        object_is_nil || o.object == object
+    });
+}
+
+fn create_notification_object(name: Id, object: Id, user_info: Id) -> Id {
+    let cls = unsafe { objc_get_class(c"NSNotification".as_ptr()) };
+    if cls.is_null() {
+        return ptr::null_mut();
+    }
+    let notif = objc_alloc_instance(cls);
+    if notif.is_null() {
+        return ptr::null_mut();
+    }
+    if let Ok(mut state) = notification_state().lock() {
+        state.notifications.insert(
+            notif as usize,
+            NotificationInfo {
+                name: name as usize,
+                object: object as usize,
+                user_info: user_info as usize,
+            },
+        );
+    }
+    notif
+}
+
+fn invoke_notification_block(block: usize, notification: Id) {
+    if block == 0 {
+        return;
+    }
+    #[repr(C)]
+    struct NotificationBlock {
+        isa: *const c_void,
+        flags: i32,
+        reserved: i32,
+        invoke: Option<unsafe extern "C" fn(*mut c_void, Id)>,
+    }
+    // SAFETY: `block` is an ObjC Block with a `void (^)(NSNotification*)` signature.
+    unsafe {
+        let invoke = (*(block as *const NotificationBlock)).invoke;
+        if let Some(invoke) = invoke {
+            invoke(block as *mut c_void, notification);
+        }
+    }
+}
+
+fn send_notification_to_observer(observer: Id, selector: Sel, notification: Id) {
+    if observer.is_null() || selector.is_null() {
+        return;
+    }
+    let msg_send = unloved_objc::resolve_objc_symbol("objc_msgSend").unwrap_or(0);
+    if msg_send == 0 {
+        return;
+    }
+    // SAFETY: `observer` implements the supplied selector taking one object argument.
+    let send: extern "C" fn(Id, Sel, Id) = unsafe { std::mem::transmute(msg_send) };
+    send(observer, selector, notification);
+}
+
+fn post_notification_impl(name: Id, object: Id, user_info: Id) {
+    let name_key = notification_name_key(name);
+    let observers: Vec<NotificationObserver> = {
+        let state = match notification_state().lock() {
+            Ok(s) => s,
+            Err(_) => return,
+        };
+        state
+            .observers
+            .iter()
+            .filter(|o| {
+                match (&o.name, &name_key) {
+                    (None, _) => {}
+                    (Some(obs_name), Some(post_name)) => {
+                        if !notification_names_equal(obs_name, post_name) {
+                            return false;
+                        }
+                    }
+                    (Some(_), None) => return false,
+                }
+                o.object == 0 || o.object == object as usize
+            })
+            .cloned()
+            .collect()
+    };
+    let notification = create_notification_object(name, object, user_info);
+    for obs in observers {
+        if obs.block != 0 {
+            invoke_notification_block(obs.block, notification);
+        } else {
+            send_notification_to_observer(
+                obs.observer as Id,
+                obs.selector as Sel,
+                notification,
+            );
+        }
+    }
+}
+
+extern "C" fn ns_notif_post_name_object(
+    _this: Id,
+    _cmd: Sel,
+    name: Id,
+    object: Id,
+) {
+    post_notification_impl(name, object, ptr::null_mut());
+}
+
+extern "C" fn ns_notif_post_name_object_user_info(
+    _this: Id,
+    _cmd: Sel,
+    name: Id,
+    object: Id,
+    user_info: Id,
+) {
+    post_notification_impl(name, object, user_info);
+}
+
+extern "C" fn ns_notification_name(this: Id, _cmd: Sel) -> Id {
+    notification_state()
+        .lock()
+        .ok()
+        .and_then(|s| s.notifications.get(&(this as usize)).map(|n| n.name as Id))
+        .unwrap_or(ptr::null_mut())
+}
+
+extern "C" fn ns_notification_object(this: Id, _cmd: Sel) -> Id {
+    notification_state()
+        .lock()
+        .ok()
+        .and_then(|s| s.notifications.get(&(this as usize)).map(|n| n.object as Id))
+        .unwrap_or(ptr::null_mut())
+}
+
+extern "C" fn ns_notification_user_info(this: Id, _cmd: Sel) -> Id {
+    notification_state()
+        .lock()
+        .ok()
+        .and_then(|s| s.notifications.get(&(this as usize)).map(|n| n.user_info as Id))
+        .unwrap_or(ptr::null_mut())
+}
+
 extern "C" fn ns_shared_user_defaults(cls: Id, _cmd: Sel) -> Id {
     static UD: OnceLock<usize> = OnceLock::new();
     let cls_addr = cls as usize;
@@ -479,6 +819,16 @@ extern "C" fn ns_user_defaults_set_object(_this: Id, _cmd: Sel, val: Id, key: Id
             unloved_objc::objc_release(old_val as Id);
         }
     }
+}
+
+extern "C" fn ns_user_defaults_set_bool_for_key(
+    this: Id,
+    cmd: Sel,
+    val: bool,
+    key: Id,
+) {
+    let obj = unloved_corefoundation::bool_singleton(val);
+    ns_user_defaults_set_object(this, cmd, obj.cast_mut().cast(), key);
 }
 
 extern "C" fn ns_user_defaults_remove_object_for_key(this: Id, cmd: Sel, key: Id) {
@@ -1199,6 +1549,45 @@ extern "C" fn nsdate_formatter_set_format(this: Id, _cmd: Sel, fmt: Id) {
     }
 }
 
+extern "C" fn nsdate_formatter_string_from_date(this: Id, _cmd: Sel, _date: Id) -> Id {
+    let custom_fmt = date_formatters()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).and_then(|s| s.format.clone()));
+    let pattern = custom_fmt.unwrap_or_else(|| "HH:mm:ss".to_string());
+    let strftime_fmt = pattern
+        .replace("yyyy", "%Y")
+        .replace("yy", "%y")
+        .replace("MMMM", "%B")
+        .replace("MMM", "%b")
+        .replace("MM", "%m")
+        .replace("dd", "%d")
+        .replace("HH", "%H")
+        .replace("hh", "%I")
+        .replace("mm", "%M")
+        .replace("ss", "%S")
+        .replace("a", "%p");
+    let c_fmt = std::ffi::CString::new(strftime_fmt).unwrap_or_else(|_| c"%H:%M:%S".to_owned());
+    let mut now: libc::time_t = 0;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let mut buf = [0u8; 128];
+    unsafe {
+        libc::time(&raw mut now);
+        libc::localtime_r(&raw const now, &raw mut tm);
+        let n = libc::strftime(
+            buf.as_mut_ptr().cast(),
+            buf.len(),
+            c_fmt.as_ptr(),
+            &raw const tm,
+        );
+        if n > 0 {
+            let s = String::from_utf8_lossy(&buf[..n]);
+            return cfstring_from_str(&s).cast_mut().cast();
+        }
+    }
+    cfstring_from_str("").cast_mut().cast()
+}
+
 extern "C" fn nsdate_formatter_date_format(this: Id, _cmd: Sel) -> Id {
     let st = date_formatters()
         .lock()
@@ -1307,21 +1696,17 @@ pub fn register_extended_foundation_classes() {
         &[("UUIDString", nsuuid_uuid_string as *const () as usize)],
         &[("UUID", nsuuid_singleton as *const () as usize)],
     );
-    extern "C" fn ns_notif_add_observer_block(
-        _this: Id,
-        _cmd: Sel,
-        _name: Id,
-        _obj: Id,
-        _queue: Id,
-        _block: Id,
-    ) -> Id {
-        // Return a real NSObject observer token so callers can safely retain/remove it.
-        let cls = unsafe { unloved_objc::objc_get_class(c"NSObject".as_ptr()) };
-        if cls.is_null() {
-            return ptr::null_mut();
-        }
-        unloved_objc::objc_alloc_instance(cls)
-    }
+    register_native_class(
+        "NSNotification",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            ("name", ns_notification_name as *const () as usize),
+            ("object", ns_notification_object as *const () as usize),
+            ("userInfo", ns_notification_user_info as *const () as usize),
+        ],
+        &[],
+    );
     register_native_class(
         "NSNotificationCenter",
         Some("NSObject"),
@@ -1329,7 +1714,7 @@ pub fn register_extended_foundation_classes() {
         &[
             (
                 "addObserver:selector:name:object:",
-                ns_noop_void as *const () as usize,
+                ns_notif_add_observer_selector as *const () as usize,
             ),
             (
                 "addObserverForName:object:queue:usingBlock:",
@@ -1337,9 +1722,17 @@ pub fn register_extended_foundation_classes() {
             ),
             (
                 "postNotificationName:object:",
-                ns_noop_void as *const () as usize,
+                ns_notif_post_name_object as *const () as usize,
             ),
-            ("removeObserver:", ns_noop_void as *const () as usize),
+            (
+                "postNotificationName:object:userInfo:",
+                ns_notif_post_name_object_user_info as *const () as usize,
+            ),
+            ("removeObserver:", ns_notif_remove_observer as *const () as usize),
+            (
+                "removeObserver:name:object:",
+                ns_notif_remove_observer_name_object as *const () as usize,
+            ),
         ],
         &[("defaultCenter", ns_default_center as *const () as usize)],
     );
@@ -1377,6 +1770,10 @@ pub fn register_extended_foundation_classes() {
                 ns_user_defaults_object_for_key as *const () as usize,
             ),
             (
+                "objectForKeyedSubscript:",
+                ns_user_defaults_object_for_key as *const () as usize,
+            ),
+            (
                 "stringForKey:",
                 ns_user_defaults_object_for_key as *const () as usize,
             ),
@@ -1407,6 +1804,14 @@ pub fn register_extended_foundation_classes() {
             (
                 "setObject:forKey:",
                 ns_user_defaults_set_object as *const () as usize,
+            ),
+            (
+                "setObject:forKeyedSubscript:",
+                ns_user_defaults_set_object as *const () as usize,
+            ),
+            (
+                "setBool:forKey:",
+                ns_user_defaults_set_bool_for_key as *const () as usize,
             ),
             (
                 "removeObjectForKey:",
@@ -1552,6 +1957,10 @@ pub fn register_extended_foundation_classes() {
             (
                 "dateFormat",
                 nsdate_formatter_date_format as *const () as usize,
+            ),
+            (
+                "stringFromDate:",
+                nsdate_formatter_string_from_date as *const () as usize,
             ),
             (
                 "setLocale:",
@@ -1864,7 +2273,6 @@ pub fn register_extended_foundation_classes() {
         "NSSet",
         "NSMutableSet",
         "NSSortDescriptor",
-        "NSTask",
         "NSValue",
         "OS_object",
         "OS_dispatch_object",
@@ -1885,5 +2293,76 @@ pub fn register_extended_foundation_classes() {
         );
     }
 
+    register_native_class(
+        "NSTask",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            ("setExecutableURL:", ns_noop_void as *const () as usize),
+            ("setLaunchPath:", ns_noop_void as *const () as usize),
+            ("setArguments:", ns_noop_void as *const () as usize),
+            ("setStandardInput:", ns_noop_void as *const () as usize),
+            ("setStandardOutput:", ns_noop_void as *const () as usize),
+            ("setStandardError:", ns_noop_void as *const () as usize),
+            ("launch", ns_noop_void as *const () as usize),
+            (
+                "launchAndReturnError:",
+                nstask_launch_return_error as *const () as usize,
+            ),
+            ("waitUntilExit", ns_noop_void as *const () as usize),
+            ("terminate", ns_noop_void as *const () as usize),
+            (
+                "terminationStatus",
+                nstask_term_status as *const () as usize,
+            ),
+            ("isRunning", nstask_ret_false as *const () as usize),
+        ],
+        &[],
+    );
+    register_native_class(
+        "NSFileHandle",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            (
+                "readDataToEndOfFile",
+                ns_filehandle_empty_data as *const () as usize,
+            ),
+            (
+                "availableData",
+                ns_filehandle_empty_data as *const () as usize,
+            ),
+            ("closeFile", ns_noop_void as *const () as usize),
+        ],
+        &[(
+            "fileHandleWithNullDevice",
+            ns_filehandle_null_device as *const () as usize,
+        )],
+    );
+
     let _ = c_char::MIN;
+}
+
+extern "C" fn nstask_ret_false(_this: Id, _cmd: Sel) -> bool {
+    false
+}
+extern "C" fn nstask_term_status(_this: Id, _cmd: Sel) -> i32 {
+    127
+}
+extern "C" fn nstask_launch_return_error(_this: Id, _cmd: Sel, out_err: *mut Id) -> bool {
+    if !out_err.is_null() {
+        let cls = unsafe { objc_get_class(c"NSError".as_ptr()) };
+        if !cls.is_null() {
+            unsafe { *out_err = objc_alloc_instance(cls) };
+        }
+    }
+    false
+}
+extern "C" fn ns_filehandle_null_device(cls: Id, _cmd: Sel) -> Id {
+    objc_alloc_instance(cls.cast())
+}
+extern "C" fn ns_filehandle_empty_data(_this: Id, _cmd: Sel) -> Id {
+    unsafe { cf_data_create(ptr::null(), ptr::null(), 0) }
+        .cast_mut()
+        .cast()
 }

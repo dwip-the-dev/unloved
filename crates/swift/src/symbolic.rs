@@ -1,12 +1,82 @@
 //! Minimal Swift 5/6 symbolic mangled type-name resolver
 //! (`\x01` direct and `\x02` indirect relative `ContextDescriptor` references).
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
 use std::ptr;
 use std::sync::{Mutex, OnceLock};
 
-use crate::abi::MetadataResponse;
+use crate::abi::{
+    metadata_vwt, FullTypeMetadata, MetadataResponse, METADATA_KIND_OPTIONAL, SAFE_MD_TAIL,
+    VWF_ALIGNMENT_MASK, VWF_IS_NON_INLINE, VWF_IS_NON_POD, VWT_BI64,
+};
+
+fn optional_cache() -> &'static Mutex<HashMap<usize, usize>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Wraps a payload `TypeMetadata*` in a cached Swift single-payload
+/// `Optional<T>` metadata with exact `size`, `stride`, `flags`, and
+/// `extra_inhabitant_count` so stack allocas always reserve the tag byte.
+pub(crate) fn wrap_optional_metadata(inner_md: usize) -> usize {
+    if inner_md < 0x10000 {
+        return inner_md;
+    }
+    if let Some(cached) = optional_cache()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&inner_md).copied())
+    {
+        return cached;
+    }
+    let (sz, align_mask, flags, extra) = unsafe { metadata_vwt(inner_md as *const c_void) }
+        .map_or((8usize, 7usize, 7u32, 0u32), |v| {
+            let a = (v.flags & VWF_ALIGNMENT_MASK) as usize;
+            let safe_a = if a <= 63 && (a + 1).is_power_of_two() {
+                a
+            } else {
+                7
+            };
+            (v.size.min(4096), safe_a, v.flags, v.extra_inhabitant_count)
+        });
+    let (opt_sz, opt_extra) = if extra >= 1 {
+        (sz, extra - 1)
+    } else {
+        (sz.saturating_add(1), 0)
+    };
+    let opt_stride = (opt_sz + align_mask) & !align_mask;
+    let mut opt_flags = (flags & (VWF_ALIGNMENT_MASK | VWF_IS_NON_POD)) | (align_mask as u32);
+    if opt_sz > 24 {
+        opt_flags |= VWF_IS_NON_INLINE;
+    }
+    let vwt = Box::leak(Box::new(unsafe { ptr::read(&raw const VWT_BI64) }));
+    vwt.size = opt_sz;
+    vwt.stride = opt_stride.max(1);
+    vwt.flags = opt_flags;
+    vwt.extra_inhabitant_count = opt_extra;
+    let md = Box::leak(Box::new(FullTypeMetadata {
+        vwt,
+        kind: METADATA_KIND_OPTIONAL,
+        descriptor: ptr::null(),
+        extra0: inner_md,
+        extra1: 0,
+        tail: SAFE_MD_TAIL,
+    }));
+    let ptr_val = md.metadata_ptr() as usize;
+    if let Ok(mut m) = optional_cache().lock() {
+        m.insert(inner_md, ptr_val);
+    }
+    ptr_val
+}
+
+fn apply_optional_suffix(bytes: &[u8], mut md: usize, mut cur: usize) -> (usize, usize) {
+    while cur + 2 <= bytes.len() && &bytes[cur..cur + 2] == b"Sg" {
+        md = wrap_optional_metadata(md);
+        cur += 2;
+    }
+    (md, cur)
+}
 
 fn in_progress() -> &'static Mutex<HashSet<(usize, usize)>> {
     static SET: OnceLock<Mutex<HashSet<(usize, usize)>>> = OnceLock::new();
@@ -282,5 +352,32 @@ pub fn resolve_symbolic_type_name(bytes: &[u8]) -> Option<*const c_void> {
     {
         return None;
     }
-    parse_one_type(bytes, 0, 0).map(|(md, _)| md as *const c_void)
+    parse_one_type(bytes, 0, 0).map(|(md, cur)| {
+        let (wrapped, _) = apply_optional_suffix(bytes, md, cur);
+        wrapped as *const c_void
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn optional_wrapper_reserves_tag_byte_when_no_extra_inhabitants() {
+        let opt_int = wrap_optional_metadata(crate::overlays::MD_INT.metadata_ptr() as usize);
+        let vwt = unsafe { metadata_vwt(opt_int as *const c_void) }.expect("vwt");
+        assert_eq!(vwt.size, 9);
+        assert_eq!(vwt.stride, 16);
+        assert_eq!(vwt.extra_inhabitant_count, 0);
+
+        let opt_bool = wrap_optional_metadata(crate::overlays::MD_BOOL.metadata_ptr() as usize);
+        let bvwt = unsafe { metadata_vwt(opt_bool as *const c_void) }.expect("vwt");
+        assert_eq!(bvwt.size, 1);
+        assert_eq!(bvwt.extra_inhabitant_count, 253);
+
+        let opt_str = wrap_optional_metadata(crate::overlays::MD_STRING.metadata_ptr() as usize);
+        let svwt = unsafe { metadata_vwt(opt_str as *const c_void) }.expect("vwt");
+        assert_eq!(svwt.size, 17);
+        assert_eq!(svwt.stride, 24);
+    }
 }

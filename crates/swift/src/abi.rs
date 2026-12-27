@@ -701,8 +701,8 @@ pub static VWT_EXISTENTIAL_40: ValueWitnessTable = ValueWitnessTable {
 // Core Swift Runtime Entrypoints
 // ---------------------------------------------------------------------------
 
-fn state_allocated_slow_ptrs() -> &'static Mutex<HashMap<usize, usize>> {
-    static MAP: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+fn state_allocated_slow_ptrs() -> &'static Mutex<HashMap<usize, (usize, usize)>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, (usize, usize)>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -710,17 +710,25 @@ pub extern "C" fn swift_slow_alloc(bytes: usize, align_mask: usize) -> *mut c_vo
     let raw_align = align_mask.saturating_add(1).min(4096);
     let align = raw_align.next_power_of_two().max(16);
     let size = bytes.max(16);
-    let mut ptr_out: *mut c_void = ptr::null_mut();
-    // SAFETY: posix_memalign writes an aligned heap allocation into `ptr_out`.
-    let rc = unsafe { libc::posix_memalign(&raw mut ptr_out, align, size) };
-    if rc != 0 || ptr_out.is_null() {
+    let Ok(layout) = std::alloc::Layout::from_size_align(size, align) else {
+        return ptr::null_mut();
+    };
+    // Route Swift heap allocations through Rust's global allocator (jemalloc)
+    // so guest layout writes cannot corrupt glibc's inline chunk metadata.
+    let ptr_out = unsafe { std::alloc::alloc_zeroed(layout) };
+    if ptr_out.is_null() {
+        eprintln!(
+            "[SWIFT_ALLOC] failed bytes={bytes} align={align} size={size} align_mask={align_mask:#x}"
+        );
         return ptr::null_mut();
     }
-    unsafe { ptr::write_bytes(ptr_out.cast::<u8>(), 0, size) };
-    if let Ok(mut map) = state_allocated_slow_ptrs().lock() {
-        map.insert(ptr_out as usize, size);
+    if std::env::var_os("UNLOVED_TRACE_SWIFT_ALLOC").is_some() && bytes > (1 << 20) {
+        eprintln!("[SWIFT_ALLOC] large bytes={bytes} align={align}");
     }
-    ptr_out
+    if let Ok(mut map) = state_allocated_slow_ptrs().lock() {
+        map.insert(ptr_out as usize, (size, align));
+    }
+    ptr_out.cast()
 }
 
 /// # Safety
@@ -733,11 +741,14 @@ pub unsafe extern "C" fn swift_slow_dealloc(
     if ptr_in.is_null() {
         return;
     }
-    let was_tracked = state_allocated_slow_ptrs()
+    let layout = state_allocated_slow_ptrs()
         .lock()
-        .is_ok_and(|mut m| m.remove(&(ptr_in as usize)).is_some());
-    if was_tracked {
-        unsafe { libc::free(ptr_in) };
+        .ok()
+        .and_then(|mut m| m.remove(&(ptr_in as usize)));
+    if let Some((size, align)) = layout {
+        if let Ok(layout) = std::alloc::Layout::from_size_align(size, align) {
+            unsafe { std::alloc::dealloc(ptr_in.cast(), layout) };
+        }
     } else {
         tracing::warn!("Ignoring swift_slow_dealloc on untracked pointer {ptr_in:?}");
     }
@@ -776,6 +787,23 @@ pub extern "C" fn swift_init_stack_object(
         }
     }
     object
+}
+
+/// Returns the size of a Swift heap allocation made by `swift_alloc_object`
+/// or `swift_slow_alloc`, if `ptr` is tracked.
+#[must_use]
+pub fn swift_allocation_size(ptr: *const c_void) -> Option<usize> {
+    if ptr.is_null() {
+        return None;
+    }
+    let key = ptr as usize;
+    if let Some(size) = state_allocated_heap_objects().lock().ok().and_then(|m| m.get(&key).copied()) {
+        return Some(size);
+    }
+    state_allocated_slow_ptrs()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&key).map(|&(size, _)| size))
 }
 
 pub(crate) fn is_valid_heap_object(ptr_in: *mut c_void) -> bool {
