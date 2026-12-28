@@ -24,7 +24,28 @@ const DARWIN_F_GETFD: c_int = 1;
 const DARWIN_F_SETFD: c_int = 2;
 const DARWIN_F_GETFL: c_int = 3;
 const DARWIN_F_SETFL: c_int = 4;
+const DARWIN_F_GETLK: c_int = 7;
+const DARWIN_F_SETLK: c_int = 8;
+const DARWIN_F_SETLKW: c_int = 9;
 const DARWIN_F_DUPFD_CLOEXEC: c_int = 67;
+
+#[repr(C)]
+struct DarwinFlock {
+    l_start: i64,
+    l_len: i64,
+    l_pid: i32,
+    l_type: i16,
+    l_whence: i16,
+}
+
+#[repr(C)]
+struct LinuxFlock {
+    l_type: i16,
+    l_whence: i16,
+    l_start: i64,
+    l_len: i64,
+    l_pid: i32,
+}
 
 /// Darwin 64-bit-inode `struct stat` (`x86_64` macOS, 144 bytes).
 #[repr(C)]
@@ -268,6 +289,12 @@ pub unsafe extern "C" fn darwin_open(path: *const c_char, flags: c_int, mode: c_
             }
         }
     }
+    if std::env::var_os("UNLOVED_TRACE_STRINGS").is_some() && !path.is_null() {
+        let p = unsafe { std::ffi::CStr::from_ptr(path) }.to_string_lossy();
+        if p.contains("Stats") || p.contains("sqlite") || p.contains("db") {
+            eprintln!("[OPEN] {p} flags={flags:#x} mode={mode:#o}");
+        }
+    }
     let linux_flags = darwin_open_flags_to_linux(flags);
     // SAFETY: Caller provides valid `path`.
     let fd = unsafe { libc::open(path, linux_flags, mode as libc::mode_t) };
@@ -345,6 +372,37 @@ pub extern "C" fn darwin_fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
         DARWIN_F_SETFL => {
             let linux_fl = darwin_open_flags_to_linux(arg as c_int);
             unsafe { libc::fcntl(fd, libc::F_SETFL, linux_fl) }
+        }
+        DARWIN_F_GETLK | DARWIN_F_SETLK | DARWIN_F_SETLKW => {
+            let linux_cmd = match cmd {
+                DARWIN_F_GETLK => libc::F_GETLK,
+                DARWIN_F_SETLK => libc::F_SETLK,
+                _ => libc::F_SETLKW,
+            };
+            if arg == 0 {
+                unsafe { libc::fcntl(fd, linux_cmd, ptr::null_mut::<LinuxFlock>()) }
+            } else {
+                // SAFETY: Caller passes a Darwin `struct flock *`.
+                let dflock = unsafe { &*(arg as *const DarwinFlock) };
+                let mut lflock = LinuxFlock {
+                    l_type: dflock.l_type,
+                    l_whence: dflock.l_whence,
+                    l_start: dflock.l_start,
+                    l_len: dflock.l_len,
+                    l_pid: dflock.l_pid,
+                };
+                let rc = unsafe { libc::fcntl(fd, linux_cmd, &raw mut lflock) };
+                if rc >= 0 && cmd == DARWIN_F_GETLK {
+                    // SAFETY: Caller passes writable Darwin `struct flock *`.
+                    let out = unsafe { &mut *(arg as *mut DarwinFlock) };
+                    out.l_type = lflock.l_type;
+                    out.l_whence = lflock.l_whence;
+                    out.l_start = lflock.l_start;
+                    out.l_len = lflock.l_len;
+                    out.l_pid = lflock.l_pid;
+                }
+                rc
+            }
         }
         DARWIN_F_DUPFD_CLOEXEC => unsafe { libc::fcntl(fd, libc::F_DUPFD_CLOEXEC, arg as c_int) },
         other => {

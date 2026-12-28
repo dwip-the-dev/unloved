@@ -1229,6 +1229,16 @@ pub fn patch_null_class_generic_args(base: usize, len: usize) -> usize {
                         *slot = fallback;
                         patched += 1;
                     }
+                    // Field-offset vectors on Swift classes that rely on a
+                    // metadata initializer can remain zeroed.  Sequential
+                    // offsets past the 16-byte heap header keep stored-property
+                    // writes from clobbering `isa`.
+                    for i in 0..64usize {
+                        let fo = (md as *mut usize).add(0x68 / 8 + i);
+                        if *fo == 0 {
+                            *fo = 16 + i * 8;
+                        }
+                    }
                 }
             }
             off += 8;
@@ -1635,6 +1645,18 @@ fn is_addr_writable(addr: usize) -> bool {
     false
 }
 
+/// Returns the field-offset vector address recorded for a Swift class
+/// metadata record by `swift_init_class_metadata2`.
+#[must_use]
+pub fn class_field_offsets_vector(md: usize) -> Option<usize> {
+    class_field_vectors().lock().ok()?.get(&md).copied()
+}
+
+fn class_field_vectors() -> &'static Mutex<HashMap<usize, usize>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 pub extern "C" fn swift_init_class_metadata2(
     self_md: *mut c_void,
     _flags: usize,
@@ -1647,6 +1669,12 @@ pub extern "C" fn swift_init_class_metadata2(
             value: ptr::null(),
             state: 0,
         };
+    }
+    if !field_offsets.is_null() {
+        class_field_vectors()
+            .lock()
+            .unwrap()
+            .insert(self_md as usize, field_offsets as usize);
     }
     let super_md = unsafe { *self_md.cast::<*const c_void>().add(1) };
     let mut offset: usize = 16; // Swift heap header: isa (8) + refcounts (8)

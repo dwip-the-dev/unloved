@@ -292,6 +292,10 @@ pub extern "C" fn swift_get_singleton_metadata(
     description: *const c_void,
 ) -> MetadataResponse {
     let desc_addr = description as usize;
+    if std::env::var_os("UNLOVED_TRACE_SINGLETON").is_some() {
+        let flags = if desc_addr >= 0x10000 { unsafe { ptr::read_unaligned(desc_addr as *const u32) } } else { 0 };
+        eprintln!("[SINGLETON] desc={desc_addr:#x} flags={flags:#x}");
+    }
     if desc_addr >= 0x10000 && (desc_addr & 3) == 0 {
         let flags = unsafe { ptr::read_unaligned(desc_addr as *const u32) };
         let kind = flags & 0x1F;
@@ -313,8 +317,14 @@ pub extern "C" fn swift_get_singleton_metadata(
                 let cache_addr = resolve_rel_ptr(desc_addr + init_off);
                 let incomplete_addr = resolve_rel_ptr(desc_addr + init_off + 4);
                 let completion_addr = resolve_rel_ptr(desc_addr + init_off + 8);
+                if std::env::var_os("UNLOVED_TRACE_SINGLETON").is_some() {
+                    eprintln!("[SINGLETON] kind={kind} init_off={init_off:#x} cache={cache_addr:#x} incomplete={incomplete_addr:#x} completion={completion_addr:#x}");
+                }
                 if cache_addr >= 0x10000 && incomplete_addr >= 0x10000 {
                     let cached = unsafe { *(cache_addr as *const *const c_void) };
+                    if std::env::var_os("UNLOVED_TRACE_SINGLETON").is_some() {
+                        eprintln!("[SINGLETON] cached={cached:p}");
+                    }
                     if !cached.is_null() {
                         return MetadataResponse {
                             value: cached,
@@ -340,6 +350,39 @@ pub extern "C" fn swift_get_singleton_metadata(
                             };
                             let _dep = f(incomplete_ptr, ctx.as_mut_ptr().cast(), ptr::null());
                         }
+                        // Some generic-class metadata leaves the +0x50 slot
+                        // (generic argument / inline field offset) zeroed until
+                        // completion; give it a valid pointer and keep any
+                        // trailing inline field-offset slots sane.
+                        if !incomplete_ptr.is_null() {
+                            let base = incomplete_ptr as *mut usize;
+                            if unsafe { *base.add(0x50 / 8) } == 0 {
+                                unsafe {
+                                    *base.add(0x50 / 8) =
+                                        crate::abi::MD_FALLBACK_OBJ.metadata_ptr() as usize;
+                                }
+                            }
+                            // Classes whose field-offset vector lives past
+                            // +0x50 use the inline header area for generic
+                            // metadata/witness slots; keep zero entries sane.
+                            if let Some(vec) = crate::abi::class_field_offsets_vector(
+                                incomplete_ptr as usize,
+                            ) {
+                                if vec != incomplete_ptr as usize + 0x50 {
+                                    let mut off = 0x58usize;
+                                    while off < 0x140 {
+                                        let slot = unsafe { *base.add(off / 8) };
+                                        if slot == 0 {
+                                            unsafe {
+                                                *base.add(off / 8) =
+                                                    16 + (off - 0x50) / 8 * 8;
+                                            }
+                                        }
+                                        off += 8;
+                                    }
+                                }
+                            }
+                        }
                         unsafe { *(cache_addr as *mut *const c_void) = incomplete_ptr };
                         if let Ok(mut s) = singleton_in_progress().lock() {
                             s.remove(&desc_addr);
@@ -358,6 +401,9 @@ pub extern "C" fn swift_get_singleton_metadata(
         }
     }
 
+    if std::env::var_os("UNLOVED_TRACE_SINGLETON").is_some() {
+        eprintln!("[SINGLETON] fallback for {desc_addr:#x}");
+    }
     let md = Box::leak(Box::new(crate::abi::FullTypeMetadata {
         vwt: &raw const VWT_BI64,
         kind: METADATA_KIND_STRUCT,

@@ -441,13 +441,6 @@ impl DynamicLinker {
             units[idx].bytes = bytes;
         }
 
-        for unit in &units {
-            let _ = unloved_swift::abi::patch_null_class_generic_args(
-                unit.mapped.base_addr(),
-                unit.mapped.mapped_len(),
-            );
-        }
-
         let mut initializers = Vec::new();
         let mut executable_ranges = Vec::new();
         for &idx in &post_order {
@@ -1184,6 +1177,11 @@ fn apply_chained_fixups_with_guest(
                     let target_val =
                         (resolved as i128 + imp.addend as i128 + inline_addend as i128) as u64;
                     mapped.write_u64_at_image_offset(cur_off, target_val)?;
+                    if std::env::var_os("UNLOVED_TRACE_ONE").is_some()
+                        && (0x4c840..0x4c850).contains(&cur_off)
+                    {
+                        eprintln!("[BIND_ONE] 0x{:x} {} ({}) -> 0x{:x}", cur_off, imp.name, lib_name, target_val);
+                    }
                     summary.bound_symbols += 1;
                     summary.resolved_names.push(imp.name.clone());
                     debug!(

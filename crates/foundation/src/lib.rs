@@ -97,6 +97,11 @@ extern "C" fn nsstring_init_with_utf8(_this: Id, _cmd: Sel, cstr: *const c_char)
 }
 
 extern "C" fn nsstring_utf8_string(this: Id, _cmd: Sel) -> *const c_char {
+    if std::env::var_os("UNLOVED_TRACE_STRINGS").is_some() {
+        if let Some(s) = cfstring_to_rust(this.cast()) {
+            eprintln!("[CSTR] {s}");
+        }
+    }
     let Some(s) = cfstring_to_rust(this.cast()) else {
         return c"".as_ptr();
     };
@@ -1941,6 +1946,9 @@ extern "C" fn nsfm_urls_for_directory(
     directory: usize,
     _domains: usize,
 ) -> Id {
+    if std::env::var_os("UNLOVED_TRACE_STRINGS").is_some() {
+        eprintln!("[URLS_FOR_DIR] directory={directory} domains={_domains}");
+    }
     // Darwin NSSearchPathDirectory: NSApplicationSupportDirectory = 14,
     // NSCachesDirectory = 13, NSDocumentDirectory = 9, NSDownloadsDirectory = 15,
     // NSTemporaryDirectory = 36.
@@ -1966,7 +1974,7 @@ extern "C" fn nsfm_urls_for_directory(
                     .map(|h| std::path::PathBuf::from(h).join(".cache"))
                     .unwrap_or_else(std::env::temp_dir)
             }),
-        14 => std::env::var_os("XDG_DATA_HOME")
+        5 | 14 | 23 => std::env::var_os("XDG_DATA_HOME")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(|| {
                 std::env::var_os("HOME")
@@ -1976,9 +1984,26 @@ extern "C" fn nsfm_urls_for_directory(
         9 => std::env::var_os("HOME")
             .map(std::path::PathBuf::from)
             .unwrap_or_else(std::env::temp_dir),
+        12 => std::env::var_os("HOME")
+            .map(|h| std::path::PathBuf::from(h).join("Desktop"))
+            .unwrap_or_else(std::env::temp_dir),
+        17 => std::env::var_os("HOME")
+            .map(|h| std::path::PathBuf::from(h).join("Videos"))
+            .unwrap_or_else(std::env::temp_dir),
+        18 => std::env::var_os("HOME")
+            .map(|h| std::path::PathBuf::from(h).join("Music"))
+            .unwrap_or_else(std::env::temp_dir),
+        19 => std::env::var_os("HOME")
+            .map(|h| std::path::PathBuf::from(h).join("Pictures"))
+            .unwrap_or_else(std::env::temp_dir),
         _ => std::env::temp_dir(),
     };
-    let dir = base.join("LocalSend");
+    let app_id = cfstring_to_rust(unloved_corefoundation::cf_bundle_get_identifier(
+        unloved_corefoundation::cf_bundle_get_main_bundle(),
+    ))
+    .filter(|s| !s.is_empty())
+    .unwrap_or_else(|| "Unloved".to_string());
+    let dir = base.join(app_id);
     let _ = std::fs::create_dir_all(&dir);
     let url = unloved_corefoundation::cf_url_create_with_file_system_path(
         ptr::null(),
@@ -2088,9 +2113,52 @@ fn register_nsfilemanager() {
                 "enumeratorAtURL:includingPropertiesForKeys:options:errorHandler:",
                 nsfm_enumerator_at_url as *const () as usize,
             ),
+            (
+                "createDirectoryAtURL:withIntermediateDirectories:attributes:error:",
+                nsfm_create_directory_at_url as *const () as usize,
+            ),
+            (
+                "createDirectoryAtPath:withIntermediateDirectories:attributes:error:",
+                nsfm_create_directory_at_path as *const () as usize,
+            ),
         ],
         &[("defaultManager", nsfm_default as *const () as usize)],
     );
+}
+
+extern "C" fn nsfm_create_directory_at_path(
+    _this: Id,
+    _cmd: Sel,
+    path: Id,
+    _intermediate: bool,
+    _attributes: Id,
+    _error: *mut Id,
+) -> bool {
+    let Some(p) = cfstring_to_rust(path.cast()) else {
+        return false;
+    };
+    if p.is_empty() {
+        return false;
+    }
+    std::fs::create_dir_all(&p).is_ok()
+}
+
+extern "C" fn nsfm_create_directory_at_url(
+    _this: Id,
+    _cmd: Sel,
+    url: Id,
+    intermediate: bool,
+    attributes: Id,
+    error: *mut Id,
+) -> bool {
+    let path = nsurl_path(url, ptr::null());
+    if std::env::var_os("UNLOVED_TRACE_STRINGS").is_some() {
+        eprintln!(
+            "[CREATE_DIR_URL] {}",
+            cfstring_to_rust(path.cast()).unwrap_or_default()
+        );
+    }
+    nsfm_create_directory_at_path(ptr::null_mut(), ptr::null(), path, intermediate, attributes, error)
 }
 
 extern "C" fn nsautoreleasepool_init(this: Id, _cmd: Sel) -> Id {

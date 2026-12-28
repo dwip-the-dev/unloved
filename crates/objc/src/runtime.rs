@@ -545,12 +545,22 @@ pub extern "C" fn objc_alloc_instance(cls: *mut ObjcClass) -> Id {
     if cls.is_null() {
         return ptr::null_mut();
     }
-    let size = registry()
+    let mut size = registry()
         .read()
         .ok()
         .and_then(|reg| reg.classes.get(&(cls as usize)).map(|c| c.instance_size))
-        .unwrap_or(std::mem::size_of::<ObjcObject>())
+        .unwrap_or(0)
         .max(std::mem::size_of::<ObjcObject>());
+    // Swift classes allocated through `objc_allocWithZone` pass their Swift
+    // class metadata as `cls`, which is not in our ObjC registry.  Read the
+    // real instance size from TargetClassMetadata (+0x30) so stored Swift
+    // properties stay inside the allocation.
+    if (cls as usize) >= 0x10000 && (cls as usize & 7) == 0 {
+        // SAFETY: `cls` is a mapped Swift class metadata pointer when coming
+        // from guest Swift code; +0x30 is the 32-bit instanceSize field.
+        let swift_size = unsafe { ptr::read_unaligned((cls as *const u8).add(0x30).cast::<u32>()) };
+        size = size.max(swift_size as usize);
+    }
     let size = (size + 15) & !15;
     let layout = match std::alloc::Layout::from_size_align(size, 16) {
         Ok(l) => l,
