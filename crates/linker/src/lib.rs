@@ -441,6 +441,13 @@ impl DynamicLinker {
             units[idx].bytes = bytes;
         }
 
+        for unit in &units {
+            let _ = unloved_swift::abi::patch_null_class_generic_args(
+                unit.mapped.base_addr(),
+                unit.mapped.mapped_len(),
+            );
+        }
+
         let mut initializers = Vec::new();
         let mut executable_ranges = Vec::new();
         for &idx in &post_order {

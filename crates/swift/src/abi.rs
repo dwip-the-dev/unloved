@@ -346,7 +346,10 @@ unsafe extern "C" fn pod_store_enum_tag_sp(
     empty_cases: u32,
     md: *const c_void,
 ) {
-    if empty_cases == 0 || enum_ptr.is_null() {
+    if empty_cases == 0
+        || enum_ptr.is_null()
+        || (enum_ptr as usize) >= 0x0000_8000_0000_0000
+    {
         return;
     }
     let (size, extra) =
@@ -709,7 +712,9 @@ fn state_allocated_slow_ptrs() -> &'static Mutex<HashMap<usize, (usize, usize)>>
 pub extern "C" fn swift_slow_alloc(bytes: usize, align_mask: usize) -> *mut c_void {
     let raw_align = align_mask.saturating_add(1).min(4096);
     let align = raw_align.next_power_of_two().max(16);
-    let size = bytes.max(16);
+    // Reserve extra slack so guest Swift data structures with provisional
+    // witness/metadata offsets stay within their allocation.
+    let size = (bytes.max(16) + 256) & !15;
     let Ok(layout) = std::alloc::Layout::from_size_align(size, align) else {
         return ptr::null_mut();
     };
@@ -759,18 +764,28 @@ pub extern "C" fn swift_alloc_object(
     required_size: usize,
     required_align_mask: usize,
 ) -> *mut c_void {
-    let alloc_size = required_size.max(std::mem::size_of::<SwiftHeapObject>());
+    let reported_size = required_size.max(std::mem::size_of::<SwiftHeapObject>());
+    // Provisional Swift class metadata in HLE mode can underestimate instance
+    // size, so reserve a little slack past the requested bytes to keep guest
+    // field-offset stores in bounds while reporting the requested size back
+    // through `swift_allocation_size`/`malloc_size`.
+    let alloc_size = (reported_size + 256) & !15;
     let ptr_out = swift_slow_alloc(alloc_size, required_align_mask.max(7));
     if ptr_out.is_null() {
         return ptr::null_mut();
     }
+    let md = if metadata.is_null() {
+        MD_FALLBACK_OBJ.metadata_ptr()
+    } else {
+        metadata
+    };
     let obj = ptr_out.cast::<SwiftHeapObject>();
     unsafe {
-        (*obj).metadata = metadata;
+        (*obj).metadata = md;
         (*obj).ref_counts = AtomicU64::new(1 << 1);
     }
     if let Ok(mut map) = state_allocated_heap_objects().lock() {
-        map.insert(ptr_out as usize, alloc_size);
+        map.insert(ptr_out as usize, reported_size);
     }
     ptr_out
 }
@@ -1185,6 +1200,41 @@ pub extern "C" fn swift_conforms_to_protocol(
     _protocol: *const c_void,
 ) -> *const c_void {
     ptr::null()
+}
+
+/// Ensures generic Swift class metadata inside a guest image has a valid
+/// first generic-argument slot.  Some Swift 6 generic classes emit static
+/// metadata with a zeroed `+0x50` slot that guest code dereferences during
+/// dynamic casts/config decoding; filling it with an opaque valid metadata
+/// pointer prevents a NULL VWT/architecture lookup crash.
+pub fn patch_null_class_generic_args(base: usize, len: usize) -> usize {
+    if base < 0x10000 || len < 0x60 {
+        return 0;
+    }
+    let fallback = MD_FALLBACK_OBJ.metadata_ptr() as usize;
+    let mut patched = 0usize;
+    let mut off = 0usize;
+    // SAFETY: `base..base+len` is a mapped guest image kept writable until
+    // protections are finalized; all reads/writes are bounds checked.
+    unsafe {
+        while off + 0x58 <= len {
+            let md = base + off;
+            let desc = *(md as *const usize).add(0x40 / 8);
+            if desc >= base && desc < base + len && (desc - base) % 4 == 0 {
+                let flags = *(desc as *const u32);
+                // Swift `Class` (0x10) with generic flag (0x40).
+                if (flags & 0x7f) == 0x50 {
+                    let slot = (md as *mut usize).add(0x50 / 8);
+                    if *slot == 0 {
+                        *slot = fallback;
+                        patched += 1;
+                    }
+                }
+            }
+            off += 8;
+        }
+    }
+    patched
 }
 
 pub(crate) static MD_FALLBACK_OBJ: FullTypeMetadata = FullTypeMetadata {
