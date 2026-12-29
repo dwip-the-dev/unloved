@@ -545,21 +545,59 @@ pub extern "C" fn objc_alloc_instance(cls: *mut ObjcClass) -> Id {
     if cls.is_null() {
         return ptr::null_mut();
     }
-    let mut size = registry()
+    let (mut size, is_host_class) = registry()
         .read()
         .ok()
-        .and_then(|reg| reg.classes.get(&(cls as usize)).map(|c| c.instance_size))
-        .unwrap_or(0)
-        .max(std::mem::size_of::<ObjcObject>());
+        .and_then(|reg| {
+            reg.classes
+                .get(&(cls as usize))
+                .map(|c| (c.instance_size, c.image_path.is_none()))
+        })
+        .unwrap_or((0, false));
+    size = size.max(std::mem::size_of::<ObjcObject>());
     // Swift classes allocated through `objc_allocWithZone` pass their Swift
-    // class metadata as `cls`, which is not in our ObjC registry.  Read the
-    // real instance size from TargetClassMetadata (+0x30) so stored Swift
-    // properties stay inside the allocation.
-    if (cls as usize) >= 0x10000 && (cls as usize & 7) == 0 {
+    // class metadata as `cls`, which may have an underestimated +0x30
+    // `instanceSize` when a generic superclass was not yet sized. Walk
+    // `class_ro_t->ivars` (and reserve modest slack) so stored Swift properties
+    // never overwrite adjacent allocator slots.
+    if !is_host_class && (cls as usize) >= 0x10000 && (cls as usize & 7) == 0 {
+        let bits = unsafe { (*cls).bits };
         // SAFETY: `cls` is a mapped Swift class metadata pointer when coming
         // from guest Swift code; +0x30 is the 32-bit instanceSize field.
         let swift_size = unsafe { ptr::read_unaligned((cls as *const u8).add(0x30).cast::<u32>()) };
-        size = size.max(swift_size as usize);
+        if (swift_size as usize) <= 65_536 {
+            size = size.max(swift_size as usize);
+        }
+        if (bits & 2) != 0 {
+            let ro_ptr = (bits & FAST_DATA_MASK) as *const ClassRo;
+            if (ro_ptr as usize) >= 0x10000 && ((ro_ptr as usize) & 7) == 0 {
+                let ro = unsafe { &*ro_ptr };
+                if (ro.instance_size as usize) <= 65_536 {
+                    size = size.max(ro.instance_size as usize);
+                }
+                if !ro.ivars.is_null() && (ro.ivars as usize) >= 0x10000 {
+                    let ivars = unsafe { &*ro.ivars };
+                    let count = (ivars.count as usize).min(256);
+                    let entsize = ivars.entsize as usize;
+                    if entsize >= std::mem::size_of::<IvarEntry>() && entsize <= 128 {
+                        let base_ivars =
+                            unsafe { ro.ivars.cast::<u8>().add(std::mem::size_of::<IvarList>()) };
+                        for i in 0..count {
+                            let entry =
+                                unsafe { &*base_ivars.add(i * entsize).cast::<IvarEntry>() };
+                            if !entry.offset.is_null() && (entry.offset as usize) >= 0x10000 {
+                                let off = unsafe { ptr::read_unaligned(entry.offset) } as usize;
+                                let isz = (entry.size as usize).clamp(8, 256);
+                                if off <= 65_536 {
+                                    size = size.max(off.saturating_add(isz));
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            size = size.saturating_add(256);
+        }
     }
     let size = (size + 15) & !15;
     let layout = match std::alloc::Layout::from_size_align(size, 16) {

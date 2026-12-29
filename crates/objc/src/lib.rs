@@ -16,10 +16,11 @@ use thiserror::Error;
 pub use abi::{ObjcClass, ObjcObject, ObjcSuper};
 pub use runtime::{
     class_add_method, class_get_name, class_get_superclass, class_image_path, is_registered_class,
-    is_tracked_objc_object, objc_alloc_instance, objc_allocation_size, objc_allocate_class_pair, objc_autorelease,
-    objc_autorelease_pool_pop, objc_autorelease_pool_push, objc_get_class, objc_get_meta_class,
-    objc_lookup_imp_quiet, objc_register_class_pair, objc_release, objc_retain, object_get_class,
-    realize_guest_objc_sections, realize_guest_objc_sections_with_path, register_block_runtime,
+    is_tracked_objc_object, objc_alloc_instance, objc_allocate_class_pair, objc_allocation_size,
+    objc_autorelease, objc_autorelease_pool_pop, objc_autorelease_pool_push, objc_get_class,
+    objc_get_meta_class, objc_lookup_imp_quiet, objc_register_class_pair, objc_release,
+    objc_retain, object_get_class, realize_guest_objc_sections,
+    realize_guest_objc_sections_with_path, register_block_runtime,
     register_external_class_superclass, register_native_class, resolve_objc_symbol, sel_get_name,
     sel_register_name, set_default_objc_vwt, set_trace_objc_thread, unloved_objc_resolve_imp, Id,
     Imp, Sel,

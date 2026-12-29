@@ -67,11 +67,8 @@ fn finish_container(frame: Frame) -> usize {
             dict as usize
         }
         Frame::Array { items } => {
-            let arr = cf_array_create_mutable(
-                std::ptr::null(),
-                items.len() as isize,
-                std::ptr::null(),
-            );
+            let arr =
+                cf_array_create_mutable(std::ptr::null(), items.len() as isize, std::ptr::null());
             for v in items {
                 cf_array_append_value(arr, v as *const std::ffi::c_void);
             }

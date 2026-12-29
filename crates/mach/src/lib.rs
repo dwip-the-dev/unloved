@@ -544,6 +544,23 @@ pub unsafe extern "C" fn mach_vm_map(
     KERN_SUCCESS
 }
 
+/// Darwin `mach_error_string(kern_return_t)` returning a static C string.
+pub extern "C" fn mach_error_string(err: KernReturnT) -> *const std::ffi::c_char {
+    match err {
+        KERN_SUCCESS => c"(os/kern) successful".as_ptr(),
+        1 => c"(os/kern) invalid address".as_ptr(),
+        KERN_INVALID_ARGUMENT => c"(os/kern) invalid argument".as_ptr(),
+        5 => c"(os/kern) failure".as_ptr(),
+        KERN_RESOURCE_SHORTAGE => c"(os/kern) resource shortage".as_ptr(),
+        KERN_NOT_SUPPORTED => c"(os/kern) not supported".as_ptr(),
+        KERN_OPERATION_TIMED_OUT => c"(os/kern) operation timed out".as_ptr(),
+        x if x == 0xE000_02BCu32 as i32 => c"(iokit/common) general error".as_ptr(),
+        x if x == 0xE000_02F0u32 as i32 => c"(iokit/common) not found".as_ptr(),
+        x if x == 0xE000_02C2u32 as i32 => c"(iokit/common) bad argument".as_ptr(),
+        _ => c"(os/kern) unknown error".as_ptr(),
+    }
+}
+
 /// Resolves a Mach kernel interface symbol name to its host compatibility pointer.
 #[must_use]
 pub fn resolve_mach_symbol(symbol_name: &str) -> Option<usize> {
@@ -552,6 +569,7 @@ pub fn resolve_mach_symbol(symbol_name: &str) -> Option<usize> {
         "mach_task_self_" => (&raw const MACH_TASK_SELF_PORT) as usize,
         "mach_task_self" => mach_task_self as *const () as usize,
         "mach_host_self" => mach_host_self as *const () as usize,
+        "mach_error_string" => mach_error_string as *const () as usize,
         "mach_thread_self" => mach_thread_self as *const () as usize,
         "task_info" => mach_task_info as *const () as usize,
         "task_threads" => mach_task_threads as *const () as usize,

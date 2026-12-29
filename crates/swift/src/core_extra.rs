@@ -313,7 +313,8 @@ extern "C" fn swift_init_enum_single_payload(
         (payload_sz.saturating_add(tag_bytes), 0)
     };
     let enum_stride = (enum_sz + safe_align) & !safe_align;
-    let mut vwt_flags = (layout.flags & (crate::abi::VWF_ALIGNMENT_MASK | crate::abi::VWF_IS_NON_POD))
+    let mut vwt_flags = (layout.flags
+        & (crate::abi::VWF_ALIGNMENT_MASK | crate::abi::VWF_IS_NON_POD))
         | (safe_align as u32);
     if enum_sz > 24 {
         vwt_flags |= crate::abi::VWF_IS_NON_INLINE;
@@ -326,11 +327,15 @@ extern "C" fn swift_init_enum_single_payload(
     vwt.flags = vwt_flags;
     vwt.extra_inhabitant_count = enum_extra.min(u32::MAX as usize) as u32;
     unsafe {
-        *enum_md.cast::<*const crate::abi::ValueWitnessTable>().sub(1) = vwt;
+        *enum_md
+            .cast::<*const crate::abi::ValueWitnessTable>()
+            .sub(1) = vwt;
     }
 }
 extern "C" fn swift_store_enum_multi_payload() {}
-extern "C" fn swift_is_escaping_closure_noop() {}
+extern "C" fn swift_is_escaping_closure_noop() -> bool {
+    false
+}
 
 // ---------------------------------------------------------------------------
 // Real `Hasher._combine`, `String`, `Duration`, `random`
@@ -449,6 +454,14 @@ extern "C" fn core_zero() -> usize {
     0
 }
 
+extern "C" fn swift_command_line_arguments() -> usize {
+    (&raw const crate::overlays::SWIFT_EMPTY_ARRAY_STORAGE) as usize
+}
+
+extern "C" fn swift_find_string_switch_case() -> isize {
+    -1
+}
+
 /// Resolves extra `libswiftCore.dylib` symbols required by modern Swift 5/6 apps.
 #[must_use]
 pub fn resolve_core_extra_symbol(sym: &str) -> Option<usize> {
@@ -522,6 +535,13 @@ pub fn resolve_core_extra_symbol(sym: &str) -> Option<usize> {
         "$sSJ8isLetterSbvg" => swift_char_is_letter as *const () as usize,
         "$ss22_minimumMergeRunLengthyS2iF" => swift_minimum_merge_run_length as *const () as usize,
         "$ss8DurationV7secondsyABSdFZ" => swift_duration_seconds as *const () as usize,
+        "$ss11CommandLineO9argumentsSaySSGvgZ" => swift_command_line_arguments as *const () as usize,
+        "$ss15ContiguousArrayV28_allocateBufferUninitialized15minimumCapacitys01_abD0VyxGSi_tFZ" => {
+            crate::network_and_ui::swift_array_allocate_buffer_uninitialized as *const () as usize
+        }
+        "$ss21_findStringSwitchCase5cases6stringSiSays06StaticB0VG_SStF" => {
+            swift_find_string_switch_case as *const () as usize
+        }
 
         // Value witness & descriptor entries
         "$syycWV" => (&raw const VWT_NATIVE_OBJECT) as usize,

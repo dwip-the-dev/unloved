@@ -292,7 +292,9 @@ pub unsafe extern "C" fn darwin_open(path: *const c_char, flags: c_int, mode: c_
     if !path.is_null() {
         let p = unsafe { std::ffi::CStr::from_ptr(path) }.to_string_lossy();
 
-        if std::env::var_os("UNLOVED_TRACE_STRINGS").is_some() && (p.contains("Stats") || p.contains("sqlite") || p.contains("db")) {
+        if std::env::var_os("UNLOVED_TRACE_STRINGS").is_some()
+            && (p.contains("Stats") || p.contains("sqlite") || p.contains("db"))
+        {
             eprintln!("[OPEN] {p} flags={flags:#x} mode={mode:#o}");
         }
     }
@@ -374,7 +376,7 @@ pub extern "C" fn darwin_fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
             let linux_fl = darwin_open_flags_to_linux(arg as c_int);
             unsafe { libc::fcntl(fd, libc::F_SETFL, linux_fl) }
         }
-        51 => unsafe { libc::fsync(fd) }
+        51 => unsafe { libc::fsync(fd) },
         DARWIN_F_GETLK | DARWIN_F_SETLK | DARWIN_F_SETLKW => {
             let linux_cmd = match cmd {
                 DARWIN_F_GETLK => libc::F_GETLK,

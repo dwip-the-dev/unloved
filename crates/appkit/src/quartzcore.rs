@@ -11,6 +11,619 @@ use unloved_objc::{register_native_class, Id, ObjcObject, Sel};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct NsEdgeInsets {
+    top: f64,
+    left: f64,
+    bottom: f64,
+    right: f64,
+}
+
+fn split_item_vcs() -> &'static Mutex<HashMap<usize, usize>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn split_vc_items() -> &'static Mutex<HashMap<usize, Vec<usize>>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, Vec<usize>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn split_vc_views() -> &'static Mutex<HashMap<usize, usize>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+extern "C" fn split_item_with_vc(cls: Id, _cmd: Sel, vc: Id) -> Id {
+    let cls_ptr = if cls.is_null() {
+        unsafe { unloved_objc::objc_get_class(c"NSSplitViewItem".as_ptr()) }
+    } else {
+        cls.cast()
+    };
+    let item = unloved_objc::objc_alloc_instance(cls_ptr);
+    if !item.is_null() && !vc.is_null() {
+        let _ = unloved_objc::objc_retain(vc);
+        if let Ok(mut m) = split_item_vcs().lock() {
+            m.insert(item as usize, vc as usize);
+        }
+    }
+    item
+}
+
+extern "C" fn split_item_vc(this: Id, _cmd: Sel) -> Id {
+    split_item_vcs()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).copied())
+        .unwrap_or(0) as Id
+}
+
+extern "C" fn split_vc_add_item(this: Id, _cmd: Sel, item: Id) {
+    if item.is_null() {
+        return;
+    }
+    let _ = unloved_objc::objc_retain(item);
+    if let Ok(mut m) = split_vc_items().lock() {
+        let list = m.entry(this as usize).or_default();
+        if !list.contains(&(item as usize)) {
+            list.push(item as usize);
+        }
+    }
+    if let Some(root_view) = split_vc_views()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).copied())
+    {
+        attach_split_item_pane(root_view, item as usize);
+    }
+}
+
+fn attach_split_item_pane(root_view: usize, item_id: usize) {
+    let vc = split_item_vcs()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&item_id).copied())
+        .unwrap_or(0);
+    if vc == 0 {
+        return;
+    }
+    let send0: extern "C" fn(Id, Sel) -> Id = unsafe {
+        std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+    };
+    let pane = send0(vc as Id, unloved_objc::sel_register_name(c"view".as_ptr()));
+    if !pane.is_null() {
+        stack_add_arranged(root_view as Id, ptr::null(), pane);
+    }
+}
+
+extern "C" fn split_vc_view(this: Id, _cmd: Sel) -> Id {
+    if let Some(existing) = split_vc_views()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).copied())
+    {
+        return existing as Id;
+    }
+    let stack_cls = unsafe { unloved_objc::objc_get_class(c"NSStackView".as_ptr()) };
+    let root = unloved_objc::objc_alloc_instance(stack_cls);
+    if !root.is_null() {
+        crate::view_renderer::update_props(root as usize, |p| {
+            p.orientation = 0; // horizontal sidebar + detail pane
+            p.spacing = 1.0;
+        });
+        if let Ok(mut m) = split_vc_views().lock() {
+            m.insert(this as usize, root as usize);
+        }
+        let items = split_vc_items()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&(this as usize)).cloned())
+            .unwrap_or_default();
+        for item_id in items {
+            attach_split_item_pane(root as usize, item_id);
+        }
+    }
+    root
+}
+
+extern "C" fn stack_spacing(this: Id, _cmd: Sel) -> f64 {
+    crate::view_renderer::get_props(this as usize).spacing
+}
+
+extern "C" fn ctrl_set_frame(this: Id, _cmd: Sel, frame: unloved_coregraphics::CGRect) {
+    crate::propagate_view_frame(this as usize, frame, true);
+}
+
+extern "C" fn ctrl_add_subview_pos(this: Id, _cmd: Sel, subview: Id, _place: isize, _rel: Id) {
+    crate::register_subview_link(this as usize, subview as usize);
+}
+
+extern "C" fn scroll_set_document_view(this: Id, _cmd: Sel, doc: Id) {
+    if !doc.is_null() {
+        let _ = unloved_objc::objc_retain(doc);
+        crate::register_subview_link(this as usize, doc as usize);
+    }
+}
+
+#[derive(Clone, Default)]
+struct TabViewItemState {
+    label: Option<String>,
+    view: usize,
+}
+
+#[derive(Clone, Default)]
+struct TabViewState {
+    items: Vec<usize>,
+    selected: usize,
+}
+
+fn tab_items_map() -> &'static Mutex<HashMap<usize, TabViewItemState>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, TabViewItemState>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn tab_views_map() -> &'static Mutex<HashMap<usize, TabViewState>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, TabViewState>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn tab_view_sync_active_child(tab_view_id: usize) {
+    let active_item = tab_views_map().lock().ok().and_then(|m| {
+        let st = m.get(&tab_view_id)?;
+        st.items.get(st.selected).copied()
+    });
+    let child_view = active_item
+        .and_then(|item| {
+            tab_items_map()
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&item).map(|s| s.view))
+        })
+        .unwrap_or(0);
+    crate::set_single_subview(tab_view_id, child_view);
+}
+
+extern "C" fn tab_item_set_label(this: Id, _cmd: Sel, label: Id) {
+    let s = cf_str_arg(label);
+    if let Ok(mut m) = tab_items_map().lock() {
+        m.entry(this as usize).or_default().label = s;
+    }
+}
+
+extern "C" fn tab_item_label(this: Id, _cmd: Sel) -> Id {
+    let s = tab_items_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).and_then(|s| s.label.clone()))
+        .unwrap_or_default();
+    cfstring_from_str(&s).cast_mut().cast()
+}
+
+extern "C" fn tab_item_set_view(this: Id, _cmd: Sel, view: Id) {
+    if !view.is_null() {
+        let _ = unloved_objc::objc_retain(view);
+    }
+    if let Ok(mut m) = tab_items_map().lock() {
+        m.entry(this as usize).or_default().view = view as usize;
+    }
+    let owners: Vec<usize> = tab_views_map()
+        .lock()
+        .ok()
+        .map(|m| {
+            m.iter()
+                .filter(|(_, st)| st.items.get(st.selected).copied() == Some(this as usize))
+                .map(|(&tv, _)| tv)
+                .collect()
+        })
+        .unwrap_or_default();
+    for tv in owners {
+        tab_view_sync_active_child(tv);
+    }
+}
+
+extern "C" fn tab_item_view(this: Id, _cmd: Sel) -> Id {
+    tab_items_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|s| s.view as Id))
+        .unwrap_or(ptr::null_mut())
+}
+
+extern "C" fn tab_view_add_item(this: Id, _cmd: Sel, item: Id) {
+    if item.is_null() {
+        return;
+    }
+    let _ = unloved_objc::objc_retain(item);
+    let was_empty = if let Ok(mut m) = tab_views_map().lock() {
+        let st = m.entry(this as usize).or_default();
+        let empty = st.items.is_empty();
+        if !st.items.contains(&(item as usize)) {
+            st.items.push(item as usize);
+        }
+        empty
+    } else {
+        false
+    };
+    if was_empty {
+        tab_view_sync_active_child(this as usize);
+    }
+}
+
+extern "C" fn tab_view_select_at_index(this: Id, _cmd: Sel, index: isize) {
+    if index < 0 {
+        return;
+    }
+    let idx = index as usize;
+    let updated = if let Ok(mut m) = tab_views_map().lock() {
+        if let Some(st) = m.get_mut(&(this as usize)) {
+            if idx < st.items.len() {
+                st.selected = idx;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if updated {
+        tab_view_sync_active_child(this as usize);
+    }
+}
+
+extern "C" fn tab_view_select_item(this: Id, _cmd: Sel, item: Id) {
+    let idx = tab_views_map().lock().ok().and_then(|m| {
+        m.get(&(this as usize))?
+            .items
+            .iter()
+            .position(|&x| x == item as usize)
+    });
+    if let Some(i) = idx {
+        tab_view_select_at_index(this, _cmd, i as isize);
+    }
+}
+
+extern "C" fn tab_view_selected_item(this: Id, _cmd: Sel) -> Id {
+    tab_views_map()
+        .lock()
+        .ok()
+        .and_then(|m| {
+            let st = m.get(&(this as usize))?;
+            st.items.get(st.selected).map(|&p| p as Id)
+        })
+        .unwrap_or(ptr::null_mut())
+}
+
+extern "C" fn tab_view_index_of_item(this: Id, _cmd: Sel, item: Id) -> isize {
+    tab_views_map()
+        .lock()
+        .ok()
+        .and_then(|m| {
+            m.get(&(this as usize))?
+                .items
+                .iter()
+                .position(|&x| x == item as usize)
+        })
+        .map(|i| i as isize)
+        .unwrap_or(-1)
+}
+
+extern "C" fn tab_view_count(this: Id, _cmd: Sel) -> isize {
+    tab_views_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|st| st.items.len() as isize))
+        .unwrap_or(0)
+}
+
+extern "C" fn seg_select_with_tag(this: Id, _cmd: Sel, tag: isize) {
+    crate::view_renderer::update_props(this as usize, |p| p.state = tag);
+}
+
+extern "C" fn seg_selected_segment(this: Id, _cmd: Sel) -> isize {
+    crate::view_renderer::get_props(this as usize).state
+}
+
+extern "C" fn seg_set_selected_segment(this: Id, _cmd: Sel, idx: isize) {
+    crate::view_renderer::update_props(this as usize, |p| p.state = idx);
+}
+
+extern "C" fn popover_set_content_vc(_this: Id, _cmd: Sel, _vc: Id) {}
+
+extern "C" fn objc_init_with_arg(this: Id, _cmd: Sel, _arg: Id) -> Id {
+    this
+}
+
+extern "C" fn objc_init_with_two_args(this: Id, _cmd: Sel, _a: Id, _b: Sel) -> Id {
+    this
+}
+
+extern "C" fn bg_scheduler_schedule_with_block(
+    _this: Id,
+    _cmd: Sel,
+    _block: *const std::ffi::c_void,
+) {
+}
+
+fn font_sizes() -> &'static Mutex<HashMap<usize, f64>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, f64>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+extern "C" fn ctrl_set_font(this: Id, _cmd: Sel, font: Id) {
+    let pt = font_sizes()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(font as usize)).copied())
+        .unwrap_or(13.0);
+    crate::view_renderer::update_props(this as usize, |p| {
+        p.font_size = Some((pt as f32).clamp(9.0, 40.0));
+    });
+}
+
+extern "C" fn objc_noop_f64_arg(_this: Id, _cmd: Sel, _val: f64) {}
+
+// ---- Real AppKit Control & Layout Property Hooks ----
+
+fn cf_str_arg(id: Id) -> Option<String> {
+    if id.is_null() {
+        return None;
+    }
+    unloved_corefoundation::cfstring_to_rust(id.cast())
+}
+
+fn cf_array_ids(arr: Id) -> Vec<usize> {
+    if arr.is_null() {
+        return Vec::new();
+    }
+    unsafe {
+        match unloved_corefoundation::cf_payload_ref(arr.cast()) {
+            Some(unloved_corefoundation::CfPayload::Array(v)) => v.clone(),
+            _ => Vec::new(),
+        }
+    }
+}
+
+extern "C" fn stack_add_arranged(this: Id, _cmd: Sel, view: Id) {
+    if view.is_null() {
+        return;
+    }
+    let _ = unloved_objc::objc_retain(view);
+    crate::register_subview_link(this as usize, view as usize);
+    crate::view_renderer::update_props(this as usize, |p| {
+        if !p.arranged_subviews.contains(&(view as usize)) {
+            p.arranged_subviews.push(view as usize);
+        }
+    });
+}
+
+extern "C" fn stack_insert_arranged(this: Id, _cmd: Sel, view: Id, idx: usize) {
+    if view.is_null() {
+        return;
+    }
+    let _ = unloved_objc::objc_retain(view);
+    crate::register_subview_link(this as usize, view as usize);
+    crate::view_renderer::update_props(this as usize, |p| {
+        p.arranged_subviews.retain(|&v| v != view as usize);
+        let pos = idx.min(p.arranged_subviews.len());
+        p.arranged_subviews.insert(pos, view as usize);
+    });
+}
+
+extern "C" fn stack_remove_arranged(this: Id, _cmd: Sel, view: Id) {
+    crate::view_renderer::update_props(this as usize, |p| {
+        p.arranged_subviews.retain(|&v| v != view as usize);
+    });
+}
+
+extern "C" fn stack_arranged_subviews(this: Id, _cmd: Sel) -> Id {
+    let list: Vec<*const std::ffi::c_void> = crate::view_renderer::get_props(this as usize)
+        .arranged_subviews
+        .into_iter()
+        .map(|p| p as *const std::ffi::c_void)
+        .collect();
+    unsafe {
+        unloved_corefoundation::cf_array_create(
+            ptr::null(),
+            list.as_ptr(),
+            list.len() as isize,
+            ptr::null(),
+        )
+    }
+    .cast_mut()
+    .cast()
+}
+
+extern "C" fn stack_set_orientation(this: Id, _cmd: Sel, orientation: usize) {
+    crate::view_renderer::update_props(this as usize, |p| p.orientation = orientation);
+}
+
+extern "C" fn stack_set_spacing(this: Id, _cmd: Sel, spacing: f64) {
+    crate::view_renderer::update_props(this as usize, |p| p.spacing = spacing.max(0.0));
+}
+
+extern "C" fn stack_set_edge_insets(this: Id, _cmd: Sel, insets: NsEdgeInsets) {
+    crate::view_renderer::update_props(this as usize, |p| {
+        p.edge_insets = (insets.top, insets.left, insets.bottom, insets.right);
+    });
+}
+
+extern "C" fn view_edge_insets_real(this: Id, _cmd: Sel) -> NsEdgeInsets {
+    let (top, left, bottom, right) = crate::view_renderer::get_props(this as usize).edge_insets;
+    NsEdgeInsets {
+        top,
+        left,
+        bottom,
+        right,
+    }
+}
+
+extern "C" fn stack_with_views(cls: Id, _cmd: Sel, views: Id) -> Id {
+    let obj = unloved_objc::objc_alloc_instance(cls.cast());
+    for v in cf_array_ids(views) {
+        stack_add_arranged(obj, ptr::null(), v as Id);
+    }
+    obj
+}
+
+extern "C" fn grid_add_row(this: Id, _cmd: Sel, views: Id) -> Id {
+    let row = cf_array_ids(views);
+    for &v in &row {
+        crate::register_subview_link(this as usize, v);
+    }
+    crate::view_renderer::update_props(this as usize, |p| p.grid_rows.push(row));
+    this
+}
+
+extern "C" fn grid_number_of_rows(this: Id, _cmd: Sel) -> usize {
+    crate::view_renderer::get_props(this as usize)
+        .grid_rows
+        .len()
+}
+
+extern "C" fn ctrl_set_title(this: Id, _cmd: Sel, title: Id) {
+    let s = cf_str_arg(title);
+    crate::view_renderer::update_props(this as usize, |p| p.title = s);
+}
+
+extern "C" fn ctrl_title(this: Id, _cmd: Sel) -> Id {
+    match crate::view_renderer::get_props(this as usize).title {
+        Some(s) => cfstring_from_str(&s).cast_mut().cast(),
+        None => cfstring_from_str("").cast_mut().cast(),
+    }
+}
+
+extern "C" fn ctrl_set_string_value(this: Id, _cmd: Sel, val: Id) {
+    let s = cf_str_arg(val);
+    crate::view_renderer::update_props(this as usize, |p| p.string_value = s);
+}
+
+extern "C" fn ctrl_string_value(this: Id, _cmd: Sel) -> Id {
+    match crate::view_renderer::get_props(this as usize).string_value {
+        Some(s) => cfstring_from_str(&s).cast_mut().cast(),
+        None => cfstring_from_str("").cast_mut().cast(),
+    }
+}
+
+extern "C" fn ctrl_set_target(this: Id, _cmd: Sel, target: Id) {
+    crate::view_renderer::update_props(this as usize, |p| p.target = target as usize);
+}
+
+extern "C" fn ctrl_set_action(this: Id, _cmd: Sel, action: Sel) {
+    crate::view_renderer::update_props(this as usize, |p| p.action = action as usize);
+}
+
+extern "C" fn ctrl_set_state(this: Id, _cmd: Sel, state: isize) {
+    crate::view_renderer::update_props(this as usize, |p| p.state = state);
+}
+
+extern "C" fn ctrl_state(this: Id, _cmd: Sel) -> isize {
+    crate::view_renderer::get_props(this as usize).state
+}
+
+extern "C" fn ctrl_set_tag(this: Id, _cmd: Sel, tag: isize) {
+    crate::view_renderer::update_props(this as usize, |p| p.tag = tag);
+}
+
+extern "C" fn ctrl_tag(this: Id, _cmd: Sel) -> isize {
+    crate::view_renderer::get_props(this as usize).tag
+}
+
+extern "C" fn ctrl_set_enabled(this: Id, _cmd: Sel, enabled: bool) {
+    crate::view_renderer::update_props(this as usize, |p| p.disabled = !enabled);
+}
+
+extern "C" fn ctrl_is_enabled(this: Id, _cmd: Sel) -> bool {
+    !crate::view_renderer::get_props(this as usize).disabled
+}
+
+extern "C" fn ctrl_set_alignment(this: Id, _cmd: Sel, align: usize) {
+    crate::view_renderer::update_props(this as usize, |p| p.alignment = align);
+}
+
+extern "C" fn ctrl_set_text_color(this: Id, _cmd: Sel, color: Id) {
+    let rgba = crate::lookup_color_rgba(color as usize);
+    crate::view_renderer::update_props(this as usize, |p| p.text_color = rgba);
+}
+
+extern "C" fn ctrl_set_bg_color(this: Id, _cmd: Sel, color: Id) {
+    let rgba = crate::lookup_color_rgba(color as usize);
+    crate::view_renderer::update_props(this as usize, |p| p.bg_color = rgba);
+}
+
+extern "C" fn ctrl_set_hidden(this: Id, _cmd: Sel, hidden: bool) {
+    crate::view_renderer::update_props(this as usize, |p| p.hidden = hidden);
+}
+
+extern "C" fn layer_set_bg_color(this: Id, _cmd: Sel, color: Id) {
+    let rgba = crate::lookup_color_rgba(color as usize);
+    crate::view_renderer::update_layer_props(this as usize, |p| p.bg_color = rgba);
+}
+
+extern "C" fn layer_set_corner_radius(this: Id, _cmd: Sel, radius: f64) {
+    crate::view_renderer::update_layer_props(this as usize, |p| p.corner_radius = radius.max(0.0));
+}
+
+extern "C" fn button_with_title_target_action(
+    cls: Id,
+    _cmd: Sel,
+    title: Id,
+    target: Id,
+    action: Sel,
+) -> Id {
+    let obj = unloved_objc::objc_alloc_instance(cls.cast());
+    let s = cf_str_arg(title);
+    crate::view_renderer::update_props(obj as usize, |p| {
+        p.title = s;
+        p.target = target as usize;
+        p.action = action as usize;
+    });
+    obj
+}
+
+extern "C" fn text_field_label_with_string(cls: Id, _cmd: Sel, s: Id) -> Id {
+    let obj = unloved_objc::objc_alloc_instance(cls.cast());
+    let val = cf_str_arg(s);
+    crate::view_renderer::update_props(obj as usize, |p| {
+        p.string_value = val;
+    });
+    obj
+}
+
+extern "C" fn text_field_wrapping_label_with_string(cls: Id, _cmd: Sel, s: Id) -> Id {
+    let obj = unloved_objc::objc_alloc_instance(cls.cast());
+    let val = cf_str_arg(s);
+    crate::view_renderer::update_props(obj as usize, |p| {
+        p.string_value = val;
+        p.wrapping = true;
+    });
+    obj
+}
+
+extern "C" fn segmented_with_labels(
+    cls: Id,
+    _cmd: Sel,
+    labels: Id,
+    _mode: usize,
+    target: Id,
+    action: Sel,
+) -> Id {
+    let obj = unloved_objc::objc_alloc_instance(cls.cast());
+    let strs: Vec<String> = cf_array_ids(labels)
+        .into_iter()
+        .filter_map(|p| cf_str_arg(p as Id))
+        .collect();
+    crate::view_renderer::update_props(obj as usize, |p| {
+        p.labels = strs;
+        p.target = target as usize;
+        p.action = action as usize;
+    });
+    obj
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct CATransform3D {
     pub m11: f64,
     pub m12: f64,
@@ -558,14 +1171,6 @@ extern "C" fn objc_ret_false(_this: Id, _cmd: Sel) -> bool {
     false
 }
 
-extern "C" fn objc_empty_array(_this: Id, _cmd: Sel) -> Id {
-    unsafe {
-        unloved_corefoundation::cf_array_create(ptr::null(), ptr::null(), 0, ptr::null())
-            .cast_mut()
-            .cast()
-    }
-}
-
 extern "C" fn objc_alloc_init_self(cls: Id, _cmd: Sel) -> Id {
     unloved_objc::objc_alloc_instance(cls.cast())
 }
@@ -661,6 +1266,44 @@ extern "C" fn calayer_get_contents(this: Id, _cmd: Sel) -> Id {
         .unwrap_or(0) as Id
 }
 
+extern "C" fn nsworkspace_notif_center(_this: Id, _cmd: Sel) -> Id {
+    let cls = unsafe { unloved_objc::objc_get_class(c"NSNotificationCenter".as_ptr()) };
+    if cls.is_null() {
+        return ptr::null_mut();
+    }
+    let sel = unloved_objc::sel_register_name(c"defaultCenter".as_ptr());
+    unsafe {
+        let f: extern "C" fn(Id, Sel) -> Id = std::mem::transmute(
+            unloved_objc::runtime::unloved_objc_resolve_imp(cls.cast(), sel),
+        );
+        if (f as usize) == 0 {
+            ptr::null_mut()
+        } else {
+            f(cls.cast(), sel)
+        }
+    }
+}
+
+#[derive(Clone)]
+pub struct StatusItemState {
+    pub item: usize,
+    pub button: usize,
+    pub menu: usize,
+    pub visible: bool,
+    pub length: f64,
+}
+
+fn status_items() -> &'static Mutex<Vec<StatusItemState>> {
+    static ITEMS: OnceLock<Mutex<Vec<StatusItemState>>> = OnceLock::new();
+    ITEMS.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Returns a snapshot of all live `NSStatusItem` entries created via `NSStatusBar`.
+#[must_use]
+pub fn status_bar_items() -> Vec<StatusItemState> {
+    status_items().lock().map(|v| v.clone()).unwrap_or_default()
+}
+
 pub fn register_quartzcore_and_extended_appkit() {
     let _ = appkit_constants();
     let obj_sz = std::mem::size_of::<ObjcObject>();
@@ -672,6 +1315,14 @@ pub fn register_quartzcore_and_extended_appkit() {
         &[
             ("openURL:", objc_ret_false as *const () as usize),
             ("openFile:", objc_ret_false as *const () as usize),
+            (
+                "URLForApplicationWithBundleIdentifier:",
+                objc_noop_id as *const () as usize,
+            ),
+            (
+                "notificationCenter",
+                nsworkspace_notif_center as *const () as usize,
+            ),
             (
                 "accessibilityDisplayShouldReduceMotion",
                 objc_ret_false as *const () as usize,
@@ -867,7 +1518,12 @@ pub fn register_quartzcore_and_extended_appkit() {
             ("removeFromSuperlayer", objc_noop_void as *const () as usize),
             ("setFrame:", objc_noop_void as *const () as usize),
             ("setBounds:", objc_noop_void as *const () as usize),
-            ("setCornerRadius:", objc_noop_void as *const () as usize),
+            (
+                "setCornerRadius:",
+                layer_set_corner_radius as *const () as usize,
+            ),
+            ("setCornerCurve:", objc_noop_void as *const () as usize),
+            ("setMasksToBounds:", ns_noop_bool_arg as *const () as usize),
             (
                 "setContentsScale:",
                 calayer_set_contents_scale as *const () as usize,
@@ -877,7 +1533,10 @@ pub fn register_quartzcore_and_extended_appkit() {
                 calayer_get_contents_scale as *const () as usize,
             ),
             ("setZPosition:", objc_noop_void as *const () as usize),
-            ("setBackgroundColor:", objc_noop_void as *const () as usize),
+            (
+                "setBackgroundColor:",
+                layer_set_bg_color as *const () as usize,
+            ),
             ("setNeedsDisplay:", objc_noop_void as *const () as usize),
             ("setOpacity:", objc_noop_void as *const () as usize),
             ("setHidden:", objc_noop_void as *const () as usize),
@@ -890,13 +1549,19 @@ pub fn register_quartzcore_and_extended_appkit() {
         &[("layer", calayer_class_layer as *const () as usize)],
     );
 
-    extern "C" fn nsfont_system_font(cls: Id, _cmd: Sel, _size: f64) -> Id {
+    extern "C" fn nsfont_system_font(cls: Id, _cmd: Sel, size: f64) -> Id {
         let cls_ptr = if cls.is_null() {
             unsafe { unloved_objc::objc_get_class(c"NSFont".as_ptr()) }
         } else {
             cls.cast()
         };
-        unloved_objc::objc_alloc_instance(cls_ptr)
+        let obj = unloved_objc::objc_alloc_instance(cls_ptr);
+        if !obj.is_null() && size > 0.0 {
+            if let Ok(mut m) = font_sizes().lock() {
+                m.insert(obj as usize, size);
+            }
+        }
+        obj
     }
 
     extern "C" fn nsfont_system_font_weight(cls: Id, cmd: Sel, size: f64, _weight: f64) -> Id {
@@ -919,8 +1584,12 @@ pub fn register_quartzcore_and_extended_appkit() {
             .cast()
     }
 
-    extern "C" fn nsfont_point_size(_this: Id, _cmd: Sel) -> f64 {
-        13.0
+    extern "C" fn nsfont_point_size(this: Id, _cmd: Sel) -> f64 {
+        font_sizes()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&(this as usize)).copied())
+            .unwrap_or(13.0)
     }
 
     extern "C" fn nsfont_ascender(_this: Id, _cmd: Sel) -> f64 {
@@ -994,15 +1663,60 @@ pub fn register_quartzcore_and_extended_appkit() {
         static BAR: OnceLock<usize> = OnceLock::new();
         *BAR.get_or_init(|| unloved_objc::objc_alloc_instance(cls.cast()) as usize) as Id
     }
-    extern "C" fn nsstatusbar_item(_this: Id, _cmd: Sel, _length: f64) -> Id {
+    extern "C" fn nsstatusbar_item(_this: Id, _cmd: Sel, length: f64) -> Id {
         let cls = unsafe { unloved_objc::objc_get_class(c"NSStatusItem".as_ptr()) };
-        unloved_objc::objc_alloc_instance(cls)
+        let item = unloved_objc::objc_alloc_instance(cls);
+        let btn_cls = unsafe { unloved_objc::objc_get_class(c"NSButton".as_ptr()) };
+        let btn = unloved_objc::objc_alloc_instance(btn_cls);
+        if !item.is_null() {
+            if let Ok(mut list) = status_items().lock() {
+                list.push(StatusItemState {
+                    item: item as usize,
+                    button: btn as usize,
+                    menu: 0,
+                    visible: true,
+                    length,
+                });
+            }
+            crate::view_renderer::mark_dirty();
+        }
+        item
     }
-    extern "C" fn nsstatusitem_button(_this: Id, _cmd: Sel) -> Id {
+    extern "C" fn nsstatusbar_remove_item(_this: Id, _cmd: Sel, item: Id) {
+        if let Ok(mut list) = status_items().lock() {
+            list.retain(|s| s.item != item as usize);
+        }
+        crate::view_renderer::mark_dirty();
+    }
+    extern "C" fn nsstatusitem_button(this: Id, _cmd: Sel) -> Id {
+        if let Ok(mut list) = status_items().lock() {
+            if let Some(entry) = list.iter_mut().find(|s| s.item == this as usize) {
+                if entry.button == 0 {
+                    let btn_cls = unsafe { unloved_objc::objc_get_class(c"NSButton".as_ptr()) };
+                    entry.button = unloved_objc::objc_alloc_instance(btn_cls) as usize;
+                }
+                return entry.button as Id;
+            }
+        }
         let cls = unsafe { unloved_objc::objc_get_class(c"NSButton".as_ptr()) };
         unloved_objc::objc_alloc_instance(cls)
     }
-    extern "C" fn nsstatusitem_set_menu(_this: Id, _cmd: Sel, _menu: Id) {}
+    extern "C" fn nsstatusitem_set_menu(this: Id, _cmd: Sel, menu: Id) {
+        if let Ok(mut list) = status_items().lock() {
+            if let Some(entry) = list.iter_mut().find(|s| s.item == this as usize) {
+                entry.menu = menu as usize;
+            }
+        }
+        crate::view_renderer::mark_dirty();
+    }
+    extern "C" fn nsstatusitem_set_visible(this: Id, _cmd: Sel, visible: bool) {
+        if let Ok(mut list) = status_items().lock() {
+            if let Some(entry) = list.iter_mut().find(|s| s.item == this as usize) {
+                entry.visible = visible;
+            }
+        }
+        crate::view_renderer::mark_dirty();
+    }
     extern "C" fn nsimage_alloc_ret(cls: Id, _cmd: Sel, _arg: Id) -> Id {
         unloved_objc::objc_alloc_instance(cls.cast())
     }
@@ -1054,25 +1768,50 @@ pub fn register_quartzcore_and_extended_appkit() {
         obj_sz,
         &[
             ("setImage:", objc_noop_void as *const () as usize),
-            ("setTitle:", objc_noop_void as *const () as usize),
+            ("setTitle:", ctrl_set_title as *const () as usize),
+            ("title", ctrl_title as *const () as usize),
             ("setToolTip:", objc_noop_void as *const () as usize),
-            ("setTarget:", objc_noop_void as *const () as usize),
-            ("setAction:", objc_noop_void as *const () as usize),
+            ("setTarget:", ctrl_set_target as *const () as usize),
+            ("setAction:", ctrl_set_action as *const () as usize),
             ("setImagePosition:", objc_noop_void as *const () as usize),
             ("setImageScaling:", objc_noop_void as *const () as usize),
-            ("setEnabled:", ns_noop_bool_arg as *const () as usize),
+            ("setEnabled:", ctrl_set_enabled as *const () as usize),
+            ("isEnabled", ctrl_is_enabled as *const () as usize),
             ("setBezelStyle:", objc_noop_void as *const () as usize),
             ("setContentTintColor:", objc_noop_void as *const () as usize),
             ("setBordered:", ns_noop_bool_arg as *const () as usize),
             ("setFocusRingType:", objc_noop_void as *const () as usize),
+            ("setButtonType:", objc_noop_void as *const () as usize),
+            ("setState:", ctrl_set_state as *const () as usize),
+            ("state", ctrl_state as *const () as usize),
+            ("setTransparent:", ns_noop_bool_arg as *const () as usize),
+            ("setTag:", ctrl_set_tag as *const () as usize),
+            ("tag", ctrl_tag as *const () as usize),
+            ("setFont:", ctrl_set_font as *const () as usize),
+            ("setKeyEquivalent:", objc_noop_void as *const () as usize),
+            ("setControlSize:", objc_noop_void as *const () as usize),
+            (
+                "setContentHuggingPriority:forOrientation:",
+                objc_noop_void as *const () as usize,
+            ),
             (
                 "setAccessibilityLabel:",
                 objc_noop_void as *const () as usize,
             ),
         ],
-        &[],
+        &[(
+            "buttonWithTitle:target:action:",
+            button_with_title_target_action as *const () as usize,
+        )],
     );
-    extern "C" fn nsstatusitem_set_length(_this: Id, _cmd: Sel, _length: f64) {}
+    extern "C" fn nsstatusitem_set_length(this: Id, _cmd: Sel, length: f64) {
+        if let Ok(mut list) = status_items().lock() {
+            if let Some(entry) = list.iter_mut().find(|s| s.item == this as usize) {
+                entry.length = length;
+            }
+        }
+        crate::view_renderer::mark_dirty();
+    }
     register_native_class(
         "NSStatusItem",
         Some("NSObject"),
@@ -1080,7 +1819,10 @@ pub fn register_quartzcore_and_extended_appkit() {
         &[
             ("button", nsstatusitem_button as *const () as usize),
             ("setMenu:", nsstatusitem_set_menu as *const () as usize),
-            ("setVisible:", ns_noop_bool_arg as *const () as usize),
+            (
+                "setVisible:",
+                nsstatusitem_set_visible as *const () as usize,
+            ),
             ("setLength:", nsstatusitem_set_length as *const () as usize),
             ("setBehavior:", objc_noop_void as *const () as usize),
             ("popUpStatusItemMenu:", objc_noop_void as *const () as usize),
@@ -1096,7 +1838,10 @@ pub fn register_quartzcore_and_extended_appkit() {
                 "statusItemWithLength:",
                 nsstatusbar_item as *const () as usize,
             ),
-            ("removeStatusItem:", objc_noop_void as *const () as usize),
+            (
+                "removeStatusItem:",
+                nsstatusbar_remove_item as *const () as usize,
+            ),
         ],
         &[("systemStatusBar", nsstatusbar_system as *const () as usize)],
     );
@@ -1180,21 +1925,97 @@ pub fn register_quartzcore_and_extended_appkit() {
             Some("NSView"),
             obj_sz,
             &[
-                ("addArrangedSubview:", objc_noop_void as *const () as usize),
+                (
+                    "addArrangedSubview:",
+                    stack_add_arranged as *const () as usize,
+                ),
                 (
                     "removeArrangedSubview:",
-                    objc_noop_void as *const () as usize,
+                    stack_remove_arranged as *const () as usize,
                 ),
                 (
                     "insertArrangedSubview:atIndex:",
+                    stack_insert_arranged as *const () as usize,
+                ),
+                (
+                    "arrangedSubviews",
+                    stack_arranged_subviews as *const () as usize,
+                ),
+                (
+                    "setOrientation:",
+                    stack_set_orientation as *const () as usize,
+                ),
+                ("setSpacing:", stack_set_spacing as *const () as usize),
+                ("spacing", stack_spacing as *const () as usize),
+                ("setBlendingMode:", objc_noop_void as *const () as usize),
+                ("setMaterial:", objc_noop_void as *const () as usize),
+                (
+                    "addSubview:positioned:relativeTo:",
+                    ctrl_add_subview_pos as *const () as usize,
+                ),
+                ("setToolTip:", objc_noop_void as *const () as usize),
+                ("effectiveAppearance", objc_noop_id as *const () as usize),
+                ("setAlignment:", ctrl_set_alignment as *const () as usize),
+                ("setDistribution:", objc_noop_void as *const () as usize),
+                (
+                    "setEdgeInsets:",
+                    stack_set_edge_insets as *const () as usize,
+                ),
+                ("edgeInsets", view_edge_insets_real as *const () as usize),
+                ("addRowWithViews:", grid_add_row as *const () as usize),
+                ("rowAtIndex:", objc_noop_id as *const () as usize),
+                ("numberOfRows", grid_number_of_rows as *const () as usize),
+                ("setRowSpacing:", objc_noop_f64_arg as *const () as usize),
+                ("setYPlacement:", objc_noop_void as *const () as usize),
+                ("setXPlacement:", objc_noop_void as *const () as usize),
+                ("setBoxType:", objc_noop_void as *const () as usize),
+                ("setBackgroundColor:", objc_noop_void as *const () as usize),
+                ("setDelegate:", objc_noop_void as *const () as usize),
+                ("setDataSource:", objc_noop_void as *const () as usize),
+                (
+                    "setAllowsMultipleSelection:",
+                    ns_noop_bool_arg as *const () as usize,
+                ),
+                ("setFocusRingType:", objc_noop_void as *const () as usize),
+                ("setGridColor:", objc_noop_void as *const () as usize),
+                (
+                    "setColumnAutoresizingStyle:",
                     objc_noop_void as *const () as usize,
                 ),
-                ("arrangedSubviews", objc_empty_array as *const () as usize),
-                ("setOrientation:", objc_noop_void as *const () as usize),
-                ("setSpacing:", objc_noop_void as *const () as usize),
-                ("setAlignment:", objc_noop_void as *const () as usize),
-                ("setDistribution:", objc_noop_void as *const () as usize),
-                ("setEdgeInsets:", objc_noop_void as *const () as usize),
+                (
+                    "setAllowsColumnResizing:",
+                    ns_noop_bool_arg as *const () as usize,
+                ),
+                ("setGridStyleMask:", objc_noop_void as *const () as usize),
+                (
+                    "setUsesAlternatingRowBackgroundColors:",
+                    ns_noop_bool_arg as *const () as usize,
+                ),
+                ("setStyle:", objc_noop_void as *const () as usize),
+                ("setRowHeight:", objc_noop_f64_arg as *const () as usize),
+                ("addTableColumn:", objc_noop_void as *const () as usize),
+                ("setTabViewType:", objc_noop_void as *const () as usize),
+                (
+                    "setTabViewBorderType:",
+                    objc_noop_void as *const () as usize,
+                ),
+                ("addTabViewItem:", objc_noop_void as *const () as usize),
+                (
+                    "addGestureRecognizer:",
+                    objc_noop_void as *const () as usize,
+                ),
+                (
+                    "setContentHuggingPriority:forOrientation:",
+                    objc_noop_void as *const () as usize,
+                ),
+                (
+                    "setContentCompressionResistancePriority:forOrientation:",
+                    objc_noop_void as *const () as usize,
+                ),
+                (
+                    "setClippingResistancePriority:forOrientation:",
+                    objc_noop_void as *const () as usize,
+                ),
                 (
                     "setDetachesHiddenViews:",
                     objc_noop_void as *const () as usize,
@@ -1208,22 +2029,98 @@ pub fn register_quartzcore_and_extended_appkit() {
                     ns_noop_bool_arg as *const () as usize,
                 ),
                 ("setClipsToBounds:", ns_noop_bool_arg as *const () as usize),
-                ("setState:", objc_noop_void as *const () as usize),
+                ("setState:", ctrl_set_state as *const () as usize),
+                ("state", ctrl_state as *const () as usize),
                 ("state", nsevent_zero_usize as *const () as usize),
                 ("setTarget:", objc_noop_void as *const () as usize),
                 ("setAction:", objc_noop_void as *const () as usize),
                 ("setTitle:", objc_noop_void as *const () as usize),
                 ("setEnabled:", objc_noop_void as *const () as usize),
                 ("setHidden:", objc_noop_void as *const () as usize),
-                ("setTag:", objc_noop_void as *const () as usize),
-                ("tag", nsevent_zero_usize as *const () as usize),
-                ("setFont:", objc_noop_void as *const () as usize),
+                ("setTag:", ctrl_set_tag as *const () as usize),
+                ("tag", ctrl_tag as *const () as usize),
+                ("setFont:", ctrl_set_font as *const () as usize),
+                (
+                    "setAttributedStringValue:",
+                    objc_noop_void as *const () as usize,
+                ),
+                (
+                    "setPreferredMaxLayoutWidth:",
+                    objc_noop_f64_arg as *const () as usize,
+                ),
+                (
+                    "setSegmentDistribution:",
+                    objc_noop_void as *const () as usize,
+                ),
+                (
+                    "selectSegmentWithTag:",
+                    seg_select_with_tag as *const () as usize,
+                ),
+                (
+                    "selectedSegment",
+                    seg_selected_segment as *const () as usize,
+                ),
+                (
+                    "setSelectedSegment:",
+                    seg_set_selected_segment as *const () as usize,
+                ),
+                ("addTabViewItem:", tab_view_add_item as *const () as usize),
+                (
+                    "selectTabViewItemAtIndex:",
+                    tab_view_select_at_index as *const () as usize,
+                ),
+                (
+                    "selectTabViewItem:",
+                    tab_view_select_item as *const () as usize,
+                ),
+                (
+                    "selectedTabViewItem",
+                    tab_view_selected_item as *const () as usize,
+                ),
+                (
+                    "indexOfTabViewItem:",
+                    tab_view_index_of_item as *const () as usize,
+                ),
+                ("numberOfTabViewItems", tab_view_count as *const () as usize),
+                ("setTabViewType:", objc_noop_void as *const () as usize),
+                (
+                    "setTabViewBorderType:",
+                    objc_noop_void as *const () as usize,
+                ),
                 ("setDoubleValue:", objc_noop_void as *const () as usize),
                 ("setMinValue:", objc_noop_void as *const () as usize),
                 ("setMaxValue:", objc_noop_void as *const () as usize),
                 ("setIncrement:", objc_noop_void as *const () as usize),
                 ("setValueWraps:", ns_noop_bool_arg as *const () as usize),
                 ("setControlSize:", objc_noop_void as *const () as usize),
+                ("setMenu:", objc_noop_void as *const () as usize),
+                (
+                    "setDrawsBackground:",
+                    ns_noop_bool_arg as *const () as usize,
+                ),
+                (
+                    "setHasVerticalScroller:",
+                    ns_noop_bool_arg as *const () as usize,
+                ),
+                (
+                    "setHasHorizontalScroller:",
+                    ns_noop_bool_arg as *const () as usize,
+                ),
+                (
+                    "setAutohidesScrollers:",
+                    ns_noop_bool_arg as *const () as usize,
+                ),
+                (
+                    "setHorizontalScrollElasticity:",
+                    objc_noop_void as *const () as usize,
+                ),
+                ("setContentView:", objc_noop_void as *const () as usize),
+                (
+                    "setDocumentView:",
+                    scroll_set_document_view as *const () as usize,
+                ),
+                ("leftAnchor", objc_noop_id as *const () as usize),
+                ("rightAnchor", objc_noop_id as *const () as usize),
                 ("widthAnchor", objc_noop_id as *const () as usize),
                 ("heightAnchor", objc_noop_id as *const () as usize),
                 ("topAnchor", objc_noop_id as *const () as usize),
@@ -1234,10 +2131,16 @@ pub fn register_quartzcore_and_extended_appkit() {
                 ("centerYAnchor", objc_noop_id as *const () as usize),
                 ("description", objc_noop_id as *const () as usize),
             ],
-            &[(
-                "stackViewWithViews:",
-                objc_alloc_init_self as *const () as usize,
-            )],
+            &[
+                (
+                    "stackViewWithViews:",
+                    stack_with_views as *const () as usize,
+                ),
+                (
+                    "segmentedControlWithLabels:trackingMode:target:action:",
+                    segmented_with_labels as *const () as usize,
+                ),
+            ],
         );
     }
 
@@ -1254,6 +2157,7 @@ pub fn register_quartzcore_and_extended_appkit() {
         "NSShadow",
         "NSTabViewItem",
         "NSTableColumn",
+        "NSWindowController",
         "NSWorkspaceOpenConfiguration",
     ] {
         register_native_class(
@@ -1263,14 +2167,41 @@ pub fn register_quartzcore_and_extended_appkit() {
             &[
                 ("description", objc_noop_id as *const () as usize),
                 ("setActive:", objc_noop_void as *const () as usize),
+                (
+                    "initWithIdentifier:",
+                    objc_init_with_arg as *const () as usize,
+                ),
+                ("setRepeats:", ns_noop_bool_arg as *const () as usize),
+                ("setInterval:", objc_noop_f64_arg as *const () as usize),
+                (
+                    "scheduleWithBlock:",
+                    bg_scheduler_schedule_with_block as *const () as usize,
+                ),
+                ("invalidate", objc_noop_void as *const () as usize),
+                (
+                    "initWithTarget:action:",
+                    objc_init_with_two_args as *const () as usize,
+                ),
+                ("headerCell", objc_noop_id as *const () as usize),
+                ("setWidth:", objc_noop_f64_arg as *const () as usize),
+                ("setLabel:", tab_item_set_label as *const () as usize),
+                ("label", tab_item_label as *const () as usize),
+                ("setView:", tab_item_set_view as *const () as usize),
+                ("view", tab_item_view as *const () as usize),
+                ("setWindow:", objc_noop_void as *const () as usize),
+                ("loadWindow", objc_noop_void as *const () as usize),
+                ("showWindow:", objc_noop_void as *const () as usize),
+                ("window", objc_noop_id as *const () as usize),
+                ("setAlignment:", objc_noop_void as *const () as usize),
             ],
             &[
-                (
-                    "activateConstraints:",
-                    objc_noop_void as *const () as usize,
-                ),
+                ("activateConstraints:", objc_noop_void as *const () as usize),
                 (
                     "configurationWithTextStyle:scale:",
+                    objc_alloc_init_self as *const () as usize,
+                ),
+                (
+                    "configurationWithPointSize:weight:",
                     objc_alloc_init_self as *const () as usize,
                 ),
             ],
@@ -1308,21 +2239,105 @@ pub fn register_quartzcore_and_extended_appkit() {
                 ),
                 ("setClipsToBounds:", ns_noop_bool_arg as *const () as usize),
                 ("setNeedsDisplay:", objc_noop_void as *const () as usize),
-                ("setBackgroundColor:", objc_noop_void as *const () as usize),
+                (
+                    "setBackgroundColor:",
+                    ctrl_set_bg_color as *const () as usize,
+                ),
                 ("setEditable:", ns_noop_bool_arg as *const () as usize),
                 ("setSelectable:", ns_noop_bool_arg as *const () as usize),
                 ("setBezeled:", ns_noop_bool_arg as *const () as usize),
-                ("setDrawsBackground:", ns_noop_bool_arg as *const () as usize),
+                (
+                    "setDrawsBackground:",
+                    ns_noop_bool_arg as *const () as usize,
+                ),
                 ("setWantsLayer:", ns_noop_bool_arg as *const () as usize),
                 (
                     "setCanDrawSubviewsIntoLayer:",
                     ns_noop_bool_arg as *const () as usize,
                 ),
-                ("setStringValue:", objc_noop_void as *const () as usize),
-                ("setTextColor:", objc_noop_void as *const () as usize),
-                ("setAlignment:", objc_noop_void as *const () as usize),
-                ("setFont:", objc_noop_void as *const () as usize),
-                ("setUsesSingleLineMode:", ns_noop_bool_arg as *const () as usize),
+                (
+                    "setStringValue:",
+                    ctrl_set_string_value as *const () as usize,
+                ),
+                ("stringValue", ctrl_string_value as *const () as usize),
+                ("setTextColor:", ctrl_set_text_color as *const () as usize),
+                ("setAlignment:", ctrl_set_alignment as *const () as usize),
+                ("setFont:", ctrl_set_font as *const () as usize),
+                (
+                    "setAttributedStringValue:",
+                    objc_noop_void as *const () as usize,
+                ),
+                (
+                    "setPreferredMaxLayoutWidth:",
+                    objc_noop_f64_arg as *const () as usize,
+                ),
+                (
+                    "setSegmentDistribution:",
+                    objc_noop_void as *const () as usize,
+                ),
+                (
+                    "selectSegmentWithTag:",
+                    seg_select_with_tag as *const () as usize,
+                ),
+                (
+                    "selectedSegment",
+                    seg_selected_segment as *const () as usize,
+                ),
+                (
+                    "setSelectedSegment:",
+                    seg_set_selected_segment as *const () as usize,
+                ),
+                ("addTabViewItem:", tab_view_add_item as *const () as usize),
+                (
+                    "selectTabViewItemAtIndex:",
+                    tab_view_select_at_index as *const () as usize,
+                ),
+                (
+                    "selectTabViewItem:",
+                    tab_view_select_item as *const () as usize,
+                ),
+                (
+                    "selectedTabViewItem",
+                    tab_view_selected_item as *const () as usize,
+                ),
+                (
+                    "indexOfTabViewItem:",
+                    tab_view_index_of_item as *const () as usize,
+                ),
+                ("numberOfTabViewItems", tab_view_count as *const () as usize),
+                ("setTabViewType:", objc_noop_void as *const () as usize),
+                (
+                    "setTabViewBorderType:",
+                    objc_noop_void as *const () as usize,
+                ),
+                (
+                    "setUsesSingleLineMode:",
+                    ns_noop_bool_arg as *const () as usize,
+                ),
+                ("setAlphaValue:", objc_noop_f64_arg as *const () as usize),
+                ("setFrame:", ctrl_set_frame as *const () as usize),
+                ("setToolTip:", objc_noop_void as *const () as usize),
+                ("effectiveAppearance", objc_noop_id as *const () as usize),
+                ("setString:", ctrl_set_string_value as *const () as usize),
+                ("setImage:", objc_noop_void as *const () as usize),
+                (
+                    "setSymbolConfiguration:",
+                    objc_noop_void as *const () as usize,
+                ),
+                ("setContentTintColor:", objc_noop_void as *const () as usize),
+                (
+                    "setContentHuggingPriority:forOrientation:",
+                    objc_noop_void as *const () as usize,
+                ),
+                (
+                    "setContentCompressionResistancePriority:forOrientation:",
+                    objc_noop_void as *const () as usize,
+                ),
+                ("centerXAnchor", objc_noop_id as *const () as usize),
+                ("centerYAnchor", objc_noop_id as *const () as usize),
+                ("addItem:", objc_noop_void as *const () as usize),
+                ("leftAnchor", objc_noop_id as *const () as usize),
+                ("rightAnchor", objc_noop_id as *const () as usize),
                 (
                     "setMaximumNumberOfLines:",
                     objc_noop_void as *const () as usize,
@@ -1330,6 +2345,7 @@ pub fn register_quartzcore_and_extended_appkit() {
                 ("setFocusRingType:", objc_noop_void as *const () as usize),
                 ("setDelegate:", objc_noop_void as *const () as usize),
                 ("setEnabled:", ns_noop_bool_arg as *const () as usize),
+                ("setHidden:", ctrl_set_hidden as *const () as usize),
                 (
                     "setTranslatesAutoresizingMaskIntoConstraints:",
                     ns_noop_bool_arg as *const () as usize,
@@ -1339,7 +2355,21 @@ pub fn register_quartzcore_and_extended_appkit() {
                 ("cell", objc_noop_id as *const () as usize),
                 ("description", objc_noop_id as *const () as usize),
             ],
-            &[],
+            &[
+                (
+                    "labelWithString:",
+                    text_field_label_with_string as *const () as usize,
+                ),
+                (
+                    "wrappingLabelWithString:",
+                    text_field_wrapping_label_with_string as *const () as usize,
+                ),
+                (
+                    "imageViewWithImage:",
+                    objc_alloc_init_self as *const () as usize,
+                ),
+                ("separatorItem", objc_alloc_init_self as *const () as usize),
+            ],
         );
     }
     for cls in [
@@ -1382,6 +2412,82 @@ pub fn register_quartzcore_and_extended_appkit() {
         );
     }
     register_native_class(
+        "NSSplitViewItem",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            ("viewController", split_item_vc as *const () as usize),
+            ("setCanCollapse:", ns_noop_bool_arg as *const () as usize),
+            (
+                "setMinimumThickness:",
+                objc_noop_f64_arg as *const () as usize,
+            ),
+        ],
+        &[
+            (
+                "sidebarWithViewController:",
+                split_item_with_vc as *const () as usize,
+            ),
+            (
+                "splitViewItemWithViewController:",
+                split_item_with_vc as *const () as usize,
+            ),
+        ],
+    );
+    register_native_class(
+        "NSSplitViewController",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            ("addSplitViewItem:", split_vc_add_item as *const () as usize),
+            ("view", split_vc_view as *const () as usize),
+            ("viewDidLoad", objc_noop_void as *const () as usize),
+            ("viewWillAppear", objc_noop_void as *const () as usize),
+            ("viewDidAppear", objc_noop_void as *const () as usize),
+        ],
+        &[],
+    );
+    register_native_class(
+        "NSPopover",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            ("setBehavior:", objc_noop_void as *const () as usize),
+            (
+                "setContentViewController:",
+                popover_set_content_vc as *const () as usize,
+            ),
+            ("close", objc_noop_void as *const () as usize),
+        ],
+        &[],
+    );
+    register_native_class(
+        "NSToolbar",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            (
+                "initWithIdentifier:",
+                objc_init_with_arg as *const () as usize,
+            ),
+            (
+                "setAllowsUserCustomization:",
+                ns_noop_bool_arg as *const () as usize,
+            ),
+            (
+                "setAutosavesConfiguration:",
+                ns_noop_bool_arg as *const () as usize,
+            ),
+            ("setDelegate:", objc_noop_void as *const () as usize),
+            ("setDisplayMode:", objc_noop_void as *const () as usize),
+            (
+                "setShowsBaselineSeparator:",
+                ns_noop_bool_arg as *const () as usize,
+            ),
+        ],
+        &[],
+    );
+    register_native_class(
         "SMAppService",
         Some("NSObject"),
         obj_sz,
@@ -1396,7 +2502,13 @@ pub fn register_quartzcore_and_extended_appkit() {
                 objc_ret_false as *const () as usize,
             ),
         ],
-        &[("mainAppService", objc_singleton as *const () as usize)],
+        &[
+            ("mainAppService", objc_singleton as *const () as usize),
+            (
+                "daemonServiceWithPlistName:",
+                objc_singleton as *const () as usize,
+            ),
+        ],
     );
     register_native_class(
         "NSCursor",

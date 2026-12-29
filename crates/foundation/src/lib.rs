@@ -226,6 +226,11 @@ extern "C" fn nsstring_string_with_format(_cls: Id, _cmd: Sel, fmt: Id) -> Id {
     cf_retain(fmt.cast()).cast_mut().cast()
 }
 
+extern "C" fn nsstring_trim_chars_in_set(this: Id, _cmd: Sel, _charset: Id) -> Id {
+    let s = cfstring_to_rust(this.cast()).unwrap_or_default();
+    cfstring_from_str(s.trim()).cast_mut().cast()
+}
+
 fn register_nsstring() {
     let inst: &[(&str, usize)] = &[
         (
@@ -253,6 +258,10 @@ fn register_nsstring() {
         (
             "stringByAppendingString:",
             nsstring_string_by_appending_string as *const () as usize,
+        ),
+        (
+            "stringByTrimmingCharactersInSet:",
+            nsstring_trim_chars_in_set as *const () as usize,
         ),
         (
             "dataUsingEncoding:",
@@ -1555,7 +1564,9 @@ extern "C" fn nsbundle_path_for_resource_of_type(this: Id, _cmd: Sel, name: Id, 
         bundle_path.join("Contents/Resources").join(&filename),
         bundle_path.join("Resources").join(&filename),
         bundle_path.join("Versions/A/Resources").join(&filename),
-        bundle_path.join("Versions/Current/Resources").join(&filename),
+        bundle_path
+            .join("Versions/Current/Resources")
+            .join(&filename),
         bundle_path
             .join("Contents/Frameworks/App.framework/Resources")
             .join(&filename),
@@ -1572,6 +1583,79 @@ extern "C" fn nsbundle_path_for_resource_of_type(this: Id, _cmd: Sel, name: Id, 
     for c in candidates {
         if c.exists() {
             return cfstring_from_str(&c.to_string_lossy()).cast_mut().cast();
+        }
+    }
+    ptr::null_mut()
+}
+
+extern "C" fn nsbundle_image_for_resource(this: Id, _cmd: Sel, name: Id) -> Id {
+    let Some(name) = cfstring_to_rust(name.cast()) else {
+        return ptr::null_mut();
+    };
+    let bundle_path = match unsafe { cf_payload_ref(this.cast()) } {
+        Some(CfPayload::Bundle(p)) => p.clone(),
+        _ => std::path::PathBuf::from("."),
+    };
+    let exts = ["", ".png", "@2x.png", ".icns", ".tiff", ".pdf", ".jpg"];
+    let dirs = [
+        bundle_path.join("Contents/Resources"),
+        bundle_path.join("Resources"),
+        bundle_path.join("Versions/A/Resources"),
+        bundle_path.join("Versions/Current/Resources"),
+        bundle_path.clone(),
+    ];
+    let mut found = None;
+    'search: for dir in &dirs {
+        for ext in &exts {
+            let p = dir.join(format!("{name}{ext}"));
+            if p.exists() {
+                found = Some(p);
+                break 'search;
+            }
+        }
+    }
+    tracing::info!(
+        "NSBundle imageForResource: name='{name}' found={:?}",
+        found.as_ref().map(|p| p.display().to_string())
+    );
+    let img_cls = unsafe { unloved_objc::objc_get_class(c"NSImage".as_ptr()) };
+    if img_cls.is_null() {
+        return ptr::null_mut();
+    }
+    if let Some(path) = found {
+        let img = unloved_objc::objc_alloc_instance(img_cls.cast());
+        let sel = unloved_objc::sel_register_name(c"initWithContentsOfFile:".as_ptr());
+        let path_str = cfstring_from_str(&path.to_string_lossy()).cast_mut().cast();
+        let send: extern "C" fn(Id, Sel, Id) -> Id = unsafe {
+            std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+        };
+        let res = send(img, sel, path_str);
+        if !res.is_null() {
+            return res;
+        }
+        return img;
+    }
+    // Check compiled asset catalog (`Assets.car`) for named image assets.
+    for dir in &dirs {
+        let car = dir.join("Assets.car");
+        if car.exists() {
+            if let Ok(bytes) = std::fs::read(&car) {
+                if bytes.windows(name.len()).any(|w| w == name.as_bytes()) {
+                    tracing::info!(
+                        "NSBundle imageForResource: name='{name}' found in {}",
+                        car.display()
+                    );
+                    let img = unloved_objc::objc_alloc_instance(img_cls.cast());
+                    let sel = unloved_objc::sel_register_name(c"init".as_ptr());
+                    let send: extern "C" fn(Id, Sel) -> Id = unsafe {
+                        std::mem::transmute(
+                            unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize,
+                        )
+                    };
+                    let res = send(img, sel);
+                    return if res.is_null() { img } else { res };
+                }
+            }
         }
     }
     ptr::null_mut()
@@ -1710,6 +1794,177 @@ extern "C" fn nsbundle_with_identifier(_cls: Id, _cmd: Sel, identifier: Id) -> I
     nsbundle_main(ptr::null_mut(), ptr::null())
 }
 
+use std::collections::HashMap;
+use std::sync::{Mutex, OnceLock};
+
+fn decode_strings_file(bytes: &[u8]) -> String {
+    if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    if bytes.len() >= 2 && bytes[0] == 0xFE && bytes[1] == 0xFF {
+        let u16s: Vec<u16> = bytes[2..]
+            .chunks_exact(2)
+            .map(|c| u16::from_be_bytes([c[0], c[1]]))
+            .collect();
+        return String::from_utf16_lossy(&u16s);
+    }
+    String::from_utf8_lossy(bytes).into_owned()
+}
+
+fn parse_quoted_string(chars: &[char], i: &mut usize) -> Option<String> {
+    if chars.get(*i) != Some(&'"') {
+        return None;
+    }
+    *i += 1;
+    let mut out = String::new();
+    while *i < chars.len() {
+        let ch = chars[*i];
+        *i += 1;
+        if ch == '\\' {
+            if let Some(&esc) = chars.get(*i) {
+                *i += 1;
+                match esc {
+                    'n' => out.push('\n'),
+                    'r' => out.push('\r'),
+                    't' => out.push('\t'),
+                    '"' => out.push('"'),
+                    '\\' => out.push('\\'),
+                    other => out.push(other),
+                }
+            }
+        } else if ch == '"' {
+            return Some(out);
+        } else {
+            out.push(ch);
+        }
+    }
+    None
+}
+
+fn parse_dot_strings(text: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    let chars: Vec<char> = text.chars().collect();
+    let mut i = 0;
+    let skip_ws_comments = |chars: &[char], i: &mut usize| {
+        while *i < chars.len() {
+            if chars[*i].is_whitespace() {
+                *i += 1;
+            } else if chars[*i] == '/' && chars.get(*i + 1) == Some(&'/') {
+                *i += 2;
+                while *i < chars.len() && chars[*i] != '\n' {
+                    *i += 1;
+                }
+            } else if chars[*i] == '/' && chars.get(*i + 1) == Some(&'*') {
+                *i += 2;
+                while *i + 1 < chars.len() && !(chars[*i] == '*' && chars[*i + 1] == '/') {
+                    *i += 1;
+                }
+                *i = (*i + 2).min(chars.len());
+            } else {
+                break;
+            }
+        }
+    };
+    while i < chars.len() {
+        skip_ws_comments(&chars, &mut i);
+        let Some(k) = parse_quoted_string(&chars, &mut i) else {
+            i += 1;
+            continue;
+        };
+        skip_ws_comments(&chars, &mut i);
+        if chars.get(i) != Some(&'=') {
+            continue;
+        }
+        i += 1;
+        skip_ws_comments(&chars, &mut i);
+        let Some(v) = parse_quoted_string(&chars, &mut i) else {
+            continue;
+        };
+        map.insert(k, v);
+        skip_ws_comments(&chars, &mut i);
+        if chars.get(i) == Some(&';') {
+            i += 1;
+        }
+    }
+    map
+}
+
+/// Looks up a localized string inside `bundle`'s `.lproj/<table>.strings`
+/// (supporting UTF-16 LE/BE and UTF-8 `.strings` files, cached per bundle).
+#[must_use]
+pub fn lookup_localized_string(
+    bundle: unloved_corefoundation::CFTypeRef,
+    key: &str,
+    table: Option<&str>,
+) -> Option<String> {
+    type StringsCache = HashMap<(std::path::PathBuf, String), HashMap<String, String>>;
+    static CACHE: OnceLock<Mutex<StringsCache>> = OnceLock::new();
+    let table_name = table.filter(|t| !t.is_empty()).unwrap_or("Localizable");
+    let bundle_ref = if !bundle.is_null() {
+        bundle
+    } else {
+        cf_bundle_get_main_bundle()
+    };
+    let bundle_path = match unsafe { cf_payload_ref(bundle_ref) } {
+        Some(CfPayload::Bundle(p)) => p.clone(),
+        _ => std::path::PathBuf::from("."),
+    };
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let cache_key = (bundle_path.clone(), table_name.to_string());
+    if let Ok(guard) = cache.lock() {
+        if let Some(table_map) = guard.get(&cache_key) {
+            return table_map.get(key).cloned();
+        }
+    }
+    let filename = format!("{table_name}.strings");
+    let candidates = [
+        bundle_path
+            .join("Contents/Resources/en.lproj")
+            .join(&filename),
+        bundle_path
+            .join("Contents/Resources/Base.lproj")
+            .join(&filename),
+        bundle_path.join("Resources/en.lproj").join(&filename),
+        bundle_path
+            .join("Versions/A/Resources/en.lproj")
+            .join(&filename),
+        bundle_path.join("en.lproj").join(&filename),
+    ];
+    let mut parsed = HashMap::new();
+    for c in candidates {
+        if let Ok(bytes) = std::fs::read(&c) {
+            let text = decode_strings_file(&bytes);
+            parsed = parse_dot_strings(&text);
+            break;
+        }
+    }
+    let result = parsed.get(key).cloned();
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(cache_key, parsed);
+    }
+    result
+}
+
+extern "C" fn nsbundle_localized_string(this: Id, _cmd: Sel, key: Id, value: Id, table: Id) -> Id {
+    let Some(k) = cfstring_to_rust(key.cast()) else {
+        return value;
+    };
+    let tbl = cfstring_to_rust(table.cast());
+    if let Some(found) = lookup_localized_string(this.cast(), &k, tbl.as_deref()) {
+        return cfstring_from_str(&found).cast_mut().cast();
+    }
+    if let Some(v) = cfstring_to_rust(value.cast()) {
+        if !v.is_empty() {
+            return value;
+        }
+    }
+    key
+}
+
 fn register_nsbundle() {
     register_native_class(
         "NSBundle",
@@ -1724,6 +1979,14 @@ fn register_nsbundle() {
             (
                 "pathForResource:ofType:",
                 nsbundle_path_for_resource_of_type as *const () as usize,
+            ),
+            (
+                "imageForResource:",
+                nsbundle_image_for_resource as *const () as usize,
+            ),
+            (
+                "localizedStringForKey:value:table:",
+                nsbundle_localized_string as *const () as usize,
             ),
             ("bundleURL", nsbundle_bundle_url as *const () as usize),
             (
@@ -1755,6 +2018,13 @@ fn register_nsbundle() {
 
 extern "C" fn nsprocessinfo_process_info(cls: Id, _cmd: Sel) -> Id {
     unloved_objc::objc_alloc_instance(cls.cast())
+}
+
+extern "C" fn nsprocessinfo_system_uptime(_this: Id, _cmd: Sel) -> f64 {
+    std::fs::read_to_string("/proc/uptime")
+        .ok()
+        .and_then(|s| s.split_whitespace().next()?.parse::<f64>().ok())
+        .unwrap_or(0.0)
 }
 
 extern "C" fn nsprocessinfo_proc_count(_this: Id, _cmd: Sel) -> usize {
@@ -1828,6 +2098,10 @@ fn register_nsprocessinfo() {
             (
                 "activeProcessorCount",
                 nsprocessinfo_proc_count as *const () as usize,
+            ),
+            (
+                "systemUptime",
+                nsprocessinfo_system_uptime as *const () as usize,
             ),
             (
                 "operatingSystemVersion",
@@ -2158,7 +2432,14 @@ extern "C" fn nsfm_create_directory_at_url(
             cfstring_to_rust(path.cast()).unwrap_or_default()
         );
     }
-    nsfm_create_directory_at_path(ptr::null_mut(), ptr::null(), path, intermediate, attributes, error)
+    nsfm_create_directory_at_path(
+        ptr::null_mut(),
+        ptr::null(),
+        path,
+        intermediate,
+        attributes,
+        error,
+    )
 }
 
 extern "C" fn nsautoreleasepool_init(this: Id, _cmd: Sel) -> Id {

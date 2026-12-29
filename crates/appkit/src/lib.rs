@@ -13,6 +13,7 @@ pub mod hosting;
 pub mod nib_loader;
 pub mod pasteboard;
 pub mod quartzcore;
+pub mod view_renderer;
 
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int};
@@ -177,8 +178,12 @@ extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
             unsafe { std::mem::transmute(unloved_objc_msgSend as *const () as usize) };
         let will_sel = sel_register_name(c"applicationWillFinishLaunching:".as_ptr());
         let did_sel = sel_register_name(c"applicationDidFinishLaunching:".as_ptr());
-        send1(delegate_ptr, will_sel, this);
-        send1(delegate_ptr, did_sel, this);
+        if unloved_objc::objc_lookup_imp_quiet(delegate_ptr, will_sel) != 0 {
+            send1(delegate_ptr, will_sel, this);
+        }
+        if unloved_objc::objc_lookup_imp_quiet(delegate_ptr, did_sel) != 0 {
+            send1(delegate_ptr, did_sel, this);
+        }
     }
 
     let (win_id, spec, content_view, auto_close) = {
@@ -201,11 +206,21 @@ extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
                 } else {
                     w.title.clone()
                 };
+                let w_val = if w.frame.size.width <= 1.0 {
+                    900.0
+                } else {
+                    w.frame.size.width.max(100.0)
+                };
+                let h_val = if w.frame.size.height <= 1.0 {
+                    600.0
+                } else {
+                    w.frame.size.height.max(100.0)
+                };
                 (
                     WindowSpec {
                         title,
-                        width: (w.frame.size.width.max(100.0)) as u32,
-                        height: (w.frame.size.height.max(100.0)) as u32,
+                        width: w_val as u32,
+                        height: h_val as u32,
                         resizable: true,
                     },
                     w.content_view,
@@ -263,17 +278,47 @@ extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
     ));
     let win_width_render = std::sync::Arc::clone(&win_width_shared);
 
+    let initial_title = spec.title.clone();
     let on_render: unloved_window::InteractiveRenderCallback = Box::new(
         move |fb, force_present| {
             let fb_w = fb.width() as f64;
             let fb_h = fb.height() as f64;
             win_width_render.store(fb_w.to_bits(), std::sync::atomic::Ordering::Relaxed);
             win_height_render.store(fb_h.to_bits(), std::sync::atomic::Ordering::Relaxed);
+            let (active_win, active_content, active_title, cur_delegate) = state()
+                .lock()
+                .ok()
+                .map(|st| {
+                    let vis = st
+                        .windows
+                        .iter()
+                        .rev()
+                        .find(|id| st.window_data.get(id).is_some_and(|w| w.visible))
+                        .copied()
+                        .unwrap_or(0);
+                    let cv = if vis != 0 {
+                        st.window_data
+                            .get(&vis)
+                            .map(|w| w.content_view)
+                            .unwrap_or(0)
+                    } else {
+                        0
+                    };
+                    let title = st.bundle_title.clone().unwrap_or_else(|| {
+                        initial_title
+                            .strip_suffix(" Setup")
+                            .unwrap_or(&initial_title)
+                            .to_string()
+                    });
+                    (vis, cv, title, st.delegate)
+                })
+                .unwrap_or((0, 0, initial_title.clone(), 0));
+            let active_win_id = if active_win != 0 { active_win } else { win_id };
             // Keep the guest window and root content view frame synchronized with the
             // actual Linux surface size so AppKit hit-testing and Y-flipping match pixels.
-            if force_present && content_view != 0 {
+            if active_content != 0 {
                 let needs_resize = state().lock().ok().is_none_or(|st| {
-                    st.view_data.get(&content_view).is_none_or(|v| {
+                    st.view_data.get(&active_content).is_none_or(|v| {
                         (v.frame.size.width - fb_w).abs() > 0.5
                             || (v.frame.size.height - fb_h).abs() > 0.5
                     })
@@ -281,10 +326,10 @@ extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
                 if needs_resize {
                     info!(
                         "Syncing root content_view {:#x} frame to {}x{}",
-                        content_view, fb_w, fb_h
+                        active_content, fb_w, fb_h
                     );
                     if let Ok(mut st) = state().lock() {
-                        if let Some(w) = st.window_data.get_mut(&win_id) {
+                        if let Some(w) = st.window_data.get_mut(&active_win_id) {
                             w.frame.size = CGSize {
                                 width: fb_w,
                                 height: fb_h,
@@ -292,7 +337,7 @@ extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
                         }
                     }
                     propagate_view_frame(
-                        content_view,
+                        active_content,
                         CGRect {
                             origin: CGPoint { x: 0.0, y: 0.0 },
                             size: CGSize {
@@ -325,9 +370,12 @@ extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
             }
             let host_adapter = hosting::get_hosting_view_adapter(content_view);
             let host_dirty = host_adapter.as_ref().is_some_and(|a| a.needs_redraw());
+            let appkit_dirty =
+                host_adapter.is_none() && last_frame.is_none() && view_renderer::take_dirty();
             // Only copy the framebuffer and run drawRect: when a new frame arrived,
-            // a hosting view requested a repaint, or the host surface resized.
-            if !got_new_metal && !force_present && !host_dirty {
+            // a hosting view requested a repaint, native AppKit controls changed,
+            // or the host surface resized.
+            if !got_new_metal && !force_present && !host_dirty && !appkit_dirty {
                 return false;
             }
             if let Some(ref frame) = last_frame {
@@ -367,9 +415,10 @@ extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
                                 .into_owned()
                         };
                         info!(
-                            "  view {id:#x} {name} frame=({:.0},{:.0},{:.0},{:.0}) subs={:?} layer={:#x} wants_layer={}",
+                            "  view {id:#x} {name} frame=({:.0},{:.0},{:.0},{:.0}) subs={:?} layer={:#x} wants_layer={} {}",
                             v.frame.origin.x, v.frame.origin.y, v.frame.size.width,
-                            v.frame.size.height, v.subviews, v.layer, v.wants_layer
+                            v.frame.size.height, v.subviews, v.layer, v.wants_layer,
+                            view_renderer::describe_props(id)
                         );
                     }
                     for (&id, w) in st.window_data.iter() {
@@ -382,6 +431,33 @@ extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
             }
             if let Some(ref adapter) = host_adapter {
                 adapter.paint(fb);
+            } else if last_frame.is_none() {
+                view_renderer::paint_view_tree(
+                    active_content,
+                    &active_title,
+                    cur_delegate,
+                    fb,
+                    &|id| {
+                        state().lock().ok().and_then(|st| {
+                            st.view_data.get(&id).map(|v| (v.frame, v.subviews.clone()))
+                        })
+                    },
+                );
+                if active_content != 0 {
+                    let mut cg_ctx = CGContext::from_borrowed_framebuffer(fb);
+                    set_current_cg_context(&raw mut cg_ctx);
+                    let rect = CGRect {
+                        origin: CGPoint { x: 0.0, y: 0.0 },
+                        size: CGSize {
+                            width: fb.width() as f64,
+                            height: fb.height() as f64,
+                        },
+                    };
+                    tracing::debug!("calling guest drawRect:");
+                    draw_fn(active_content as Id, draw_sel, rect);
+                    tracing::debug!("guest drawRect: returned");
+                    set_current_cg_context(ptr::null_mut());
+                }
             } else if content_view != 0 {
                 let mut cg_ctx = CGContext::from_borrowed_framebuffer(fb);
                 set_current_cg_context(&raw mut cg_ctx);
@@ -527,6 +603,9 @@ extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
             InputEvent::CursorMoved { x, y } => {
                 cursor_x = x;
                 cursor_y = (win_h - y).max(0.0);
+                if let Some(adapter) = hosting::get_hosting_view_adapter(content_view) {
+                    let _ = adapter.on_pointer_move(x, y);
+                }
                 quartzcore::set_mouse_location(cursor_x, cursor_y);
                 let loc = CGPoint {
                     x: cursor_x,
@@ -652,9 +731,11 @@ extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
                 click_count,
             } => {
                 if pressed && button == MouseButtonKind::Left {
+                    let top_y = (win_h - cursor_y).max(0.0);
                     if let Some(adapter) = hosting::get_hosting_view_adapter(content_view) {
-                        let top_y = (win_h - cursor_y).max(0.0);
                         let _ = adapter.on_click(cursor_x, top_y);
+                    } else {
+                        let _ = view_renderer::handle_click(cursor_x, top_y);
                     }
                 }
                 let loc = CGPoint {
@@ -912,6 +993,7 @@ fn register_nsapplication() {
                 "setActivationPolicy:",
                 nsapp_set_activation_policy as *const () as usize,
             ),
+            ("activationPolicy", nswindow_false as *const () as usize),
             (
                 "activateIgnoringOtherApps:",
                 nsapp_activate as *const () as usize,
@@ -1244,10 +1326,14 @@ extern "C" fn nswindow_content_view(this: Id, _cmd: Sel) -> Id {
 
 extern "C" fn nswindow_make_key_and_order_front(this: Id, _cmd: Sel, _sender: Id) {
     if let Ok(mut st) = state().lock() {
-        if let Some(w) = st.window_data.get_mut(&(this as usize)) {
+        let id = this as usize;
+        if let Some(w) = st.window_data.get_mut(&id) {
             w.visible = true;
         }
+        st.windows.retain(|&w| w != id);
+        st.windows.push(id);
     }
+    view_renderer::mark_dirty();
 }
 
 extern "C" fn nswindow_order_front_regardless(this: Id, _cmd: Sel) {
@@ -1277,6 +1363,23 @@ extern "C" fn nswindow_order_front_regardless(this: Id, _cmd: Sel) {
 }
 
 extern "C" fn nswindow_center(_this: Id, _cmd: Sel) {}
+
+extern "C" fn nswindow_close(this: Id, _cmd: Sel) {
+    if let Ok(mut st) = state().lock() {
+        if let Some(w) = st.window_data.get_mut(&(this as usize)) {
+            w.visible = false;
+        }
+    }
+    view_renderer::mark_dirty();
+}
+
+extern "C" fn nswindow_set_frame_origin(this: Id, _cmd: Sel, origin: CGPoint) {
+    if let Ok(mut st) = state().lock() {
+        if let Some(w) = st.window_data.get_mut(&(this as usize)) {
+            w.frame.origin = origin;
+        }
+    }
+}
 
 extern "C" fn nswindow_frame(this: Id, _cmd: Sel) -> CGRect {
     state()
@@ -1521,6 +1624,28 @@ fn register_nswindow() {
             ("isVisible", nswindow_true as *const () as usize),
             ("setIsVisible:", nswindow_noop_bool as *const () as usize),
             ("setLevel:", nswindow_noop_id as *const () as usize),
+            ("setToolbar:", nswindow_noop_id as *const () as usize),
+            (
+                "setBackgroundColor:",
+                nswindow_noop_id as *const () as usize,
+            ),
+            ("setRestorable:", nswindow_noop_bool as *const () as usize),
+            (
+                "setAnimationBehavior:",
+                nswindow_noop_id as *const () as usize,
+            ),
+            (
+                "setTitlebarAppearsTransparent:",
+                nswindow_noop_bool as *const () as usize,
+            ),
+            (
+                "setReleasedWhenClosed:",
+                nswindow_noop_bool as *const () as usize,
+            ),
+            (
+                "setFrameOrigin:",
+                nswindow_set_frame_origin as *const () as usize,
+            ),
             ("setMinSize:", nswindow_noop_size as *const () as usize),
             ("setMaxSize:", nswindow_noop_size as *const () as usize),
             (
@@ -1536,6 +1661,7 @@ fn register_nswindow() {
                 nswindow_noop_id as *const () as usize,
             ),
             ("center", nswindow_center as *const () as usize),
+            ("close", nswindow_close as *const () as usize),
             ("frame", nswindow_frame as *const () as usize),
             ("screen", nswindow_screen as *const () as usize),
             (
@@ -1729,8 +1855,16 @@ extern "C" fn nsview_identifier(this: Id, _cmd: Sel) -> Id {
     state()
         .lock()
         .ok()
-        .and_then(|st| st.view_data.get(&(this as usize)).and_then(|v| v.identifier.clone()))
-        .map(|s| unloved_corefoundation::cfstring_from_str(&s).cast_mut().cast())
+        .and_then(|st| {
+            st.view_data
+                .get(&(this as usize))
+                .and_then(|v| v.identifier.clone())
+        })
+        .map(|s| {
+            unloved_corefoundation::cfstring_from_str(&s)
+                .cast_mut()
+                .cast()
+        })
         .unwrap_or(ptr::null_mut())
 }
 
@@ -1755,6 +1889,7 @@ extern "C" fn nsview_wants_layer(this: Id, _cmd: Sel) -> bool {
 extern "C" fn nsview_set_layer(this: Id, _cmd: Sel, layer: Id) {
     if !layer.is_null() {
         let _ = unloved_objc::objc_retain(layer);
+        view_renderer::bind_layer_to_view(layer as usize, this as usize);
     }
     let size = if let Ok(mut st) = state().lock() {
         let entry = st
@@ -2035,6 +2170,125 @@ extern "C" fn nsview_noop_ret_nil(_this: Id, _cmd: Sel) -> Id {
     ptr::null_mut()
 }
 
+extern "C" fn nsview_set_alpha_value(_this: Id, _cmd: Sel, _alpha: f64) {}
+
+pub(crate) fn lookup_color_rgba(color_id: usize) -> Option<(u8, u8, u8, u8)> {
+    state().lock().ok().and_then(|st| {
+        st.color_data.get(&color_id).map(|c| {
+            (
+                (c.r.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (c.g.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (c.b.clamp(0.0, 1.0) * 255.0).round() as u8,
+                (c.a.clamp(0.0, 1.0) * 255.0).round() as u8,
+            )
+        })
+    })
+}
+
+pub(crate) fn register_subview_link(parent_id: usize, subview_id: usize) {
+    if parent_id == 0 || subview_id == 0 {
+        return;
+    }
+    if let Ok(mut st) = state().lock() {
+        let p = st
+            .view_data
+            .entry(parent_id)
+            .or_insert_with(|| default_view_state(unloved_coregraphics::CG_RECT_ZERO));
+        if !p.subviews.contains(&subview_id) {
+            p.subviews.push(subview_id);
+        }
+        let s = st
+            .view_data
+            .entry(subview_id)
+            .or_insert_with(|| default_view_state(unloved_coregraphics::CG_RECT_ZERO));
+        s.superview = parent_id;
+    }
+    view_renderer::mark_dirty();
+}
+
+pub(crate) fn set_single_subview(parent_id: usize, child_id: usize) {
+    if parent_id == 0 {
+        return;
+    }
+    if let Ok(mut st) = state().lock() {
+        let old = st
+            .view_data
+            .get(&parent_id)
+            .map(|v| v.subviews.clone())
+            .unwrap_or_default();
+        for o in old {
+            if o != child_id {
+                if let Some(ov) = st.view_data.get_mut(&o) {
+                    if ov.superview == parent_id {
+                        ov.superview = 0;
+                    }
+                }
+            }
+        }
+        let p = st
+            .view_data
+            .entry(parent_id)
+            .or_insert_with(|| default_view_state(unloved_coregraphics::CG_RECT_ZERO));
+        p.subviews.clear();
+        if child_id != 0 {
+            p.subviews.push(child_id);
+            let s = st
+                .view_data
+                .entry(child_id)
+                .or_insert_with(|| default_view_state(unloved_coregraphics::CG_RECT_ZERO));
+            s.superview = parent_id;
+        }
+    }
+    view_renderer::mark_dirty();
+}
+
+extern "C" fn nsview_set_hidden(this: Id, _cmd: Sel, hidden: bool) {
+    view_renderer::update_props(this as usize, |p| p.hidden = hidden);
+}
+
+extern "C" fn nsview_is_hidden(this: Id, _cmd: Sel) -> bool {
+    view_renderer::get_props(this as usize).hidden
+}
+
+extern "C" fn nsview_remove_from_superview(this: Id, _cmd: Sel) {
+    let view_id = this as usize;
+    if view_id == 0 {
+        return;
+    }
+    let parent_id = if let Ok(mut st) = state().lock() {
+        let parent = st
+            .view_data
+            .get_mut(&view_id)
+            .map(|v| {
+                let p = v.superview;
+                v.superview = 0;
+                p
+            })
+            .unwrap_or(0);
+        if parent != 0 {
+            if let Some(pv) = st.view_data.get_mut(&parent) {
+                pv.subviews.retain(|&id| id != view_id);
+            }
+        }
+        parent
+    } else {
+        0
+    };
+    if parent_id != 0 {
+        view_renderer::update_props(parent_id, |p| {
+            p.arranged_subviews.retain(|&id| id != view_id);
+            for row in &mut p.grid_rows {
+                row.retain(|&id| id != view_id);
+            }
+        });
+    }
+    view_renderer::mark_dirty();
+}
+
+extern "C" fn nsview_add_subview_pos(this: Id, cmd: Sel, subview: Id, _place: isize, _rel: Id) {
+    nsview_add_subview(this, cmd, subview);
+}
+
 fn register_nsview() {
     register_native_class(
         "NSView",
@@ -2090,6 +2344,33 @@ fn register_nsview() {
             ),
             ("identifier", nsview_identifier as *const () as usize),
             ("addSubview:", nsview_add_subview as *const () as usize),
+            (
+                "addSubview:positioned:relativeTo:",
+                nsview_add_subview_pos as *const () as usize,
+            ),
+            ("setToolTip:", nswindow_noop_id as *const () as usize),
+            (
+                "effectiveAppearance",
+                nswindow_content_view as *const () as usize,
+            ),
+            (
+                "removeFromSuperview",
+                nsview_remove_from_superview as *const () as usize,
+            ),
+            ("setHidden:", nsview_set_hidden as *const () as usize),
+            ("isHidden", nsview_is_hidden as *const () as usize),
+            (
+                "addGestureRecognizer:",
+                nsview_set_needs_display as *const () as usize,
+            ),
+            (
+                "setAlphaValue:",
+                nsview_set_alpha_value as *const () as usize,
+            ),
+            (
+                "setContentHuggingPriority:forOrientation:",
+                nsview_set_needs_display as *const () as usize,
+            ),
             ("drawRect:", nsview_draw_rect as *const () as usize),
             (
                 "setNeedsDisplay:",
@@ -2142,6 +2423,8 @@ fn register_nsview() {
             ("bottomAnchor", nsview_noop_ret_nil as *const () as usize),
             ("leadingAnchor", nsview_noop_ret_nil as *const () as usize),
             ("trailingAnchor", nsview_noop_ret_nil as *const () as usize),
+            ("leftAnchor", nsview_noop_ret_nil as *const () as usize),
+            ("rightAnchor", nsview_noop_ret_nil as *const () as usize),
             ("centerXAnchor", nsview_noop_ret_nil as *const () as usize),
             ("centerYAnchor", nsview_noop_ret_nil as *const () as usize),
             (
@@ -2236,17 +2519,11 @@ extern "C" fn nscolor_set_fill(this: Id, _cmd: Sel) {
 }
 
 extern "C" fn nscolor_cgcolor(this: Id, _cmd: Sel) -> *mut std::ffi::c_void {
-    let (r, g, b, a) = state()
-        .lock()
-        .ok()
-        .and_then(|st| {
-            st.color_data
-                .get(&(this as usize))
-                .map(|c| (c.r, c.g, c.b, c.a))
-        })
-        .unwrap_or((1.0, 1.0, 1.0, 1.0));
-    let _ = (r, g, b, a);
-    ptr::null_mut()
+    if this.is_null() {
+        ptr::null_mut()
+    } else {
+        this.cast()
+    }
 }
 
 extern "C" fn nscolor_control_accent(cls: Id, _cmd: Sel) -> Id {
@@ -2325,6 +2602,10 @@ extern "C" fn nscolorspace_srgb(cls: Id, _cmd: Sel) -> Id {
     *SRGB.get_or_init(|| objc_alloc_instance(cls.cast()) as usize) as Id
 }
 
+extern "C" fn nscolor_white_alpha(cls: Id, cmd: Sel, w: f64, a: f64) -> Id {
+    nscolor_rgba(cls, cmd, w, w, w, a)
+}
+
 fn register_nscolor() {
     register_native_class(
         "NSColorSpace",
@@ -2391,6 +2672,18 @@ fn register_nscolor() {
                 nscolor_rgba as *const () as usize,
             ),
             (
+                "colorWithWhite:alpha:",
+                nscolor_white_alpha as *const () as usize,
+            ),
+            (
+                "colorWithCalibratedWhite:alpha:",
+                nscolor_white_alpha as *const () as usize,
+            ),
+            (
+                "colorWithDeviceWhite:alpha:",
+                nscolor_white_alpha as *const () as usize,
+            ),
+            (
                 "colorWithCalibratedRed:green:blue:alpha:",
                 nscolor_rgba as *const () as usize,
             ),
@@ -2405,12 +2698,29 @@ fn register_nscolor() {
                 nscolor_control_accent as *const () as usize,
             ),
             (
+                "selectedContentBackgroundColor",
+                nscolor_control_accent as *const () as usize,
+            ),
+            (
                 "systemBlueColor",
                 nscolor_control_accent as *const () as usize,
             ),
             ("labelColor", nscolor_black as *const () as usize),
             ("secondaryLabelColor", nscolor_black as *const () as usize),
-            ("quaternaryLabelColor", nscolor_light_gray as *const () as usize),
+            (
+                "quaternaryLabelColor",
+                nscolor_light_gray as *const () as usize,
+            ),
+            (
+                "tertiaryLabelColor",
+                nscolor_light_gray as *const () as usize,
+            ),
+            ("separatorColor", nscolor_light_gray as *const () as usize),
+            ("gridColor", nscolor_light_gray as *const () as usize),
+            (
+                "placeholderTextColor",
+                nscolor_light_gray as *const () as usize,
+            ),
             ("textColor", nscolor_black as *const () as usize),
             (
                 "windowBackgroundColor",
@@ -2446,12 +2756,22 @@ extern "C" fn nsbezier_fill_rect(_cls: Id, _cmd: Sel, rect: CGRect) {
     }
 }
 
+extern "C" fn nsbezier_noop_point(_this: Id, _cmd: Sel, _pt: CGPoint) {}
+extern "C" fn nsbezier_noop_f64(_this: Id, _cmd: Sel, _v: f64) {}
+extern "C" fn nsbezier_noop(_this: Id, _cmd: Sel) {}
+
 fn register_nsbezierpath() {
     register_native_class(
         "NSBezierPath",
         Some("NSObject"),
         std::mem::size_of::<ObjcObject>(),
-        &[],
+        &[
+            ("moveToPoint:", nsbezier_noop_point as *const () as usize),
+            ("lineToPoint:", nsbezier_noop_point as *const () as usize),
+            ("setLineWidth:", nsbezier_noop_f64 as *const () as usize),
+            ("stroke", nsbezier_noop as *const () as usize),
+            ("fill", nsbezier_noop as *const () as usize),
+        ],
         &[("fillRect:", nsbezier_fill_rect as *const () as usize)],
     );
 }

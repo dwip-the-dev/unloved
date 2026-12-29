@@ -13,7 +13,8 @@ use unloved_objc::{objc_get_class, Id};
 use crate::abi::{
     intern_descriptor, intern_witness_table, swift_alloc_object, swift_retain, FullTypeMetadata,
     MetadataResponse, METADATA_KIND_ENUM, METADATA_KIND_STRUCT, VWT_BI16, VWT_BI32, VWT_BI64,
-    VWT_BI8, VWT_BOOL, VWT_BRIDGE_OBJECT, VWT_PAIR64, VWT_VOID,
+    VWT_BI8, VWT_BOOL, VWT_BRIDGE_OBJECT, VWT_EXISTENTIAL_40, VWT_NATIVE_OBJECT, VWT_PAIR64,
+    VWT_VOID,
 };
 
 /// Weak/strong anchor pointed to by `__swift_FORCE_LOAD_$_swift*` symbols.
@@ -87,6 +88,8 @@ def_struct_metadata!(MD_UUID, VWT_PAIR64, METADATA_KIND_STRUCT);
 def_struct_metadata!(MD_ARRAY, VWT_BRIDGE_OBJECT, METADATA_KIND_STRUCT);
 def_struct_metadata!(MD_DICTIONARY, VWT_BRIDGE_OBJECT, METADATA_KIND_STRUCT);
 def_struct_metadata!(MD_SET, VWT_BRIDGE_OBJECT, METADATA_KIND_STRUCT);
+def_struct_metadata!(MD_ANY_HASHABLE, VWT_EXISTENTIAL_40, METADATA_KIND_STRUCT);
+def_struct_metadata!(MD_NOTIFICATION, VWT_NATIVE_OBJECT, METADATA_KIND_STRUCT);
 
 // Generic metadata accessors (`_$s...Ma`) returning `MetadataResponse { value, state: 0 }`.
 macro_rules! def_ma {
@@ -107,6 +110,8 @@ def_ma!(ma_url, MD_URL);
 def_ma!(ma_data, MD_DATA);
 def_ma!(ma_date, MD_DATE);
 def_ma!(ma_uuid, MD_UUID);
+def_ma!(ma_any_hashable, MD_ANY_HASHABLE);
+def_ma!(ma_notification, MD_NOTIFICATION);
 
 // Fallback metadata accessor for framework types without a dedicated overlay.
 // Returns a valid metadata record (complete with value witness table) so the
@@ -405,7 +410,8 @@ pub extern "C" fn swift_url_file_url_with_path(count_and_flags: u64, obj: u64) -
 
 pub extern "C" fn swift_url_bridge_to_objc(url_obj: Id) -> Id {
     if std::env::var_os("UNLOVED_TRACE_STRINGS").is_some() {
-        let p = unloved_corefoundation::cf_url_copy_file_system_path(url_obj.cast_const().cast(), 0);
+        let p =
+            unloved_corefoundation::cf_url_copy_file_system_path(url_obj.cast_const().cast(), 0);
         let ps = unloved_corefoundation::cfstring_to_rust(p);
         eprintln!("[URL_BRIDGE_OBJC] url_obj={url_obj:p} path={ps:?}");
     }
@@ -785,6 +791,8 @@ pub fn resolve_overlay_symbol(normalized: &str) -> Option<usize> {
         "$s10Foundation4DataVN" => MD_DATA.metadata_ptr() as usize,
         "$s10Foundation4DateVN" => MD_DATE.metadata_ptr() as usize,
         "$s10Foundation4UUIDVN" => MD_UUID.metadata_ptr() as usize,
+        "$ss11AnyHashableVN" => MD_ANY_HASHABLE.metadata_ptr() as usize,
+        "$s10Foundation12NotificationVN" => MD_NOTIFICATION.metadata_ptr() as usize,
         // `_$sypN` is referenced as full metadata (address-point - 8); callers add 8 to reach `kind`.
         "$sypN" => (&raw const crate::abi::MD_FALLBACK_ANY) as usize,
 
@@ -801,6 +809,8 @@ pub fn resolve_overlay_symbol(normalized: &str) -> Option<usize> {
         }
         "$s10Foundation4DateVMa" => ma_date as *const () as usize,
         "$s10Foundation4UUIDVMa" => ma_uuid as *const () as usize,
+        "$ss11AnyHashableVMa" => ma_any_hashable as *const () as usize,
+        "$s10Foundation12NotificationVMa" => ma_notification as *const () as usize,
 
         // Nominal type descriptors (`Mn`)
         "$s12CoreGraphics7CGFloatVMn"

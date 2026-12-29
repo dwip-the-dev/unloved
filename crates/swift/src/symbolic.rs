@@ -30,8 +30,9 @@ pub(crate) fn wrap_optional_metadata(inner_md: usize) -> usize {
     {
         return cached;
     }
-    let (sz, align_mask, flags, extra) = unsafe { metadata_vwt(inner_md as *const c_void) }
-        .map_or((8usize, 7usize, 7u32, 0u32), |v| {
+    let (sz, align_mask, flags, extra) = unsafe { metadata_vwt(inner_md as *const c_void) }.map_or(
+        (8usize, 7usize, 7u32, 0u32),
+        |v| {
             let a = (v.flags & VWF_ALIGNMENT_MASK) as usize;
             let safe_a = if a <= 63 && (a + 1).is_power_of_two() {
                 a
@@ -39,7 +40,8 @@ pub(crate) fn wrap_optional_metadata(inner_md: usize) -> usize {
                 7
             };
             (v.size.min(4096), safe_a, v.flags, v.extra_inhabitant_count)
-        });
+        },
+    );
     let (opt_sz, opt_extra) = if extra >= 1 {
         (sz, extra - 1)
     } else {

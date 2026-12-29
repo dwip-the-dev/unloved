@@ -346,10 +346,7 @@ unsafe extern "C" fn pod_store_enum_tag_sp(
     empty_cases: u32,
     md: *const c_void,
 ) {
-    if empty_cases == 0
-        || enum_ptr.is_null()
-        || (enum_ptr as usize) >= 0x0000_8000_0000_0000
-    {
+    if empty_cases == 0 || enum_ptr.is_null() || (enum_ptr as usize) >= 0x0000_8000_0000_0000 {
         return;
     }
     let (size, extra) =
@@ -812,7 +809,11 @@ pub fn swift_allocation_size(ptr: *const c_void) -> Option<usize> {
         return None;
     }
     let key = ptr as usize;
-    if let Some(size) = state_allocated_heap_objects().lock().ok().and_then(|m| m.get(&key).copied()) {
+    if let Some(size) = state_allocated_heap_objects()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&key).copied())
+    {
         return Some(size);
     }
     state_allocated_slow_ptrs()
@@ -1670,6 +1671,14 @@ pub extern "C" fn swift_init_class_metadata2(
             state: 0,
         };
     }
+    // Ensure Swift class metadata has a valid ValueWitnessTable* at `self_md - 8`
+    // (macOS fills this for dynamic classes during class initialization).
+    unsafe {
+        let vwt_slot = self_md.cast::<*const ValueWitnessTable>().sub(1);
+        if (*vwt_slot).is_null() {
+            *vwt_slot = &raw const VWT_NATIVE_OBJECT;
+        }
+    }
     if !field_offsets.is_null() {
         class_field_vectors()
             .lock()
@@ -1802,7 +1811,7 @@ fn build_swift_any_array_from_cf(items: &[usize]) -> *mut c_void {
     storage
 }
 
-fn swift_type_descriptor_name(target_type: *const c_void) -> Option<&'static str> {
+pub(crate) fn swift_type_descriptor_name(target_type: *const c_void) -> Option<&'static str> {
     let addr = target_type as usize;
     if !(0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&addr) || (addr & 7) != 0 {
         return None;

@@ -444,17 +444,11 @@ fn notification_name_key(name: Id) -> Option<NotificationNameKey> {
     if name.is_null() {
         None
     } else {
-        Some((
-            cfstring_to_rust(name.cast()),
-            name as usize,
-        ))
+        Some((cfstring_to_rust(name.cast()), name as usize))
     }
 }
 
-fn notification_names_equal(
-    a: &NotificationNameKey,
-    b: &NotificationNameKey,
-) -> bool {
+fn notification_names_equal(a: &NotificationNameKey, b: &NotificationNameKey) -> bool {
     match (&a.0, &b.0) {
         (Some(a), Some(b)) => a == b,
         _ => a.1 == b.1,
@@ -693,21 +687,12 @@ fn post_notification_impl(name: Id, object: Id, user_info: Id) {
         if obs.block != 0 {
             invoke_notification_block(obs.block, notification);
         } else {
-            send_notification_to_observer(
-                obs.observer as Id,
-                obs.selector as Sel,
-                notification,
-            );
+            send_notification_to_observer(obs.observer as Id, obs.selector as Sel, notification);
         }
     }
 }
 
-extern "C" fn ns_notif_post_name_object(
-    _this: Id,
-    _cmd: Sel,
-    name: Id,
-    object: Id,
-) {
+extern "C" fn ns_notif_post_name_object(_this: Id, _cmd: Sel, name: Id, object: Id) {
     post_notification_impl(name, object, ptr::null_mut());
 }
 
@@ -733,7 +718,11 @@ extern "C" fn ns_notification_object(this: Id, _cmd: Sel) -> Id {
     notification_state()
         .lock()
         .ok()
-        .and_then(|s| s.notifications.get(&(this as usize)).map(|n| n.object as Id))
+        .and_then(|s| {
+            s.notifications
+                .get(&(this as usize))
+                .map(|n| n.object as Id)
+        })
         .unwrap_or(ptr::null_mut())
 }
 
@@ -741,7 +730,11 @@ extern "C" fn ns_notification_user_info(this: Id, _cmd: Sel) -> Id {
     notification_state()
         .lock()
         .ok()
-        .and_then(|s| s.notifications.get(&(this as usize)).map(|n| n.user_info as Id))
+        .and_then(|s| {
+            s.notifications
+                .get(&(this as usize))
+                .map(|n| n.user_info as Id)
+        })
         .unwrap_or(ptr::null_mut())
 }
 
@@ -821,12 +814,7 @@ extern "C" fn ns_user_defaults_set_object(_this: Id, _cmd: Sel, val: Id, key: Id
     }
 }
 
-extern "C" fn ns_user_defaults_set_bool_for_key(
-    this: Id,
-    cmd: Sel,
-    val: bool,
-    key: Id,
-) {
+extern "C" fn ns_user_defaults_set_bool_for_key(this: Id, cmd: Sel, val: bool, key: Id) {
     let obj = unloved_corefoundation::bool_singleton(val);
     ns_user_defaults_set_object(this, cmd, obj.cast_mut().cast(), key);
 }
@@ -1728,7 +1716,10 @@ pub fn register_extended_foundation_classes() {
                 "postNotificationName:object:userInfo:",
                 ns_notif_post_name_object_user_info as *const () as usize,
             ),
-            ("removeObserver:", ns_notif_remove_observer as *const () as usize),
+            (
+                "removeObserver:",
+                ns_notif_remove_observer as *const () as usize,
+            ),
             (
                 "removeObserver:name:object:",
                 ns_notif_remove_observer_name_object as *const () as usize,
@@ -1839,12 +1830,132 @@ pub fn register_extended_foundation_classes() {
             ns_shared_user_defaults as *const () as usize,
         )],
     );
+    extern "C" fn ns_init_with_mach(this: Id, _cmd: Sel, _name: Id, _opts: usize) -> Id {
+        this
+    }
+    extern "C" fn ns_ret_false(_this: Id, _cmd: Sel, _p: usize, _err: *mut Id) -> bool {
+        false
+    }
     register_native_class(
         "NSOperationQueue",
         Some("NSObject"),
         obj_sz,
-        &[("addOperationWithBlock:", ns_noop_void as *const () as usize)],
+        &[
+            ("addOperationWithBlock:", ns_noop_void as *const () as usize),
+            (
+                "setMaxConcurrentOperationCount:",
+                ns_noop_void as *const () as usize,
+            ),
+            ("setUnderlyingQueue:", ns_noop_void as *const () as usize),
+        ],
         &[("mainQueue", ns_main_queue as *const () as usize)],
+    );
+    register_native_class(
+        "NSURLSessionConfiguration",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            ("description", ns_noop_id as *const () as usize),
+            (
+                "setTimeoutIntervalForRequest:",
+                ns_noop_void as *const () as usize,
+            ),
+        ],
+        &[(
+            "defaultSessionConfiguration",
+            nsuuid_singleton as *const () as usize,
+        )],
+    );
+    register_native_class(
+        "NSURLSession",
+        Some("NSObject"),
+        obj_sz,
+        &[("invalidateAndCancel", ns_noop_void as *const () as usize)],
+        &[
+            (
+                "sessionWithConfiguration:",
+                nsuuid_singleton as *const () as usize,
+            ),
+            (
+                "sessionWithConfiguration:delegate:delegateQueue:",
+                nsuuid_singleton as *const () as usize,
+            ),
+        ],
+    );
+    register_native_class(
+        "NSXPCInterface",
+        Some("NSObject"),
+        obj_sz,
+        &[("description", ns_noop_id as *const () as usize)],
+        &[(
+            "interfaceWithProtocol:",
+            nsuuid_singleton as *const () as usize,
+        )],
+    );
+    register_native_class(
+        "NSXPCConnection",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            (
+                "initWithMachServiceName:options:",
+                ns_init_with_mach as *const () as usize,
+            ),
+            (
+                "setRemoteObjectInterface:",
+                ns_noop_void as *const () as usize,
+            ),
+            ("setExportedObject:", ns_noop_void as *const () as usize),
+            (
+                "setInvalidationHandler:",
+                ns_noop_void as *const () as usize,
+            ),
+            (
+                "remoteObjectProxyWithErrorHandler:",
+                ns_noop_id as *const () as usize,
+            ),
+            ("resume", ns_noop_void as *const () as usize),
+            ("invalidate", ns_noop_void as *const () as usize),
+        ],
+        &[],
+    );
+    register_native_class(
+        "NSDateComponentsFormatter",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            ("setMaximumUnitCount:", ns_noop_void as *const () as usize),
+            ("setUnitsStyle:", ns_noop_void as *const () as usize),
+            ("setAllowedUnits:", ns_noop_void as *const () as usize),
+            ("stringFromDate:toDate:", ns_noop_id as *const () as usize),
+        ],
+        &[],
+    );
+    register_native_class(
+        "NSUnitTemperature",
+        Some("NSObject"),
+        obj_sz,
+        &[("description", ns_noop_id as *const () as usize)],
+        &[
+            ("celsius", nsuuid_singleton as *const () as usize),
+            ("fahrenheit", nsuuid_singleton as *const () as usize),
+        ],
+    );
+    register_native_class(
+        "LAContext",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            (
+                "setInteractionNotAllowed:",
+                ns_noop_void as *const () as usize,
+            ),
+            (
+                "canEvaluatePolicy:error:",
+                ns_ret_false as *const () as usize,
+            ),
+        ],
+        &[],
     );
     register_native_class(
         "NSLock",
@@ -2261,7 +2372,6 @@ pub fn register_extended_foundation_classes() {
         "NSKeyedArchiver",
         "NSKeyedUnarchiver",
         "NSAppleEventManager",
-        "NSCharacterSet",
         "NSConstantIntegerNumber",
         "NSDecimalNumber",
         "NSException",
@@ -2292,6 +2402,36 @@ pub fn register_extended_foundation_classes() {
             &[],
         );
     }
+
+    register_native_class(
+        "NSCharacterSet",
+        Some("NSObject"),
+        obj_sz,
+        &[("description", ns_noop_id as *const () as usize)],
+        &[
+            (
+                "whitespaceCharacterSet",
+                nsuuid_singleton as *const () as usize,
+            ),
+            (
+                "whitespaceAndNewlineCharacterSet",
+                nsuuid_singleton as *const () as usize,
+            ),
+            (
+                "newlineCharacterSet",
+                nsuuid_singleton as *const () as usize,
+            ),
+            (
+                "decimalDigitCharacterSet",
+                nsuuid_singleton as *const () as usize,
+            ),
+            (
+                "alphanumericCharacterSet",
+                nsuuid_singleton as *const () as usize,
+            ),
+            ("letterCharacterSet", nsuuid_singleton as *const () as usize),
+        ],
+    );
 
     register_native_class(
         "NSTask",

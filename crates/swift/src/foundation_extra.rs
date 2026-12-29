@@ -159,16 +159,56 @@ fn rust_to_swift_string(s: &str) -> SwiftString {
 
 extern "C" fn ns_localized_string(
     key: SwiftString,
-    _table: SwiftString,
-    _bundle: *const c_void,
+    table: SwiftString,
+    bundle: *const c_void,
     value: SwiftString,
     _comment: SwiftString,
 ) -> SwiftString {
-    let val = swift_string_to_rust(value);
-    if !val.is_empty() {
-        return rust_to_swift_string(&val);
+    let k = swift_string_to_rust(key);
+    let t = swift_string_to_rust(table);
+    let v = swift_string_to_rust(value);
+    let target_bundle: unloved_objc::Id = if !bundle.is_null() {
+        bundle.cast_mut().cast()
+    } else {
+        unloved_corefoundation::cf_bundle_get_main_bundle()
+            .cast_mut()
+            .cast()
+    };
+    if !target_bundle.is_null() {
+        let sel = unloved_objc::sel_register_name(c"localizedStringForKey:value:table:".as_ptr());
+        let cf_k = unloved_corefoundation::cfstring_from_str(&k)
+            .cast_mut()
+            .cast();
+        let cf_v = unloved_corefoundation::cfstring_from_str(&v)
+            .cast_mut()
+            .cast();
+        let cf_t = if t.is_empty() {
+            std::ptr::null_mut()
+        } else {
+            unloved_corefoundation::cfstring_from_str(&t)
+                .cast_mut()
+                .cast()
+        };
+        let send: extern "C" fn(
+            unloved_objc::Id,
+            unloved_objc::Sel,
+            unloved_objc::Id,
+            unloved_objc::Id,
+            unloved_objc::Id,
+        ) -> unloved_objc::Id = unsafe {
+            std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+        };
+        let res = send(target_bundle, sel, cf_k, cf_v, cf_t);
+        if !res.is_null() {
+            if let Some(found) = unloved_corefoundation::cfstring_to_rust(res.cast()) {
+                return rust_to_swift_string(&found);
+            }
+        }
     }
-    rust_to_swift_string(&swift_string_to_rust(key))
+    if !v.is_empty() {
+        return rust_to_swift_string(&v);
+    }
+    rust_to_swift_string(&k)
 }
 
 extern "C" fn string_localized_resource_init(s: SwiftString) -> SwiftString {
@@ -255,11 +295,100 @@ extern "C" fn string_components_separated_by_charset() {
 }
 
 #[cfg(not(target_arch = "x86_64"))]
-extern "C" fn string_components_separated_by_charset(
-    _charset: *const c_void,
-) -> *mut c_void {
+extern "C" fn string_components_separated_by_charset(_charset: *const c_void) -> *mut c_void {
     (&raw const crate::overlays::SWIFT_EMPTY_ARRAY_STORAGE) as *mut c_void
 }
+
+extern "C" fn ns_array_make_iterator_inner(sret: *mut usize, array: *const c_void) {
+    if sret.is_null() {
+        return;
+    }
+    // SAFETY: Caller provides a valid `NSFastEnumerationIterator` stack slot (>= 2 words).
+    unsafe {
+        *sret = array as usize;
+        *sret.add(1) = 0;
+    }
+}
+
+extern "C" fn ns_fast_enum_iterator_next_inner(sret: *mut usize, iter: *mut usize) {
+    if sret.is_null() {
+        return;
+    }
+    // Zero the 32-byte `Any?` existential container (nil).
+    // SAFETY: SwiftCC caller supplies a 32-byte indirect return buffer.
+    unsafe {
+        std::ptr::write_bytes(sret, 0, 4);
+    }
+    if iter.is_null() {
+        return;
+    }
+    // SAFETY: `iter` points to our `[array_ptr, index]` prefix initialized by `makeIterator`.
+    let (arr_ptr, idx) = unsafe { (*iter as *const c_void, *iter.add(1)) };
+    if arr_ptr.is_null() {
+        return;
+    }
+    let Some(unloved_corefoundation::CfPayload::Array(v)) =
+        (unsafe { unloved_corefoundation::cf_payload_ref(arr_ptr) })
+    else {
+        return;
+    };
+    if idx >= v.len() {
+        return;
+    }
+    let elem = v[idx];
+    unsafe {
+        *iter.add(1) = idx + 1;
+    }
+    if elem == 0 {
+        return;
+    }
+    // SAFETY: `elem` is a live CF/ObjC object inside the array.
+    let isa = unsafe { *(elem as *const usize) };
+    let mut md = isa;
+    let has_vwt = md != 0 && unsafe { *((md as *const usize).sub(1)) } != 0;
+    if !has_vwt {
+        let fallback = unsafe { unloved_objc::objc_get_class(c"NSObject".as_ptr()) } as usize;
+        if fallback != 0 && unsafe { *((fallback as *const usize).sub(1)) } != 0 {
+            md = fallback;
+        } else {
+            return;
+        }
+    }
+    unsafe {
+        *sret = elem;
+        *sret.add(1) = 0;
+        *sret.add(2) = 0;
+        *sret.add(3) = md;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+extern "C" fn ns_array_make_iterator() {
+    core::arch::naked_asm!(
+        "mov rdi, rax",
+        "mov rsi, r13",
+        "jmp {inner}",
+        inner = sym ns_array_make_iterator_inner,
+    );
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn ns_array_make_iterator() {}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+extern "C" fn ns_fast_enum_iterator_next() {
+    core::arch::naked_asm!(
+        "mov rdi, rax",
+        "mov rsi, r13",
+        "jmp {inner}",
+        inner = sym ns_fast_enum_iterator_next_inner,
+    );
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn ns_fast_enum_iterator_next() {}
 
 extern "C" fn string_removing_percent_encoding(s: SwiftString) -> SwiftString {
     let rust = swift_string_to_rust(s);
@@ -314,6 +443,290 @@ extern "C" fn url_documents_dir() -> *mut c_void {
     let _ = std::fs::create_dir_all(&base);
     let s = rust_to_swift_string(&base);
     crate::overlays::swift_url_file_url_with_path(s.count_and_flags, s.object).cast()
+}
+
+// ---------------------------------------------------------------------------
+// `Notification` & `AnyHashable` real Swift ABI implementations
+// ---------------------------------------------------------------------------
+
+unsafe extern "C" fn notification_bridge_from_objc_inner(sret: *mut usize, ns_notif: *mut c_void) {
+    if sret.is_null() {
+        return;
+    }
+    if !ns_notif.is_null() {
+        let _ = unloved_objc::objc_retain(ns_notif.cast());
+    }
+    unsafe { *sret = ns_notif as usize };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+extern "C" fn swift_notification_bridge_from_objc() {
+    // Swift ABI: rax = sret (*mut Notification), rdi = NSNotification?
+    core::arch::naked_asm!(
+        "mov rsi, rdi",
+        "mov rdi, rax",
+        "jmp {inner}",
+        inner = sym notification_bridge_from_objc_inner,
+    );
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn swift_notification_bridge_from_objc() {}
+
+unsafe extern "C" fn notification_name_inner(self_ptr: *const usize) -> *mut c_void {
+    if self_ptr.is_null() {
+        return std::ptr::null_mut();
+    }
+    let ns_notif = unsafe { *self_ptr } as unloved_objc::Id;
+    if ns_notif.is_null() {
+        return std::ptr::null_mut();
+    }
+    let sel = unloved_objc::sel_register_name(c"name".as_ptr());
+    let send: extern "C" fn(unloved_objc::Id, unloved_objc::Sel) -> *mut c_void = unsafe {
+        std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+    };
+    send(ns_notif, sel)
+}
+
+unsafe extern "C" fn notification_object_inner(sret: *mut [usize; 4], self_ptr: *const usize) {
+    if sret.is_null() {
+        return;
+    }
+    unsafe { *sret = [0; 4] };
+    if self_ptr.is_null() {
+        return;
+    }
+    let ns_notif = unsafe { *self_ptr } as unloved_objc::Id;
+    if ns_notif.is_null() {
+        return;
+    }
+    let sel = unloved_objc::sel_register_name(c"object".as_ptr());
+    let send: extern "C" fn(unloved_objc::Id, unloved_objc::Sel) -> unloved_objc::Id = unsafe {
+        std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+    };
+    let obj = send(ns_notif, sel);
+    if !obj.is_null() {
+        let _ = unloved_objc::objc_retain(obj);
+        let md =
+            crate::abi::ensure_safe_objc_any_metadata(unloved_objc::object_get_class(obj).cast());
+        unsafe { *sret = [obj as usize, 0, 0, md] };
+    }
+}
+
+unsafe extern "C" fn notification_user_info_inner(self_ptr: *const usize) -> *mut c_void {
+    if self_ptr.is_null() {
+        return std::ptr::null_mut();
+    }
+    let ns_notif = unsafe { *self_ptr } as unloved_objc::Id;
+    if ns_notif.is_null() {
+        return std::ptr::null_mut();
+    }
+    let sel = unloved_objc::sel_register_name(c"userInfo".as_ptr());
+    let send: extern "C" fn(unloved_objc::Id, unloved_objc::Sel) -> unloved_objc::Id = unsafe {
+        std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+    };
+    let dict = send(ns_notif, sel);
+    if dict.is_null() {
+        return std::ptr::null_mut();
+    }
+    crate::stdlib_extra::swift_dict_any_hashable_bridge_from_objc(dict)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+extern "C" fn swift_notification_name() {
+    core::arch::naked_asm!(
+        "mov rdi, r13",
+        "jmp {inner}",
+        inner = sym notification_name_inner,
+    );
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn swift_notification_name() {}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+extern "C" fn swift_notification_object() {
+    core::arch::naked_asm!(
+        "mov rdi, rax",
+        "mov rsi, r13",
+        "jmp {inner}",
+        inner = sym notification_object_inner,
+    );
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn swift_notification_object() {}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+extern "C" fn swift_notification_user_info() {
+    core::arch::naked_asm!(
+        "mov rdi, r13",
+        "jmp {inner}",
+        inner = sym notification_user_info_inner,
+    );
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn swift_notification_user_info() {}
+
+unsafe extern "C" fn any_hashable_init_inner(
+    sret: *mut [u64; 5],
+    src: *const u8,
+    type_md: *const c_void,
+    hashable_wt: *const c_void,
+) {
+    if sret.is_null() {
+        return;
+    }
+    let mut slot = [0u64; 5];
+    if !src.is_null() {
+        let size = if !type_md.is_null() {
+            unsafe { crate::abi::metadata_vwt(type_md) }
+                .map(|vwt| vwt.size.min(24))
+                .unwrap_or(16)
+        } else {
+            16
+        };
+        unsafe {
+            std::ptr::copy_nonoverlapping(src, slot.as_mut_ptr().cast::<u8>(), size);
+        }
+        // Normalize bridged String metadata to our canonical MD_STRING when size == 16 and name == "String".
+        let md_u = type_md as u64;
+        if type_md == crate::overlays::MD_STRING.metadata_ptr()
+            || crate::abi::swift_type_descriptor_name(type_md) == Some("String")
+        {
+            slot[3] = crate::overlays::MD_STRING.metadata_ptr() as u64;
+        } else {
+            slot[3] = md_u;
+        }
+        slot[4] = hashable_wt as u64;
+    }
+    unsafe { *sret = slot };
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+extern "C" fn swift_any_hashable_init() {
+    // Swift ABI: rax = sret (*mut AnyHashable), rdi = src, rsi = T, rdx = Hashable WT
+    core::arch::naked_asm!(
+        "mov rcx, rdx",
+        "mov rdx, rsi",
+        "mov rsi, rdi",
+        "mov rdi, rax",
+        "jmp {inner}",
+        inner = sym any_hashable_init_inner,
+    );
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn swift_any_hashable_init() {}
+
+fn any_hashable_as_string(slot: &[u64; 5]) -> Option<String> {
+    let md = slot[3] as *const c_void;
+    if md == crate::overlays::MD_STRING.metadata_ptr()
+        || crate::abi::swift_type_descriptor_name(md) == Some("String")
+    {
+        Some(swift_string_to_rust(SwiftString {
+            count_and_flags: slot[0],
+            object: slot[1],
+        }))
+    } else {
+        None
+    }
+}
+
+unsafe extern "C" fn any_hashable_raw_hash_value_inner(
+    seed: isize,
+    self_ptr: *const [u64; 5],
+) -> isize {
+    if self_ptr.is_null() {
+        return 0;
+    }
+    let slot = unsafe { *self_ptr };
+    let mut h = 0u64;
+    crate::stdlib_extra::swift_hasher_init_seed_impl(seed, &raw mut h);
+    if slot[3] == crate::overlays::MD_STRING.metadata_ptr() as u64
+        || crate::abi::swift_type_descriptor_name(slot[3] as *const c_void) == Some("String")
+    {
+        crate::stdlib_extra::swift_string_hash_into(&raw mut h, slot[0], slot[1]);
+    } else {
+        crate::stdlib_extra::swift_hasher_combine_usize(slot[0] as usize, &raw mut h);
+    }
+    crate::stdlib_extra::swift_hasher_finalize_impl(&raw mut h)
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+extern "C" fn swift_any_hashable_raw_hash_value() {
+    // Swift ABI: rdi = seed, r13 = self (*const AnyHashable)
+    core::arch::naked_asm!(
+        "mov rsi, r13",
+        "jmp {inner}",
+        inner = sym any_hashable_raw_hash_value_inner,
+    );
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn swift_any_hashable_raw_hash_value() {}
+
+unsafe extern "C" fn any_hashable_hash_value_inner(self_ptr: *const [u64; 5]) -> isize {
+    unsafe { any_hashable_raw_hash_value_inner(0, self_ptr) }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+extern "C" fn swift_any_hashable_hash_value() {
+    core::arch::naked_asm!(
+        "mov rdi, r13",
+        "jmp {inner}",
+        inner = sym any_hashable_hash_value_inner,
+    );
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn swift_any_hashable_hash_value() {}
+
+unsafe extern "C" fn any_hashable_hash_into_inner(hasher: *mut u64, self_ptr: *const [u64; 5]) {
+    if hasher.is_null() || self_ptr.is_null() {
+        return;
+    }
+    let slot = unsafe { *self_ptr };
+    if slot[3] == crate::overlays::MD_STRING.metadata_ptr() as u64
+        || crate::abi::swift_type_descriptor_name(slot[3] as *const c_void) == Some("String")
+    {
+        crate::stdlib_extra::swift_string_hash_into(hasher, slot[0], slot[1]);
+    } else {
+        crate::stdlib_extra::swift_hasher_combine_usize(slot[0] as usize, hasher);
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+extern "C" fn swift_any_hashable_hash_into() {
+    core::arch::naked_asm!(
+        "mov rsi, r13",
+        "jmp {inner}",
+        inner = sym any_hashable_hash_into_inner,
+    );
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+extern "C" fn swift_any_hashable_hash_into() {}
+
+extern "C" fn swift_any_hashable_eq(lhs: *const [u64; 5], rhs: *const [u64; 5]) -> bool {
+    if lhs.is_null() || rhs.is_null() {
+        return false;
+    }
+    let a = unsafe { *lhs };
+    let b = unsafe { *rhs };
+    if let (Some(sa), Some(sb)) = (any_hashable_as_string(&a), any_hashable_as_string(&b)) {
+        return sa == sb;
+    }
+    a[3] == b[3] && a[0] == b[0] && a[1] == b[1]
 }
 
 extern "C" fn foundation_zero() -> usize {
@@ -392,6 +805,12 @@ pub fn resolve_foundation_extra_symbol(sym: &str) -> Option<usize> {
         "$sSy10FoundationE10components11separatedBySaySSGAA12CharacterSetV_tF" => {
             string_components_separated_by_charset as *const () as usize
         }
+        "$sSo7NSArrayC10FoundationE12makeIteratorAC017NSFastEnumerationD0VyF" => {
+            ns_array_make_iterator as *const () as usize
+        }
+        "$s10Foundation25NSFastEnumerationIteratorV4nextypSgyF" => {
+            ns_fast_enum_iterator_next as *const () as usize
+        }
         "$sSy10FoundationE11capitalizedSSvg" => string_capitalized as *const () as usize,
         "$sSy10FoundationE23removingPercentEncodingSSSgvg" => {
             string_removing_percent_encoding as *const () as usize
@@ -401,11 +820,31 @@ pub fn resolve_foundation_extra_symbol(sym: &str) -> Option<usize> {
             string_from_utf16 as *const () as usize
         }
 
-        // Remaining Foundation overlay entries (Notification, Data, URL, AttributedString, Predicate, KVO, Combine publisher)
-        "$s10Foundation12NotificationV4nameSo18NSNotificationNameavg"
-        | "$s10Foundation12NotificationV6objectypSgvg"
-        | "$s10Foundation12NotificationV8userInfoSDys11AnyHashableVypGSgvg"
-        | "$s10Foundation13__DataStorageC5bytes6length4copy11deallocator6offsetACSvSg_SiSbySv_SitcSgSitcfc"
+        // Notification & AnyHashable
+        "$s10Foundation12NotificationV36_unconditionallyBridgeFromObjectiveCyACSo14NSNotificationCSgFZ" => {
+            swift_notification_bridge_from_objc as *const () as usize
+        }
+        "$s10Foundation12NotificationV4nameSo18NSNotificationNameavg" => {
+            swift_notification_name as *const () as usize
+        }
+        "$s10Foundation12NotificationV6objectypSgvg" => {
+            swift_notification_object as *const () as usize
+        }
+        "$s10Foundation12NotificationV8userInfoSDys11AnyHashableVypGSgvg" => {
+            swift_notification_user_info as *const () as usize
+        }
+        "$ss11AnyHashableVyABxcSHRzlufC" => swift_any_hashable_init as *const () as usize,
+        "$ss11AnyHashableV13_rawHashValue4seedS2i_tF" => {
+            swift_any_hashable_raw_hash_value as *const () as usize
+        }
+        "$ss11AnyHashableV9hashValueSivg" => swift_any_hashable_hash_value as *const () as usize,
+        "$ss11AnyHashableV4hash4intoys6HasherVz_tF" => {
+            swift_any_hashable_hash_into as *const () as usize
+        }
+        "$ss11AnyHashableV2eeoiySbAB_ABtFZ" => swift_any_hashable_eq as *const () as usize,
+
+        // Remaining Foundation overlay entries (Data, URL, AttributedString, Predicate, KVO, Combine publisher)
+        "$s10Foundation13__DataStorageC5bytes6length4copy11deallocator6offsetACSvSg_SiSbySv_SitcSgSitcfc"
         | "$s10Foundation13__DataStorageC5bytes6lengthACSVSg_Sitcfc"
         | "$s10Foundation13__DataStorageC6lengthACSi_tcfc"
         | "$s10Foundation15ContiguousBytesP010withUnsafeC0yqd__qd__SWKXEKlFTj"

@@ -375,11 +375,7 @@ extern "C" fn swift_url_is_file_url(_url: Id) -> bool {
     true
 }
 
-extern "C" fn swift_url_appending_component(
-    comp_a: u64,
-    comp_b: u64,
-    url: Id,
-) -> Id {
+extern "C" fn swift_url_appending_component(comp_a: u64, comp_b: u64, url: Id) -> Id {
     let base = if !url.is_null() {
         let cf = unloved_corefoundation::cf_url_copy_file_system_path(url.cast_const().cast(), 0);
         if !cf.is_null() {
@@ -1015,7 +1011,9 @@ pub(crate) fn alloc_dict_storage(min_cap: usize) -> *mut c_void {
     let bitset_words = bucket_count.div_ceil(64);
     let header_bytes = 0x40 + bitset_words * 8;
     let keys_offset = (header_bytes + 15) & !15;
-    let vals_offset = keys_offset + bucket_count * 16;
+    // Reserve 40 bytes per key slot so `[AnyHashable: Any]` (40-byte keys)
+    // never overlaps `rawValues` even when allocated without key metadata.
+    let vals_offset = keys_offset + bucket_count * 40;
     let total_bytes = vals_offset + bucket_count * 32;
     let storage = swift_alloc_object(
         crate::overlays::MD_DICTIONARY.metadata_ptr(),
@@ -1182,10 +1180,6 @@ pub fn resolve_network_and_ui_symbol(normalized: &str) -> Option<usize> {
         | "$sSzsE11descriptionSSvg"
         | "$ss10_HashTableV12previousHole6beforeAB6BucketVAF_tF"
         | "$ss10debugPrint_9separator10terminatoryypd_S2StF"
-        | "$ss11AnyHashableV13_rawHashValue4seedS2i_tF"
-        | "$ss11AnyHashableV2eeoiySbAB_ABtFZ"
-        | "$ss11AnyHashableV4hash4intoys6HasherVz_tF"
-        | "$ss11AnyHashableV9hashValueSivg"
         | "$ss11_StringGutsV16_foreignCopyUTF84intoSiSgSrys5UInt8VG_tF"
         | "$ss11_StringGutsV16_slowWithCStringyxxSPys4Int8VGKXEKlF"
         | "$ss12_ArrayBufferV19firstElementAddressSpyxGvg"
@@ -1286,8 +1280,7 @@ pub fn resolve_network_and_ui_symbol(normalized: &str) -> Option<usize> {
         | "$s10Foundation11JSONEncoderC6encodeyAA4DataVxKSERzlFTj" => {
             unloved_swift_throw_unsupported as *const () as usize
         }
-        "$s10Foundation12NotificationV36_unconditionallyBridgeFromObjectiveCyACSo14NSNotificationCSgFZ"
-        | "$s10Foundation15AffineTransformV19_bridgeToObjectiveCSo08NSAffineC0CyF"
+        "$s10Foundation15AffineTransformV19_bridgeToObjectiveCSo08NSAffineC0CyF"
         | "$s10Foundation15AffineTransformV6rotate9byRadiansy12CoreGraphics7CGFloatV_tF"
         | "$s10Foundation15AffineTransformV9translate1x1yy12CoreGraphics7CGFloatV_AItF"
         | "$s10Foundation17URLResourceValuesV11isDirectorySbSgvg"

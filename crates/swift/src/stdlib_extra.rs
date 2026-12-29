@@ -293,7 +293,11 @@ pub extern "C" fn swift_get_singleton_metadata(
 ) -> MetadataResponse {
     let desc_addr = description as usize;
     if std::env::var_os("UNLOVED_TRACE_SINGLETON").is_some() {
-        let flags = if desc_addr >= 0x10000 { unsafe { ptr::read_unaligned(desc_addr as *const u32) } } else { 0 };
+        let flags = if desc_addr >= 0x10000 {
+            unsafe { ptr::read_unaligned(desc_addr as *const u32) }
+        } else {
+            0
+        };
         eprintln!("[SINGLETON] desc={desc_addr:#x} flags={flags:#x}");
     }
     if desc_addr >= 0x10000 && (desc_addr & 3) == 0 {
@@ -365,17 +369,16 @@ pub extern "C" fn swift_get_singleton_metadata(
                             // Classes whose field-offset vector lives past
                             // +0x50 use the inline header area for generic
                             // metadata/witness slots; keep zero entries sane.
-                            if let Some(vec) = crate::abi::class_field_offsets_vector(
-                                incomplete_ptr as usize,
-                            ) {
+                            if let Some(vec) =
+                                crate::abi::class_field_offsets_vector(incomplete_ptr as usize)
+                            {
                                 if vec != incomplete_ptr as usize + 0x50 {
                                     let mut off = 0x58usize;
                                     while off < 0x140 {
                                         let slot = unsafe { *base.add(off / 8) };
                                         if slot == 0 {
                                             unsafe {
-                                                *base.add(off / 8) =
-                                                    16 + (off - 0x50) / 8 * 8;
+                                                *base.add(off / 8) = 16 + (off - 0x50) / 8 * 8;
                                             }
                                         }
                                         off += 8;
@@ -928,7 +931,12 @@ pub extern "C" fn swift_bridge_anything_to_objc(
     if (0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&word0) && (word0 & 7) == 0 {
         let hdr = unsafe { *(word0 as *const usize) };
         if hdr == crate::overlays::MD_DICTIONARY.metadata_ptr() as usize {
-            return swift_dict_bridge_to_objc(word0 as *const c_void);
+            return swift_dict_bridge_to_objc(
+                word0 as *const c_void,
+                ptr::null(),
+                ptr::null(),
+                ptr::null(),
+            );
         }
         let count = unsafe { *(word0 as *const usize).add(2) };
         let cap = unsafe { *(word0 as *const usize).add(3) };
@@ -1044,7 +1052,7 @@ pub(crate) extern "C" fn swift_dict_bridge_from_objc(dict: Id) -> *mut c_void {
         let vals_ptr = base.add(vals_offset).cast::<[usize; 4]>();
         let bitset_ptr = base.add(0x40).cast::<u64>();
         *words.add(2) = count; // +0x10: count
-        *words.add(3) = bucket_count; // +0x18: capacity
+        *words.add(3) = (bucket_count * 3) / 4; // +0x18: load capacity
         *base.add(0x20) = scale; // +0x20: scale
         *words.add(5) = 0; // +0x28: seed
         *words.add(6) = keys_ptr as usize; // +0x30: rawKeys
@@ -1080,21 +1088,92 @@ pub(crate) extern "C" fn swift_dict_bridge_from_objc(dict: Id) -> *mut c_void {
     storage
 }
 
-#[cfg(target_arch = "x86_64")]
-#[unsafe(naked)]
-extern "C" fn swift_dict_bridge_to_objc_swiftcc() {
-    // Swift `swiftcc` passes `self` (Dictionary storage pointer) in `r13`.
-    std::arch::naked_asm!(
-        "mov rdi, r13",
-        "jmp {impl_fn}",
-        impl_fn = sym swift_dict_bridge_to_objc,
+pub(crate) extern "C" fn swift_dict_any_hashable_bridge_from_objc(dict: Id) -> *mut c_void {
+    if dict.is_null() {
+        return ptr::null_mut();
+    }
+    let entries: Vec<(String, usize)> =
+        match unsafe { unloved_corefoundation::cf_payload_ref(dict.cast()) } {
+            Some(unloved_corefoundation::CfPayload::Dictionary(map)) if !map.is_empty() => {
+                map.iter().map(|(k, &v)| (k.clone(), v)).collect()
+            }
+            _ => return ptr::null_mut(),
+        };
+    let count = entries.len();
+    let mut scale: u8 = 1;
+    while (1usize << scale) < count * 2 {
+        scale += 1;
+    }
+    let bucket_count = 1usize << scale;
+    let mask = bucket_count - 1;
+    let bitset_words = bucket_count.div_ceil(64);
+    let header_bytes = 0x40 + bitset_words * 8;
+    let keys_offset = (header_bytes + 15) & !15;
+    let vals_offset = keys_offset + bucket_count * 40;
+    let total_bytes = vals_offset + bucket_count * 32;
+
+    let storage = crate::abi::swift_alloc_object(
+        crate::overlays::MD_DICTIONARY.metadata_ptr(),
+        total_bytes,
+        7,
     );
+    if storage.is_null() {
+        return ptr::null_mut();
+    }
+    let base = storage.cast::<u8>();
+    unsafe {
+        ptr::write_bytes(base.add(0x10), 0, total_bytes - 0x10);
+        let words = base.cast::<usize>();
+        let keys_ptr = base.add(keys_offset).cast::<[u64; 5]>();
+        let vals_ptr = base.add(vals_offset).cast::<[usize; 4]>();
+        let bitset_ptr = base.add(0x40).cast::<u64>();
+        *words.add(2) = count; // +0x10: count
+        *words.add(3) = (bucket_count * 3) / 4; // +0x18: load capacity
+        *base.add(0x20) = scale; // +0x20: scale
+        *words.add(5) = 0; // +0x28: seed
+        *words.add(6) = keys_ptr as usize; // +0x30: rawKeys
+        *words.add(7) = vals_ptr as usize; // +0x38: rawValues
+
+        let string_md = crate::overlays::MD_STRING.metadata_ptr() as u64;
+        for (k, v) in entries {
+            let ss = crate::overlays::swift_string_from_bytes(k.as_bytes(), k.is_ascii());
+            let hash = swift_string_hash_value(ss.count_and_flags, ss.object) as usize;
+            let mut bucket = hash & mask;
+            loop {
+                let w_idx = bucket >> 6;
+                let bit = 1u64 << (bucket & 63);
+                if (*bitset_ptr.add(w_idx) & bit) == 0 {
+                    *bitset_ptr.add(w_idx) |= bit;
+                    ptr::write(
+                        keys_ptr.add(bucket),
+                        [ss.count_and_flags, ss.object, 0, string_md, 0],
+                    );
+                    let is_ptr =
+                        (0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&v) && (v & 7) == 0;
+                    let md = if is_ptr {
+                        let _ = unloved_objc::objc_retain(v as Id);
+                        crate::abi::ensure_safe_objc_any_metadata(
+                            unloved_objc::object_get_class(v as Id).cast(),
+                        )
+                    } else {
+                        0
+                    };
+                    ptr::write(vals_ptr.add(bucket), [v, 0, 0, md]);
+                    break;
+                }
+                bucket = (bucket + 1) & mask;
+            }
+        }
+    }
+    storage
 }
 
-#[cfg(not(target_arch = "x86_64"))]
-extern "C" fn swift_dict_bridge_to_objc_swiftcc() {}
-
-extern "C" fn swift_dict_bridge_to_objc(dict: *const c_void) -> Id {
+extern "C" fn swift_dict_bridge_to_objc(
+    dict: *const c_void,
+    key_md: *const c_void,
+    _val_md: *const c_void,
+    _key_wt: *const c_void,
+) -> Id {
     let out = unloved_corefoundation::cf_dictionary_create_mutable(
         ptr::null(),
         0,
@@ -1116,24 +1195,38 @@ extern "C" fn swift_dict_bridge_to_objc(dict: *const c_void) -> Id {
     }
     let base = dict.cast::<u8>();
     let words = dict.cast::<usize>();
-    let hdr = unsafe { *words };
-    if hdr != crate::overlays::MD_DICTIONARY.metadata_ptr() as usize {
-        return out.cast();
-    }
     let count = unsafe { *words.add(2) };
-    let bucket_count = unsafe { *words.add(3) };
+    let load_cap = unsafe { *words.add(3) };
+    let scale = unsafe { *base.add(0x20) };
     let raw_keys = unsafe { *words.add(6) };
     let raw_vals = unsafe { *words.add(7) };
+    let bucket_count = if (1..=16).contains(&scale) {
+        1usize << scale
+    } else if load_cap > 0 && load_cap.is_power_of_two() && load_cap <= 65536 {
+        load_cap
+    } else {
+        0
+    };
     if count == 0
         || bucket_count == 0
         || bucket_count > 65536
-        || !bucket_count.is_power_of_two()
+        || count > bucket_count
         || raw_keys < 0x0000_0001_0000_0000
         || raw_vals < 0x0000_0001_0000_0000
+        || (raw_keys & 7) != 0
+        || (raw_vals & 7) != 0
     {
         return out.cast();
     }
-    let keys_ptr = raw_keys as *const SwiftString;
+    let key_is_any_hashable = if !key_md.is_null() {
+        unsafe { crate::abi::metadata_vwt(key_md) }
+            .map(|vwt| vwt.size == 40)
+            .unwrap_or(false)
+    } else {
+        false
+    };
+    let keys_ptr_16 = raw_keys as *const SwiftString;
+    let keys_ptr_40 = raw_keys as *const [u64; 5];
     let vals_ptr = raw_vals as *const [usize; 4];
     let bitset_ptr = unsafe { base.add(0x40).cast::<u64>() };
     let bitset_words = bucket_count.div_ceil(64);
@@ -1146,8 +1239,23 @@ extern "C" fn swift_dict_bridge_to_objc(dict: *const c_void) -> Id {
             if bucket >= bucket_count {
                 break;
             }
-            let ss = unsafe { ptr::read_unaligned(keys_ptr.add(bucket)) };
-            let key_str = swift_string_to_rust(ss);
+            let key_str = if key_is_any_hashable {
+                let slot = unsafe { ptr::read_unaligned(keys_ptr_40.add(bucket)) };
+                if slot[3] == crate::overlays::MD_STRING.metadata_ptr() as u64
+                    || crate::abi::swift_type_descriptor_name(slot[3] as *const c_void)
+                        == Some("String")
+                {
+                    swift_string_to_rust(SwiftString {
+                        count_and_flags: slot[0],
+                        object: slot[1],
+                    })
+                } else {
+                    continue;
+                }
+            } else {
+                let ss = unsafe { ptr::read_unaligned(keys_ptr_16.add(bucket)) };
+                swift_string_to_rust(ss)
+            };
             let cf_key = unloved_corefoundation::cfstring_from_str(&key_str);
             let val_slot = unsafe { vals_ptr.add(bucket) };
             let val_md = unsafe { (*val_slot)[3] };
@@ -1196,12 +1304,12 @@ pub extern "C" fn swift_dispatch_queue_async(
 ) {
 }
 
-/// Swift `DispatchQueue.sync(execute:)` trampoline.
-///
-/// Swift's x86_64 ABI passes the indirect generic result in `rax`, the closure
-/// invoke pointer in `rdi`, a pointer to the thick-function pair in `rsi`, the
-/// generic metadata in `rdx` and the error-out pointer in `r12`.  The closure
-/// itself expects its boxed context (the `rsi` pointer) in `r13`.
+// Swift `DispatchQueue.sync(execute:)` trampoline.
+//
+// Swift's x86_64 ABI passes the indirect generic result in `rax`, the closure
+// invoke pointer in `rdi`, a pointer to the thick-function pair in `rsi`, the
+// generic metadata in `rdx` and the error-out pointer in `r12`.  The closure
+// itself expects its boxed context (the `rsi` pointer) in `r13`.
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
     ".global unloved_swift_dispatch_sync",
@@ -1390,7 +1498,7 @@ pub fn resolve_extra_symbol(normalized: &str) -> Option<usize> {
             swift_dict_bridge_from_objc as *const () as usize
         }
         "$sSD10FoundationE19_bridgeToObjectiveCSo12NSDictionaryCyF" => {
-            swift_dict_bridge_to_objc_swiftcc as *const () as usize
+            swift_dict_bridge_to_objc as *const () as usize
         }
         "$sSo17NSKeyedUnarchiverC10FoundationE31unarchiveTopLevelObjectWithDatayypSgAC0I0VKFZ" => {
             swift_bridge_to_objc_passthrough as *const () as usize

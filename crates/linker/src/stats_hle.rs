@@ -108,6 +108,147 @@ unsafe extern "C" fn ns_class_from_string(name: *const c_void) -> *const c_void 
     unsafe { objc_get_class(cstr.as_ptr()).cast() }
 }
 
+/// Reads real Linux thermal/hwmon temperature sensors (in °C).
+/// Returns an empty vector gracefully when sysfs sensors are absent or unreadable.
+pub fn read_linux_thermal_sensors() -> Vec<(String, f64)> {
+    let mut out = Vec::new();
+    if let Ok(entries) = std::fs::read_dir("/sys/class/hwmon") {
+        for ent in entries.flatten() {
+            let dir = ent.path();
+            let chip = std::fs::read_to_string(dir.join("name"))
+                .map(|s| s.trim().to_string())
+                .unwrap_or_else(|_| ent.file_name().to_string_lossy().into_owned());
+            if let Ok(files) = std::fs::read_dir(&dir) {
+                for f in files.flatten() {
+                    let fname = f.file_name().to_string_lossy().into_owned();
+                    if !(fname.starts_with("temp") && fname.ends_with("_input")) {
+                        continue;
+                    }
+                    let Ok(raw) = std::fs::read_to_string(f.path()) else {
+                        continue;
+                    };
+                    let Ok(milli_c) = raw.trim().parse::<f64>() else {
+                        continue;
+                    };
+                    let label_name = fname.replace("_input", "_label");
+                    let label = std::fs::read_to_string(dir.join(label_name))
+                        .map(|s| s.trim().to_string())
+                        .unwrap_or_else(|_| format!("{chip} {}", fname.trim_end_matches("_input")));
+                    out.push((label, milli_c / 1000.0));
+                }
+            }
+        }
+    }
+    if out.is_empty() {
+        if let Ok(entries) = std::fs::read_dir("/sys/class/thermal") {
+            for ent in entries.flatten() {
+                let dir = ent.path();
+                let name = ent.file_name().to_string_lossy().into_owned();
+                if !name.starts_with("thermal_zone") {
+                    continue;
+                }
+                let Ok(raw) = std::fs::read_to_string(dir.join("temp")) else {
+                    continue;
+                };
+                let Ok(milli_c) = raw.trim().parse::<f64>() else {
+                    continue;
+                };
+                let label = std::fs::read_to_string(dir.join("type"))
+                    .map(|s| s.trim().to_string())
+                    .unwrap_or(name);
+                out.push((label, milli_c / 1000.0));
+            }
+        }
+    }
+    out
+}
+
+unsafe extern "C" fn io_service_matching(name: *const c_char) -> *const c_void {
+    if name.is_null() {
+        return ptr::null();
+    }
+    let s = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+    let dict = cf_dictionary_create_mutable(ptr::null(), 0, ptr::null(), ptr::null());
+    cf_dictionary_set_value(
+        dict,
+        cfstring_from_str("IOProviderClass"),
+        cfstring_from_str(&s),
+    );
+    dict
+}
+
+unsafe extern "C" fn io_service_name_matching(name: *const c_char) -> *const c_void {
+    if name.is_null() {
+        return ptr::null();
+    }
+    let s = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+    let dict = cf_dictionary_create_mutable(ptr::null(), 0, ptr::null(), ptr::null());
+    cf_dictionary_set_value(
+        dict,
+        cfstring_from_str("IONameMatch"),
+        cfstring_from_str(&s),
+    );
+    dict
+}
+
+unsafe extern "C" fn io_bsd_name_matching(
+    _port: u32,
+    _options: u32,
+    bsd_name: *const c_char,
+) -> *const c_void {
+    if bsd_name.is_null() {
+        return ptr::null();
+    }
+    let s = unsafe { CStr::from_ptr(bsd_name) }.to_string_lossy();
+    let dict = cf_dictionary_create_mutable(ptr::null(), 0, ptr::null(), ptr::null());
+    cf_dictionary_set_value(
+        dict,
+        cfstring_from_str("IOProviderClass"),
+        cfstring_from_str("IOMedia"),
+    );
+    cf_dictionary_set_value(dict, cfstring_from_str("BSD Name"), cfstring_from_str(&s));
+    dict
+}
+
+unsafe extern "C" fn io_service_get_matching_services(
+    _port: u32,
+    _matching: *const c_void,
+    existing: *mut u32,
+) -> i32 {
+    static LOGGED_SENSORS: OnceLock<()> = OnceLock::new();
+    LOGGED_SENSORS.get_or_init(|| {
+        let sensors = read_linux_thermal_sensors();
+        if !sensors.is_empty() {
+            tracing::info!(
+                "IOKit matching absent on Linux; detected {} Linux thermal sensor(s) via hwmon/thermal sysfs",
+                sensors.len()
+            );
+        }
+    });
+    if !existing.is_null() {
+        unsafe { *existing = 0 };
+    }
+    // On Darwin, IOServiceGetMatchingServices returns KERN_SUCCESS (0) with an
+    // empty iterator (0) when no matching kernel services exist.
+    0
+}
+
+unsafe extern "C" fn io_service_open(
+    service: u32,
+    _owning_task: u32,
+    _kind: u32,
+    connect: *mut u32,
+) -> i32 {
+    if !connect.is_null() {
+        unsafe { *connect = 0 };
+    }
+    if service == 0 {
+        0xE000_02BCu32 as i32 // kIOReturnError
+    } else {
+        0
+    }
+}
+
 /// Real Linux `/sys/class/power_supply/*` reader backing `IOPSCopyPowerSourcesInfo`.
 extern "C" fn iops_copy_power_sources_info() -> *const c_void {
     let mut list: Vec<*const c_void> = Vec::new();
@@ -132,11 +273,7 @@ extern "C" fn iops_copy_power_sources_info() -> *const c_void {
             let name = ent.file_name().to_string_lossy().into_owned();
             let dict = cf_dictionary_create_mutable(ptr::null(), 0, ptr::null(), ptr::null());
             unsafe {
-                cf_dictionary_set_value(
-                    dict,
-                    cfstring_from_str("Name"),
-                    cfstring_from_str(&name),
-                );
+                cf_dictionary_set_value(dict, cfstring_from_str("Name"), cfstring_from_str(&name));
                 cf_dictionary_set_value(
                     dict,
                     cfstring_from_str("Type"),
@@ -247,7 +384,10 @@ extern "C" fn swift_double_init_string(a: u64, b: u64) -> OptDouble {
     });
     match s.trim().parse::<f64>() {
         Ok(v) if !v.is_nan() => OptDouble { val: v, is_nil: 0 },
-        _ => OptDouble { val: 0.0, is_nil: 1 },
+        _ => OptDouble {
+            val: 0.0,
+            is_nil: 1,
+        },
     }
 }
 
@@ -358,12 +498,6 @@ extern "C" fn cstring_empty() -> *const c_char {
     c"".as_ptr()
 }
 
-extern "C" fn cxa_terminate() -> ! {
-    unsafe { libc::abort() }
-}
-
-extern "C" fn cxx_thread_sleep() {}
-
 extern "C" fn cf_uuid_create_string(_alloc: *const c_void, _uuid: *const c_void) -> *const c_void {
     cfstring_from_str("00000000-0000-0000-0000-000000000000")
 }
@@ -427,8 +561,7 @@ fn resolve_stats_hle_symbol_inner(symbol: &str) -> Option<usize> {
             return Some((&raw const CXX_CTYPE_ID_SLOT) as usize);
         }
         if norm.ends_with("Ma") {
-            return unloved_swift::resolve_swift_symbol("_$sSiMa")
-                .or(Some(hle_zero(symbol)));
+            return unloved_swift::resolve_swift_symbol("_$sSiMa").or(Some(hle_zero(symbol)));
         }
         if norm.ends_with('N') {
             return unloved_swift::resolve_swift_symbol("_$sSiN")
@@ -477,8 +610,7 @@ fn resolve_stats_hle_symbol_inner(symbol: &str) -> Option<usize> {
             return Some((&raw const CXX_CTYPE_ID_SLOT) as usize);
         }
         if norm.ends_with("Ma") {
-            return unloved_swift::resolve_swift_symbol("_$sSiMa")
-                .or(Some(hle_zero(symbol)));
+            return unloved_swift::resolve_swift_symbol("_$sSiMa").or(Some(hle_zero(symbol)));
         }
         if norm.ends_with("Mn") || norm.ends_with("Mp") || norm.ends_with("Tu") {
             return Some(unloved_swift::abi::intern_descriptor(norm));
@@ -489,8 +621,11 @@ fn resolve_stats_hle_symbol_inner(symbol: &str) -> Option<usize> {
         return Some(hle_zero(symbol));
     }
 
-    // 3. `libc++.1.dylib` (67 symbols linked by `Stats` helpers)
+    // 3. `libc++.1.dylib` (real `std::string`, `new`/`delete`, `ostream`, `__cxa_guard_*`, etc.)
     if norm.starts_with("_Z") || norm.starts_with("__cxa_") {
+        if let Some(addr) = crate::libcxx::resolve_libcxx_symbol(norm) {
+            return Some(addr);
+        }
         return Some(match norm {
             "_ZTINSt3__113basic_ostreamIcNS_11char_traitsIcEEEE"
             | "_ZTINSt3__115basic_streambufIcNS_11char_traitsIcEEEE"
@@ -499,10 +634,6 @@ fn resolve_stats_hle_symbol_inner(symbol: &str) -> Option<usize> {
             | "_ZTVNSt3__115basic_streambufIcNS_11char_traitsIcEEEE"
             | "_ZTVSt12length_error" => (&raw const CXX_VTABLE_SLOT) as usize,
             "_ZNSt3__15ctypeIcE2idE" => (&raw const CXX_CTYPE_ID_SLOT) as usize,
-            "_ZSt9terminatev" => cxa_terminate as *const () as usize,
-            "_ZNSt3__111this_thread9sleep_forERKNS_6chrono8durationIxNS_5ratioILl1ELl1000000000EEEEE" => {
-                cxx_thread_sleep as *const () as usize
-            }
             _ => hle_zero(symbol),
         });
     }
@@ -533,8 +664,6 @@ fn resolve_stats_hle_symbol_inner(symbol: &str) -> Option<usize> {
         | "IOHIDServiceClientCopyEvent"
         | "IOHIDServiceClientCopyProperty"
         | "IOHIDEventGetFloatValue"
-        | "IOBSDNameMatching"
-        | "IOServiceNameMatching"
         | "IORegistryEntryCreateCFProperties"
         | "IORegistryEntryGetChildIterator"
         | "IORegistryEntryGetParentEntry"
@@ -546,13 +675,16 @@ fn resolve_stats_hle_symbol_inner(symbol: &str) -> Option<usize> {
         | "IOObjectRetain"
         | "IOCreatePlugInInterfaceForService"
         | "IODestroyPlugInInterface"
-        | "IOServiceGetMatchingServices"
-        | "IOServiceOpen"
         | "IOServiceClose"
         | "IOConnectCallStructMethod"
         | "IORegistryEntryGetName"
         | "SCDynamicStoreCopyValue"
         | "SCPreferencesCreate" => hle_zero(symbol),
+        "IOBSDNameMatching" => io_bsd_name_matching as *const () as usize,
+        "IOServiceMatching" => io_service_matching as *const () as usize,
+        "IOServiceNameMatching" => io_service_name_matching as *const () as usize,
+        "IOServiceGetMatchingServices" => io_service_get_matching_services as *const () as usize,
+        "IOServiceOpen" => io_service_open as *const () as usize,
 
         // libIOReport
         "IOReportChannelGetChannelName"
@@ -748,8 +880,7 @@ fn resolve_stats_hle_symbol_inner(symbol: &str) -> Option<usize> {
         | "$sSSySSxcs25LosslessStringConvertibleRzSTRzSJ7ElementSTRtzlufC"
         | "$sSs10lowercasedSSyF" => swift_str_empty as *const () as usize,
         "$sSS8UTF8ViewV17_foreignSubscript8positions5UInt8VSS5IndexV_tF"
-        | "$sSSySJSS5IndexVcig"
-        | "$ss11AnyHashableVyABxcSHRzlufC" => hle_zero(symbol),
+        | "$sSSySJSS5IndexVcig" => hle_zero(symbol),
 
         // Optional macOS hardware frameworks (clean absent defaults)
         "AudioObjectGetPropertyData" | "AudioObjectSetPropertyData" => {
@@ -799,6 +930,15 @@ mod tests {
     fn iops_power_sources_returns_valid_cfarray() {
         let arr = iops_copy_power_sources_info();
         assert!(!arr.is_null());
+    }
+
+    #[test]
+    fn linux_thermal_sensors_never_panics() {
+        let sensors = read_linux_thermal_sensors();
+        for (name, temp_c) in &sensors {
+            assert!(!name.is_empty());
+            assert!(temp_c.is_finite());
+        }
     }
 
     #[test]
