@@ -375,6 +375,74 @@ extern "C" fn swift_url_is_file_url(_url: Id) -> bool {
     true
 }
 
+extern "C" fn swift_url_appending_component(
+    comp_a: u64,
+    comp_b: u64,
+    url: Id,
+) -> Id {
+    let base = if !url.is_null() {
+        let cf = unloved_corefoundation::cf_url_copy_file_system_path(url.cast_const().cast(), 0);
+        if !cf.is_null() {
+            cfstring_to_rust(cf).unwrap_or_default()
+        } else {
+            cfstring_to_rust(url.cast()).unwrap_or_default()
+        }
+    } else {
+        String::new()
+    };
+    let comp = swift_string_to_rust(SwiftString {
+        count_and_flags: comp_a,
+        object: comp_b,
+    });
+    let joined = if base.is_empty() {
+        comp.clone()
+    } else if comp.is_empty() {
+        base.clone()
+    } else if base.ends_with('/') {
+        format!("{base}{comp}")
+    } else {
+        format!("{base}/{comp}")
+    };
+    if std::env::var_os("UNLOVED_TRACE_STRINGS").is_some() {
+        eprintln!("[URL_APPEND_COMP] base='{base}' comp='{comp}' joined='{joined}'");
+    }
+    let out = swift_string_from_bytes(joined.as_bytes(), joined.is_ascii());
+    let res = crate::overlays::swift_url_file_url_with_path(out.count_and_flags, out.object);
+    if std::env::var_os("UNLOVED_TRACE_STRINGS").is_some() {
+        eprintln!("[URL_APPEND_COMP] -> {res:p}");
+    }
+    res
+}
+
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    r#"
+    .globl unloved_swift_url_append_component_thunk
+    .type unloved_swift_url_append_component_thunk, @function
+unloved_swift_url_append_component_thunk:
+    push r12
+    mov r12, rax
+    xor edx, edx
+    test r13, r13
+    je 1f
+    mov rdx, [r13]
+1:
+    call {inner}
+    test r12, r12
+    je 2f
+    mov [r12], rax
+2:
+    pop r12
+    ret
+    "#,
+    inner = sym swift_url_appending_component,
+);
+
+#[cfg(target_arch = "x86_64")]
+extern "C" {
+    fn unloved_swift_url_append_component_thunk();
+}
+
 extern "C" fn swift_url_appending_path(comp_a: u64, comp_b: u64, _is_dir: bool, url: Id) -> Id {
     let base = cfstring_to_rust(url.cast()).unwrap_or_default();
     let comp = swift_string_to_rust(SwiftString {
@@ -1170,6 +1238,16 @@ pub fn resolve_network_and_ui_symbol(normalized: &str) -> Option<usize> {
         "$s10Foundation3URLV35stopAccessingSecurityScopedResourceyyF" => stub_void as *const () as usize,
         "$s10Foundation3URLV22appendingPathComponent_11isDirectoryACSS_SbtF" => {
             swift_url_appending_path as *const () as usize
+        }
+        "$s10Foundation3URLV22appendingPathComponentyACSSF" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_swift_url_append_component_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                swift_url_appending_component as *const () as usize
+            }
         }
         "$s10Foundation4UUIDV10uuidStringSSvg" => swift_uuid_string as *const () as usize,
         "$s10Foundation5NSLogyySS_s7CVarArg_pdtF" => swift_nslog as *const () as usize,

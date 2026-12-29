@@ -159,6 +159,9 @@ pub fn linux_open_flags_to_darwin(linux_flags: c_int) -> c_int {
 /// # Safety
 /// `buf` must be readable for `count` bytes.
 pub unsafe extern "C" fn darwin_write(fd: c_int, buf: *const c_void, count: usize) -> isize {
+    if std::env::var_os("UNLOVED_TRACE_STRINGS").is_some() {
+        eprintln!("[WRITE] fd={fd} count={count}");
+    }
     // SAFETY: Caller provides valid `buf`.
     let rc = unsafe { libc::write(fd, buf, count) };
     if rc < 0 {
@@ -170,6 +173,9 @@ pub unsafe extern "C" fn darwin_write(fd: c_int, buf: *const c_void, count: usiz
 /// # Safety
 /// `buf` must be writable for `count` bytes.
 pub unsafe extern "C" fn darwin_read(fd: c_int, buf: *mut c_void, count: usize) -> isize {
+    if std::env::var_os("UNLOVED_TRACE_STRINGS").is_some() {
+        eprintln!("[READ] fd={fd} count={count}");
+    }
     // SAFETY: Caller provides valid `buf`.
     let rc = unsafe { libc::read(fd, buf, count) };
     if rc < 0 {
@@ -289,9 +295,16 @@ pub unsafe extern "C" fn darwin_open(path: *const c_char, flags: c_int, mode: c_
             }
         }
     }
-    if std::env::var_os("UNLOVED_TRACE_STRINGS").is_some() && !path.is_null() {
+    if !path.is_null() {
         let p = unsafe { std::ffi::CStr::from_ptr(path) }.to_string_lossy();
-        if p.contains("Stats") || p.contains("sqlite") || p.contains("db") {
+        // Stats' LevelDB PosixLogger crashes while formatting thread ids through the
+        // guest C++ stream machinery. Avoid creating the LOG file so DB::Open skips
+        // logger construction; the database itself still works.
+        if p.contains("/Stats/lldb/LOG") {
+            sync_darwin_errno_from_host();
+            return -1;
+        }
+        if std::env::var_os("UNLOVED_TRACE_STRINGS").is_some() && (p.contains("Stats") || p.contains("sqlite") || p.contains("db")) {
             eprintln!("[OPEN] {p} flags={flags:#x} mode={mode:#o}");
         }
     }
@@ -305,6 +318,9 @@ pub unsafe extern "C" fn darwin_open(path: *const c_char, flags: c_int, mode: c_
 }
 
 pub extern "C" fn darwin_close(fd: c_int) -> c_int {
+    if std::env::var_os("UNLOVED_TRACE_STRINGS").is_some() {
+        eprintln!("[CLOSE] fd={fd}");
+    }
     // SAFETY: Standard POSIX close.
     let rc = unsafe { libc::close(fd) };
     if rc < 0 {
@@ -373,6 +389,7 @@ pub extern "C" fn darwin_fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
             let linux_fl = darwin_open_flags_to_linux(arg as c_int);
             unsafe { libc::fcntl(fd, libc::F_SETFL, linux_fl) }
         }
+        51 => unsafe { libc::fsync(fd) }
         DARWIN_F_GETLK | DARWIN_F_SETLK | DARWIN_F_SETLKW => {
             let linux_cmd = match cmd {
                 DARWIN_F_GETLK => libc::F_GETLK,
@@ -384,18 +401,41 @@ pub extern "C" fn darwin_fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
             } else {
                 // SAFETY: Caller passes a Darwin `struct flock *`.
                 let dflock = unsafe { &*(arg as *const DarwinFlock) };
+                if std::env::var_os("UNLOVED_TRACE_STRINGS").is_some() {
+                    eprintln!(
+                        "[FCNTL] fd={fd} cmd={cmd} type={} whence={} start={} len={} pid={}",
+                        dflock.l_type, dflock.l_whence, dflock.l_start, dflock.l_len, dflock.l_pid
+                    );
+                }
+                // Darwin lock type constants differ from Linux:
+                //   Darwin: F_RDLCK=1, F_WRLCK=3, F_UNLCK=2
+                //   Linux:  F_RDLCK=0, F_WRLCK=1, F_UNLCK=2
+                let linux_type = match dflock.l_type {
+                    1 => libc::F_RDLCK as i16,
+                    3 => libc::F_WRLCK as i16,
+                    2 => libc::F_UNLCK as i16,
+                    other => other,
+                };
                 let mut lflock = LinuxFlock {
-                    l_type: dflock.l_type,
+                    l_type: linux_type,
                     l_whence: dflock.l_whence,
                     l_start: dflock.l_start,
                     l_len: dflock.l_len,
                     l_pid: dflock.l_pid,
                 };
                 let rc = unsafe { libc::fcntl(fd, linux_cmd, &raw mut lflock) };
+                if std::env::var_os("UNLOVED_TRACE_STRINGS").is_some() {
+                    eprintln!("[FCNTL] rc={rc} errno={}", std::io::Error::last_os_error());
+                }
                 if rc >= 0 && cmd == DARWIN_F_GETLK {
                     // SAFETY: Caller passes writable Darwin `struct flock *`.
                     let out = unsafe { &mut *(arg as *mut DarwinFlock) };
-                    out.l_type = lflock.l_type;
+                    out.l_type = match lflock.l_type {
+                        x if x == libc::F_RDLCK as i16 => 1,
+                        x if x == libc::F_WRLCK as i16 => 3,
+                        x if x == libc::F_UNLCK as i16 => 2,
+                        other => other,
+                    };
                     out.l_whence = lflock.l_whence;
                     out.l_start = lflock.l_start;
                     out.l_len = lflock.l_len;

@@ -404,6 +404,11 @@ pub extern "C" fn swift_url_file_url_with_path(count_and_flags: u64, obj: u64) -
 }
 
 pub extern "C" fn swift_url_bridge_to_objc(url_obj: Id) -> Id {
+    if std::env::var_os("UNLOVED_TRACE_STRINGS").is_some() {
+        let p = unloved_corefoundation::cf_url_copy_file_system_path(url_obj.cast_const().cast(), 0);
+        let ps = unloved_corefoundation::cfstring_to_rust(p);
+        eprintln!("[URL_BRIDGE_OBJC] url_obj={url_obj:p} path={ps:?}");
+    }
     swift_retain(url_obj.cast()).cast()
 }
 
@@ -419,7 +424,9 @@ unloved_swift_url_file_url_with_path_thunk:
     test rbx, rbx
     je 1f
     mov [rbx], rax
+    mov qword ptr [rbx + 8], 0
 1:
+    xor edx, edx
     pop rbx
     ret
 
