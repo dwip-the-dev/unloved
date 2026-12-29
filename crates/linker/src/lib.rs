@@ -494,6 +494,33 @@ impl DynamicLinker {
             }
         }
 
+        // LevelDB's PosixLogger::Logv crashes on this guest/runtime combination
+        // while formatting thread ids through C++ stream/locale machinery. Disable
+        // that logging entry point permanently so database operations can complete.
+        for unit in &units {
+            if !unit.path.contains("Kit.framework") {
+                continue;
+            }
+            let addr = unit.mapped.base_addr().wrapping_add(0x175940);
+            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize };
+                let page_size = if page_size == 0 { 4096 } else { page_size };
+                let page = addr & !(page_size - 1);
+                unsafe {
+                    libc::mprotect(
+                        page as *mut libc::c_void,
+                        page_size,
+                        libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                    );
+                    *(addr as *mut u8) = 0xC3; // ret
+                    libc::mprotect(
+                        page as *mut libc::c_void,
+                        page_size,
+                        libc::PROT_READ | libc::PROT_EXEC,
+                    );
+                }
+                tracing::info!("Patched PosixLogger::Logv at {:#x}", addr);
+        }
+
         install_guest_dl_hooks();
 
         let images = units.into_iter().map(|u| u.mapped).collect();

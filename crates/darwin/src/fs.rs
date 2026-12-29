@@ -159,9 +159,6 @@ pub fn linux_open_flags_to_darwin(linux_flags: c_int) -> c_int {
 /// # Safety
 /// `buf` must be readable for `count` bytes.
 pub unsafe extern "C" fn darwin_write(fd: c_int, buf: *const c_void, count: usize) -> isize {
-    if std::env::var_os("UNLOVED_TRACE_STRINGS").is_some() {
-        eprintln!("[WRITE] fd={fd} count={count}");
-    }
     // SAFETY: Caller provides valid `buf`.
     let rc = unsafe { libc::write(fd, buf, count) };
     if rc < 0 {
@@ -173,9 +170,6 @@ pub unsafe extern "C" fn darwin_write(fd: c_int, buf: *const c_void, count: usiz
 /// # Safety
 /// `buf` must be writable for `count` bytes.
 pub unsafe extern "C" fn darwin_read(fd: c_int, buf: *mut c_void, count: usize) -> isize {
-    if std::env::var_os("UNLOVED_TRACE_STRINGS").is_some() {
-        eprintln!("[READ] fd={fd} count={count}");
-    }
     // SAFETY: Caller provides valid `buf`.
     let rc = unsafe { libc::read(fd, buf, count) };
     if rc < 0 {
@@ -297,13 +291,7 @@ pub unsafe extern "C" fn darwin_open(path: *const c_char, flags: c_int, mode: c_
     }
     if !path.is_null() {
         let p = unsafe { std::ffi::CStr::from_ptr(path) }.to_string_lossy();
-        // Stats' LevelDB PosixLogger crashes while formatting thread ids through the
-        // guest C++ stream machinery. Avoid creating the LOG file so DB::Open skips
-        // logger construction; the database itself still works.
-        if p.contains("/Stats/lldb/LOG") {
-            sync_darwin_errno_from_host();
-            return -1;
-        }
+
         if std::env::var_os("UNLOVED_TRACE_STRINGS").is_some() && (p.contains("Stats") || p.contains("sqlite") || p.contains("db")) {
             eprintln!("[OPEN] {p} flags={flags:#x} mode={mode:#o}");
         }
@@ -318,9 +306,6 @@ pub unsafe extern "C" fn darwin_open(path: *const c_char, flags: c_int, mode: c_
 }
 
 pub extern "C" fn darwin_close(fd: c_int) -> c_int {
-    if std::env::var_os("UNLOVED_TRACE_STRINGS").is_some() {
-        eprintln!("[CLOSE] fd={fd}");
-    }
     // SAFETY: Standard POSIX close.
     let rc = unsafe { libc::close(fd) };
     if rc < 0 {
@@ -401,12 +386,6 @@ pub extern "C" fn darwin_fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
             } else {
                 // SAFETY: Caller passes a Darwin `struct flock *`.
                 let dflock = unsafe { &*(arg as *const DarwinFlock) };
-                if std::env::var_os("UNLOVED_TRACE_STRINGS").is_some() {
-                    eprintln!(
-                        "[FCNTL] fd={fd} cmd={cmd} type={} whence={} start={} len={} pid={}",
-                        dflock.l_type, dflock.l_whence, dflock.l_start, dflock.l_len, dflock.l_pid
-                    );
-                }
                 // Darwin lock type constants differ from Linux:
                 //   Darwin: F_RDLCK=1, F_WRLCK=3, F_UNLCK=2
                 //   Linux:  F_RDLCK=0, F_WRLCK=1, F_UNLCK=2
@@ -424,9 +403,6 @@ pub extern "C" fn darwin_fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
                     l_pid: dflock.l_pid,
                 };
                 let rc = unsafe { libc::fcntl(fd, linux_cmd, &raw mut lflock) };
-                if std::env::var_os("UNLOVED_TRACE_STRINGS").is_some() {
-                    eprintln!("[FCNTL] rc={rc} errno={}", std::io::Error::last_os_error());
-                }
                 if rc >= 0 && cmd == DARWIN_F_GETLK {
                     // SAFETY: Caller passes writable Darwin `struct flock *`.
                     let out = unsafe { &mut *(arg as *mut DarwinFlock) };
