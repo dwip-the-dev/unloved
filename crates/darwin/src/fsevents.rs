@@ -19,6 +19,9 @@ pub extern "C" fn fs_event_stream_create(
 ) -> *mut FSEventStream {
     // SAFETY: Creates non-blocking Linux inotify fd cleanly.
     let fd = unsafe { libc::inotify_init1(libc::IN_NONBLOCK | libc::IN_CLOEXEC) };
+    if fd < 0 {
+        return ptr::null_mut();
+    }
     Box::into_raw(Box::new(FSEventStream {
         inotify_fd: fd,
         started: false,

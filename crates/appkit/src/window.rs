@@ -49,6 +49,7 @@ pub(crate) fn default_view_state(frame: CGRect) -> ViewState {
         wants_layer: false,
         autoresizing_mask: 0,
         identifier: None,
+        flipped: false,
     }
 }
 
@@ -235,6 +236,14 @@ pub(crate) extern "C" fn nswindow_set_content_view(this: Id, _cmd: Sel, view: Id
     if !view.is_null() {
         let _ = unloved_objc::objc_retain(view);
     }
+    let prev_view = if let Ok(st) = state().lock() {
+        st.window_data
+            .get(&(this as usize))
+            .map(|w| w.content_view)
+            .unwrap_or(0)
+    } else {
+        0
+    };
     let view_frame = if !view.is_null() {
         state()
             .lock()
@@ -295,6 +304,9 @@ pub(crate) extern "C" fn nswindow_set_content_view(this: Id, _cmd: Sel, view: Id
                 );
             }
         }
+    }
+    if prev_view != 0 && prev_view != view as usize {
+        unloved_objc::objc_release(prev_view as Id);
     }
 }
 
@@ -399,6 +411,14 @@ pub(crate) extern "C" fn nswindow_set_frame_display(this: Id, _cmd: Sel, frame: 
 }
 
 pub(crate) extern "C" fn nswindow_set_content_view_controller(this: Id, _cmd: Sel, vc: Id) {
+    let prev_vc = if let Ok(st) = state().lock() {
+        st.window_data
+            .get(&(this as usize))
+            .map(|w| w.content_view_controller)
+            .unwrap_or(0)
+    } else {
+        0
+    };
     if !vc.is_null() {
         // Retain controller for the lifetime of the window so FlutterViewController is not disposed.
         let _ = unloved_objc::objc_retain(vc);
@@ -420,6 +440,9 @@ pub(crate) extern "C" fn nswindow_set_content_view_controller(this: Id, _cmd: Se
         send0(vc, sel_register_name(c"viewWillAppear".as_ptr()));
         send0(vc, sel_register_name(c"viewDidAppear".as_ptr()));
     }
+    if prev_vc != 0 && prev_vc != vc as usize {
+        unloved_objc::objc_release(prev_vc as Id);
+    }
 }
 
 pub(crate) extern "C" fn nswindow_content_view_controller(this: Id, _cmd: Sel) -> Id {
@@ -438,7 +461,12 @@ pub(crate) extern "C" fn nswindow_scale_factor(_this: Id, _cmd: Sel) -> f64 {
     1.0
 }
 
-pub(crate) extern "C" fn nswindow_screen(_this: Id, _cmd: Sel) -> Id {
+pub(crate) extern "C" fn nswindow_screen(this: Id, _cmd: Sel) -> Id {
+    if let Ok(mut st) = state().lock() {
+        if let Some(w) = st.window_data.get(&(this as usize)) {
+            st.host_size = Some((w.frame.size.width, w.frame.size.height));
+        }
+    }
     let cls = unsafe { unloved_objc::objc_get_class(c"NSScreen".as_ptr()) };
     if cls.is_null() {
         return ptr::null_mut();

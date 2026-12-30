@@ -445,12 +445,26 @@ extern "C" fn swift_duration_seconds(secs: f64) -> SwiftDuration {
     }
 }
 
-extern "C" fn core_alloc_box() -> *mut c_void {
+extern "C" fn core_alloc_box(
+    _a: usize,
+    _b: usize,
+    _c: usize,
+    _d: usize,
+    _e: usize,
+    _f: usize,
+) -> *mut c_void {
     let md = crate::resolve_swift_symbol("_$sSiN").unwrap_or(0) as *const c_void;
     swift_alloc_object(md, 64, 7)
 }
 
-extern "C" fn core_zero() -> usize {
+extern "C" fn core_zero(
+    _a: usize,
+    _b: usize,
+    _c: usize,
+    _d: usize,
+    _e: usize,
+    _f: usize,
+) -> usize {
     0
 }
 

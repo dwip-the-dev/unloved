@@ -78,10 +78,117 @@ fn finish_container(frame: Frame) -> usize {
 }
 
 pub fn parse_plist_file(path: &Path) -> Option<Id> {
+    if let Ok(value) = plist::Value::from_file(path) {
+        return plist_value_to_id(&value);
+    }
     let data = std::fs::read(path).ok()?;
-    // Binary plists start with "bplist"; Stats configs are XML today.
-    let text = String::from_utf8_lossy(&data);
-    parse_plist_xml(&text)
+    let text = std::str::from_utf8(&data).ok()?;
+    parse_plist_xml(text)
+}
+
+fn plist_value_to_id(value: &plist::Value) -> Option<Id> {
+    match value {
+        plist::Value::Array(items) => {
+            let arr = unloved_corefoundation::cf_array_create_mutable(
+                std::ptr::null(),
+                items.len() as isize,
+                std::ptr::null(),
+            );
+            for item in items {
+                let v = plist_value_to_id(item)?;
+                unloved_corefoundation::cf_array_append_value(arr, v as *const std::ffi::c_void);
+            }
+            Some(arr as Id)
+        }
+        plist::Value::Dictionary(dict) => {
+            let d = unloved_corefoundation::cf_dictionary_create_mutable(
+                std::ptr::null(),
+                dict.len() as isize,
+                std::ptr::null(),
+                std::ptr::null(),
+            );
+            for (k, v) in dict {
+                let key = unloved_corefoundation::cfstring_from_str(k);
+                let val = plist_value_to_id(v)?;
+                unloved_corefoundation::cf_dictionary_set_value(
+                    d,
+                    key.cast(),
+                    val as *const std::ffi::c_void,
+                );
+            }
+            Some(d as Id)
+        }
+        plist::Value::Boolean(b) => Some(unloved_corefoundation::bool_singleton(*b) as Id),
+        plist::Value::Data(bytes) => {
+            let data = unsafe {
+                unloved_corefoundation::cf_data_create(
+                    std::ptr::null(),
+                    bytes.as_ptr(),
+                    bytes.len() as isize,
+                )
+            };
+            Some(data.cast_mut().cast())
+        }
+        plist::Value::Date(d) => {
+            Some(unloved_corefoundation::cfstring_from_str(&d.to_xml_format()).cast_mut().cast())
+        }
+        plist::Value::Real(r) => {
+            let v = *r;
+            Some(
+                unsafe {
+                    unloved_corefoundation::cf_number_create(
+                        std::ptr::null(),
+                        6,
+                        (&raw const v).cast(),
+                    )
+                }
+                .cast_mut()
+                .cast(),
+            )
+        }
+        plist::Value::Integer(i) => {
+            if let Some(v) = i.as_signed() {
+                Some(
+                    unsafe {
+                        unloved_corefoundation::cf_number_create(
+                            std::ptr::null(),
+                            4,
+                            (&raw const v).cast(),
+                        )
+                    }
+                    .cast_mut()
+                    .cast(),
+                )
+            } else if let Some(v) = i.as_unsigned() {
+                let iv = v as i64;
+                Some(
+                    unsafe {
+                        unloved_corefoundation::cf_number_create(
+                            std::ptr::null(),
+                            4,
+                            (&raw const iv).cast(),
+                        )
+                    }
+                    .cast_mut()
+                    .cast(),
+                )
+            } else {
+                None
+            }
+        }
+        plist::Value::String(s) => Some(unloved_corefoundation::cfstring_from_str(s).cast_mut().cast()),
+        plist::Value::Uid(u) => {
+            let v = u.get() as i64;
+            Some(
+                unsafe {
+                    unloved_corefoundation::cf_number_create(std::ptr::null(), 4, (&raw const v).cast())
+                }
+                .cast_mut()
+                .cast(),
+            )
+        }
+        &_ => None,
+    }
 }
 
 pub fn parse_plist_xml(xml: &str) -> Option<Id> {

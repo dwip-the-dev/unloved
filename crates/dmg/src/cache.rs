@@ -73,12 +73,37 @@ pub fn fingerprint_dmg(path: &Path) -> Result<String, DmgError> {
     Ok(format!("{safe_stem}-{:016x}", hasher.finish()))
 }
 
+fn safe_app_name(name: &str) -> bool {
+    !name.is_empty()
+        && name != "."
+        && name != ".."
+        && !name.contains('/')
+        && !name.contains('\\')
+        && !name.contains('\0')
+        && !name.contains(':')
+}
+
 /// Returns the cached bundle path if a completed extraction already exists.
 #[must_use]
 pub fn lookup_cached_app(entry_dir: &Path, app_name: &str) -> Option<PathBuf> {
+    if !safe_app_name(app_name) {
+        return None;
+    }
     let marker = entry_dir.join(MARKER_FILE);
     let app_path = entry_dir.join(app_name);
-    if marker.is_file() && app_path.is_dir() {
+    // Validate the marker content matches the requested app name so a tampered
+    // marker cannot redirect cache reuse to an arbitrary directory.
+    let marker_ok = std::fs::read_to_string(&marker)
+        .ok()
+        .map(|s| s.trim() == app_name)
+        .unwrap_or(false);
+    if marker_ok && app_path.is_dir() {
+        // Contain the resolved path inside entry_dir.
+        if let (Ok(base), Ok(resolved)) = (entry_dir.canonicalize(), app_path.canonicalize()) {
+            if !resolved.starts_with(&base) {
+                return None;
+            }
+        }
         Some(app_path)
     } else {
         None
@@ -87,6 +112,9 @@ pub fn lookup_cached_app(entry_dir: &Path, app_name: &str) -> Option<PathBuf> {
 
 /// Marks a DMG cache entry as completely extracted.
 pub fn write_complete_marker(entry_dir: &Path, app_name: &str) -> Result<(), DmgError> {
+    if !safe_app_name(app_name) {
+        return Err(DmgError::UnsafePath(app_name.to_string()));
+    }
     fs::write(entry_dir.join(MARKER_FILE), app_name)?;
     Ok(())
 }
@@ -96,7 +124,7 @@ pub fn write_complete_marker(entry_dir: &Path, app_name: &str) -> Result<(), Dmg
 pub fn read_complete_marker(entry_dir: &Path) -> Option<String> {
     let name = fs::read_to_string(entry_dir.join(MARKER_FILE)).ok()?;
     let trimmed = name.trim();
-    if trimmed.is_empty() {
+    if trimmed.is_empty() || !safe_app_name(trimmed) {
         None
     } else {
         Some(trimmed.to_string())

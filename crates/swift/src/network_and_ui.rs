@@ -378,11 +378,14 @@ extern "C" fn swift_url_is_file_url(_url: Id) -> bool {
 extern "C" fn swift_url_appending_component(comp_a: u64, comp_b: u64, url: Id) -> Id {
     let base = if !url.is_null() {
         let cf = unloved_corefoundation::cf_url_copy_file_system_path(url.cast_const().cast(), 0);
-        if !cf.is_null() {
-            cfstring_to_rust(cf).unwrap_or_default()
+        let out = if !cf.is_null() {
+            let s = cfstring_to_rust(cf).unwrap_or_default();
+            unloved_corefoundation::cf_release(cf.cast());
+            s
         } else {
             cfstring_to_rust(url.cast()).unwrap_or_default()
-        }
+        };
+        out
     } else {
         String::new()
     };
@@ -440,7 +443,18 @@ extern "C" {
 }
 
 extern "C" fn swift_url_appending_path(comp_a: u64, comp_b: u64, _is_dir: bool, url: Id) -> Id {
-    let base = cfstring_to_rust(url.cast()).unwrap_or_default();
+    let base = if !url.is_null() {
+        let cf = unloved_corefoundation::cf_url_copy_file_system_path(url.cast_const().cast(), 0);
+        if !cf.is_null() {
+            let s = cfstring_to_rust(cf).unwrap_or_default();
+            unloved_corefoundation::cf_release(cf.cast());
+            s
+        } else {
+            cfstring_to_rust(url.cast()).unwrap_or_default()
+        }
+    } else {
+        String::new()
+    };
     let comp = swift_string_to_rust(SwiftString {
         count_and_flags: comp_a,
         object: comp_b,
@@ -907,8 +921,9 @@ extern "C" fn swift_fatal_set_hashable(md: *const c_void) -> ! {
 }
 
 pub(crate) fn alloc_set_storage(min_cap: usize, element_md: *const c_void) -> *mut c_void {
+    let min_cap = min_cap.min(1 << 20);
     let mut scale: u8 = 1;
-    while (1usize << scale) < min_cap.saturating_mul(2).max(4) {
+    while scale < 24 && (1usize << scale) < min_cap.saturating_mul(2).max(4) {
         scale += 1;
     }
     let bucket_count = 1usize << scale;
@@ -917,7 +932,9 @@ pub(crate) fn alloc_set_storage(min_cap: usize, element_md: *const c_void) -> *m
         && (elem_md_addr & 7) == 0
     {
         let vwt_ptr = unsafe { *element_md.cast::<usize>().offset(-1) };
-        if (0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&vwt_ptr) && (vwt_ptr & 7) == 0 {
+        if (0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&vwt_ptr) && (vwt_ptr & 7) == 0
+            && crate::abi::is_addr_readable(vwt_ptr, 10 * std::mem::size_of::<usize>())
+        {
             let stride = unsafe { *(vwt_ptr as *const usize).add(9) }; // ValueWitnessTable::stride
             stride.clamp(8, 64)
         } else {
@@ -927,9 +944,15 @@ pub(crate) fn alloc_set_storage(min_cap: usize, element_md: *const c_void) -> *m
         16
     };
     let bitset_words = bucket_count.div_ceil(64);
-    let header_bytes = 0x38 + bitset_words * 8;
+    let header_bytes = match 0x38usize.checked_add(bitset_words.checked_mul(8).unwrap_or(usize::MAX)) {
+        Some(v) => v,
+        None => return (&raw const crate::overlays::SWIFT_EMPTY_SET_SINGLETON) as *mut c_void,
+    };
     let elems_offset = (header_bytes + 15) & !15;
-    let total_bytes = elems_offset + bucket_count * elem_stride;
+    let total_bytes = match elems_offset.checked_add(bucket_count.checked_mul(elem_stride).unwrap_or(usize::MAX)) {
+        Some(v) if v <= (1 << 30) => v,
+        _ => return (&raw const crate::overlays::SWIFT_EMPTY_SET_SINGLETON) as *mut c_void,
+    };
     let storage = swift_alloc_object(crate::overlays::MD_SET.metadata_ptr(), total_bytes, 7);
     if storage.is_null() {
         return (&raw const crate::overlays::SWIFT_EMPTY_SET_SINGLETON) as *mut c_void;
@@ -1003,18 +1026,28 @@ extern "C" fn swift_set_storage_copy() {
 }
 
 pub(crate) fn alloc_dict_storage(min_cap: usize) -> *mut c_void {
+    let min_cap = min_cap.min(1 << 20);
     let mut scale: u8 = 1;
-    while (1usize << scale) < min_cap.saturating_mul(2).max(4) {
+    while scale < 24 && (1usize << scale) < min_cap.saturating_mul(2).max(4) {
         scale += 1;
     }
     let bucket_count = 1usize << scale;
     let bitset_words = bucket_count.div_ceil(64);
-    let header_bytes = 0x40 + bitset_words * 8;
+    let header_bytes = match 0x40usize.checked_add(bitset_words.checked_mul(8).unwrap_or(usize::MAX)) {
+        Some(v) => v,
+        None => return (&raw const crate::overlays::SWIFT_EMPTY_DICTIONARY_SINGLETON) as *mut c_void,
+    };
     let keys_offset = (header_bytes + 15) & !15;
     // Reserve 40 bytes per key slot so `[AnyHashable: Any]` (40-byte keys)
     // never overlaps `rawValues` even when allocated without key metadata.
-    let vals_offset = keys_offset + bucket_count * 40;
-    let total_bytes = vals_offset + bucket_count * 32;
+    let vals_offset = match keys_offset.checked_add(bucket_count.checked_mul(40).unwrap_or(usize::MAX)) {
+        Some(v) => v,
+        None => return (&raw const crate::overlays::SWIFT_EMPTY_DICTIONARY_SINGLETON) as *mut c_void,
+    };
+    let total_bytes = match vals_offset.checked_add(bucket_count.checked_mul(32).unwrap_or(usize::MAX)) {
+        Some(v) if v <= (1 << 30) => v,
+        _ => return (&raw const crate::overlays::SWIFT_EMPTY_DICTIONARY_SINGLETON) as *mut c_void,
+    };
     let storage = swift_alloc_object(
         crate::overlays::MD_DICTIONARY.metadata_ptr(),
         total_bytes,

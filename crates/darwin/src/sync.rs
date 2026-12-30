@@ -143,19 +143,31 @@ pub unsafe extern "C" fn darwin_os_unfair_lock_assert_owner(lock: *const AtomicU
 unsafe fn ensure_linux_mutex(m: *mut DarwinPthreadMutex) -> *mut libc::pthread_mutex_t {
     // SAFETY: Caller guarantees `m` is valid.
     let m_ref = unsafe { &mut *m };
-    if m_ref.sig == DARWIN_MUTEX_SIG_INIT || m_ref.sig != INITIALIZED_TAG {
-        let mut zero_mutex: libc::pthread_mutex_t = unsafe { std::mem::zeroed() };
-        // SAFETY: Initializes a default Linux pthread_mutex_t inside `opaque`.
-        unsafe {
-            libc::pthread_mutex_init(&raw mut zero_mutex, ptr::null());
-            ptr::write_unaligned(
-                m_ref.opaque.as_mut_ptr().cast::<libc::pthread_mutex_t>(),
-                zero_mutex,
-            );
+    let sig_atom = unsafe { &*(&raw mut (*m).sig).cast::<AtomicI64>() };
+    loop {
+        let cur = sig_atom.load(Ordering::Acquire);
+        if cur == INITIALIZED_TAG {
+            return m_ref.opaque.as_mut_ptr().cast::<libc::pthread_mutex_t>();
         }
-        m_ref.sig = INITIALIZED_TAG;
+        if sig_atom
+            .compare_exchange(cur, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let mut zero_mutex: libc::pthread_mutex_t = unsafe { std::mem::zeroed() };
+            // SAFETY: Initializes a default Linux pthread_mutex_t inside `opaque`.
+            unsafe {
+                libc::pthread_mutex_init(&raw mut zero_mutex, ptr::null());
+                ptr::write_unaligned(
+                    m_ref.opaque.as_mut_ptr().cast::<libc::pthread_mutex_t>(),
+                    zero_mutex,
+                );
+            }
+            sig_atom.store(INITIALIZED_TAG, Ordering::Release);
+            return m_ref.opaque.as_mut_ptr().cast::<libc::pthread_mutex_t>();
+        }
+        // SAFETY: Yield while another thread finishes initialization.
+        unsafe { libc::sched_yield() };
     }
-    m_ref.opaque.as_mut_ptr().cast::<libc::pthread_mutex_t>()
 }
 
 /// # Safety
@@ -414,19 +426,31 @@ pub unsafe extern "C" fn darwin_pthread_cond_broadcast(cond: *mut DarwinPthreadC
 unsafe fn ensure_linux_rwlock(rw: *mut DarwinPthreadRwlock) -> *mut libc::pthread_rwlock_t {
     // SAFETY: Caller guarantees `rw` is valid.
     let rw_ref = unsafe { &mut *rw };
-    if rw_ref.sig == DARWIN_RWLOCK_SIG_INIT || rw_ref.sig != INITIALIZED_TAG {
-        let mut lock: libc::pthread_rwlock_t = unsafe { std::mem::zeroed() };
-        // SAFETY: Initializes `pthread_rwlock_t` inside `opaque`.
-        unsafe {
-            libc::pthread_rwlock_init(&raw mut lock, ptr::null());
-            ptr::write_unaligned(
-                rw_ref.opaque.as_mut_ptr().cast::<libc::pthread_rwlock_t>(),
-                lock,
-            );
+    let sig_atom = unsafe { &*(&raw mut (*rw).sig).cast::<AtomicI64>() };
+    loop {
+        let cur = sig_atom.load(Ordering::Acquire);
+        if cur == INITIALIZED_TAG {
+            return rw_ref.opaque.as_mut_ptr().cast::<libc::pthread_rwlock_t>();
         }
-        rw_ref.sig = INITIALIZED_TAG;
+        if sig_atom
+            .compare_exchange(cur, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            let mut lock: libc::pthread_rwlock_t = unsafe { std::mem::zeroed() };
+            // SAFETY: Initializes `pthread_rwlock_t` inside `opaque`.
+            unsafe {
+                libc::pthread_rwlock_init(&raw mut lock, ptr::null());
+                ptr::write_unaligned(
+                    rw_ref.opaque.as_mut_ptr().cast::<libc::pthread_rwlock_t>(),
+                    lock,
+                );
+            }
+            sig_atom.store(INITIALIZED_TAG, Ordering::Release);
+            return rw_ref.opaque.as_mut_ptr().cast::<libc::pthread_rwlock_t>();
+        }
+        // SAFETY: Yield while another thread finishes initialization.
+        unsafe { libc::sched_yield() };
     }
-    rw_ref.opaque.as_mut_ptr().cast::<libc::pthread_rwlock_t>()
 }
 
 /// # Safety

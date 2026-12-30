@@ -14,23 +14,18 @@ pub(crate) extern "C" fn nsurl_path(this: Id, _cmd: Sel) -> Id {
         .cast()
 }
 
-static NSURL_CSTR_CACHE: std::sync::OnceLock<
-    std::sync::Mutex<std::collections::HashMap<usize, std::ffi::CString>>,
-> = std::sync::OnceLock::new();
-
 pub(crate) extern "C" fn nsurl_file_system_representation(this: Id, _cmd: Sel) -> *const c_char {
     let path = nsurl_path(this, ptr::null());
-    let Some(s) = cfstring_to_rust(path.cast()) else {
-        return c"".as_ptr();
+    let result = match cfstring_to_rust(path.cast()) {
+        Some(s) => std::ffi::CString::new(s)
+            .unwrap_or_else(|_| std::ffi::CString::new("").unwrap())
+            .into_raw(),
+        None => c"".as_ptr(),
     };
-    let cache =
-        NSURL_CSTR_CACHE.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()));
-    let mut map = cache.lock().unwrap();
-    map.entry(this as usize)
-        .or_insert_with(|| {
-            std::ffi::CString::new(s).unwrap_or_else(|_| std::ffi::CString::new("").unwrap())
-        })
-        .as_ptr()
+    if !path.is_null() {
+        unloved_corefoundation::cf_release(path.cast());
+    }
+    result
 }
 
 pub(crate) extern "C" fn nsurl_path_extension(this: Id, _cmd: Sel) -> Id {

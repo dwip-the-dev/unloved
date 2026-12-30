@@ -1214,7 +1214,12 @@ unsafe fn realize_single_guest_class_depth(
             .read()
             .ok()
             .is_some_and(|reg| reg.classes.contains_key(&super_addr));
-        if !super_known {
+        if !super_known
+            && (0x10000..0x0000_8000_0000_0000).contains(&super_addr)
+            && (super_addr & 7) == 0
+        {
+            // SAFETY: `super_addr` passed the same validity gate used for class
+            // pointers elsewhere; only then is it safe to inspect its header.
             let super_ro = unsafe { (*(super_addr as *const ObjcClass)).bits & FAST_DATA_MASK };
             if super_ro != 0 {
                 unsafe {

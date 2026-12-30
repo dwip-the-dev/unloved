@@ -840,7 +840,7 @@ extern "C" fn nsvc_init_with_nib(this: Id, _cmd: Sel, _nib: Id, _bundle: Id) -> 
 
 extern "C" fn nsvc_load_view(this: Id, _cmd: Sel) {
     let key = this as usize;
-    if vc_views().lock().unwrap().contains_key(&key) {
+    if vc_views().lock().ok().map(|m| m.contains_key(&key)).unwrap_or(false) {
         return;
     }
     let view_cls = unsafe { unloved_objc::objc_get_class(c"NSView".as_ptr()) };
@@ -848,12 +848,14 @@ extern "C" fn nsvc_load_view(this: Id, _cmd: Sel) {
         return;
     }
     let v = unloved_objc::objc_alloc_instance(view_cls);
-    vc_views().lock().unwrap().insert(key, v as usize);
+    if let Ok(mut m) = vc_views().lock() {
+        m.insert(key, v as usize);
+    }
 }
 
 extern "C" fn nsvc_view(this: Id, _cmd: Sel) -> Id {
     let key = this as usize;
-    if let Some(&v) = vc_views().lock().unwrap().get(&key) {
+    if let Some(v) = vc_views().lock().ok().and_then(|m| m.get(&key).copied()) {
         return v as Id;
     }
     let load_sel = unloved_objc::sel_register_name(c"loadView".as_ptr());
@@ -861,7 +863,7 @@ extern "C" fn nsvc_view(this: Id, _cmd: Sel) -> Id {
         std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
     };
     send0(this, load_sel);
-    if let Some(&v) = vc_views().lock().unwrap().get(&key) {
+    if let Some(v) = vc_views().lock().ok().and_then(|m| m.get(&key).copied()) {
         return v as Id;
     }
     let view_cls = unsafe { unloved_objc::objc_get_class(c"NSView".as_ptr()) };
@@ -869,7 +871,9 @@ extern "C" fn nsvc_view(this: Id, _cmd: Sel) -> Id {
         return ptr::null_mut();
     }
     let v = unloved_objc::objc_alloc_instance(view_cls);
-    vc_views().lock().unwrap().insert(key, v as usize);
+    if let Ok(mut m) = vc_views().lock() {
+        m.insert(key, v as usize);
+    }
     v
 }
 
@@ -877,10 +881,11 @@ extern "C" fn nsvc_set_view(this: Id, _cmd: Sel, view: Id) {
     if !view.is_null() {
         let _ = unloved_objc::objc_retain(view);
     }
-    let prev = vc_views()
-        .lock()
-        .unwrap()
-        .insert(this as usize, view as usize);
+    let prev = if let Ok(mut m) = vc_views().lock() {
+        m.insert(this as usize, view as usize)
+    } else {
+        None
+    };
     if let Some(old) = prev {
         if old != 0 && old != view as usize {
             unloved_objc::objc_release(old as Id);
@@ -916,7 +921,7 @@ pub extern "C" fn appkit_accessibility_unignored_ancestor(element: Id) -> Id {
 }
 
 extern "C" fn nsvc_is_view_loaded(this: Id, _cmd: Sel) -> bool {
-    vc_views().lock().unwrap().contains_key(&(this as usize))
+    vc_views().lock().ok().map(|m| m.contains_key(&(this as usize))).unwrap_or(false)
 }
 
 #[derive(Clone, Debug)]
@@ -1222,20 +1227,20 @@ extern "C" fn calayer_set_contents_scale(this: Id, _cmd: Sel, scale: f64) {
     } else {
         1.0
     };
-    CALAYER_CONTENTS_SCALE
+    if let Ok(mut m) = CALAYER_CONTENTS_SCALE
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
         .lock()
-        .unwrap()
-        .insert(this as usize, val);
+    {
+        m.insert(this as usize, val);
+    }
 }
 
 extern "C" fn calayer_get_contents_scale(this: Id, _cmd: Sel) -> f64 {
     CALAYER_CONTENTS_SCALE
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
         .lock()
-        .unwrap()
-        .get(&(this as usize))
-        .copied()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).copied())
         .unwrap_or(1.0)
 }
 
@@ -1245,11 +1250,12 @@ extern "C" fn calayer_class_layer(cls: Id, _cmd: Sel) -> Id {
 
 extern "C" fn calayer_set_contents(this: Id, _cmd: Sel, contents: Id) {
     let addr = contents as usize;
-    CALAYER_CONTENTS
+    if let Ok(mut m) = CALAYER_CONTENTS
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
         .lock()
-        .unwrap()
-        .insert(this as usize, addr);
+    {
+        m.insert(this as usize, addr);
+    }
     // Flutter assigns an IOSurfaceRef to `CALayer.contents`; publish its pixels.
     if addr != 0 {
         unloved_metal::publish_iosurface(addr);
@@ -1260,9 +1266,8 @@ extern "C" fn calayer_get_contents(this: Id, _cmd: Sel) -> Id {
     CALAYER_CONTENTS
         .get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
         .lock()
-        .unwrap()
-        .get(&(this as usize))
-        .copied()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).copied())
         .unwrap_or(0) as Id
 }
 
@@ -2587,7 +2592,7 @@ pub fn resolve_quartzcore_or_extended_appkit(normalized: &str) -> Option<usize> 
     ) {
         static EXTRA: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
         let map = EXTRA.get_or_init(|| Mutex::new(HashMap::new()));
-        let mut guard = map.lock().unwrap();
+        let Ok(mut guard) = map.lock() else { return None; };
         let slot = *guard.entry(normalized.to_string()).or_insert_with(|| {
             let p = cfstring_from_str(normalized);
             Box::into_raw(Box::new(p)) as usize

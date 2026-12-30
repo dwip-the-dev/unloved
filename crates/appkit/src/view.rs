@@ -268,14 +268,31 @@ pub(crate) extern "C" fn nsview_layer(this: Id, _cmd: Sel) -> Id {
 }
 
 pub(crate) extern "C" fn nsview_window(this: Id, _cmd: Sel) -> Id {
-    if let Ok(st) = state().lock() {
-        for (&win_id, w) in &st.window_data {
-            if w.content_view == this as usize {
-                return win_id as Id;
-            }
+    // Walk the superview chain to find the owning window's content view.
+    let mut chain: Vec<usize> = Vec::new();
+    let mut cur = this as usize;
+    for _ in 0..64 {
+        if cur == 0 {
+            break;
         }
-        if let Some(&first_win) = st.windows.first() {
-            return first_win as Id;
+        if chain.contains(&cur) {
+            break;
+        }
+        chain.push(cur);
+        let next = state()
+            .lock()
+            .ok()
+            .and_then(|st| st.view_data.get(&cur).map(|v| v.superview))
+            .unwrap_or(0);
+        cur = next;
+    }
+    if let Ok(st) = state().lock() {
+        for view in &chain {
+            for (&win_id, w) in &st.window_data {
+                if w.content_view == *view {
+                    return win_id as Id;
+                }
+            }
         }
     }
     ptr::null_mut()
@@ -312,8 +329,22 @@ pub(crate) fn nsview_origin_in_window(view: usize) -> CGPoint {
     }
     CGPoint { x: ox, y: oy }
 }
-pub(crate) extern "C" fn nsview_is_flipped(_this: Id, _cmd: Sel) -> bool {
-    false
+pub(crate) extern "C" fn nsview_is_flipped(this: Id, _cmd: Sel) -> bool {
+    state()
+        .lock()
+        .ok()
+        .and_then(|st| st.view_data.get(&(this as usize)).map(|v| v.flipped))
+        .unwrap_or(false)
+}
+
+pub(crate) extern "C" fn nsview_set_flipped(this: Id, _cmd: Sel, flipped: bool) {
+    if let Ok(mut st) = state().lock() {
+        let entry = st
+            .view_data
+            .entry(this as usize)
+            .or_insert_with(|| default_view_state(unloved_coregraphics::CG_RECT_ZERO));
+        entry.flipped = flipped;
+    }
 }
 
 pub(crate) fn view_is_flipped(view: usize) -> bool {
@@ -636,6 +667,7 @@ pub(crate) fn register_nsview() {
             ("bounds", nsview_bounds as *const () as usize),
             ("setBounds:", nsview_set_bounds as *const () as usize),
             ("isFlipped", nsview_is_flipped as *const () as usize),
+            ("setFlipped:", nsview_set_flipped as *const () as usize),
             ("superview", nsview_superview as *const () as usize),
             ("subviews", nsview_subviews as *const () as usize),
             (

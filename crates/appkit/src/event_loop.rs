@@ -20,8 +20,7 @@ pub extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
         }
     }
 
-    let (win_id, spec, content_view, auto_close) = {
-        let st = state().lock().unwrap();
+    let (win_id, spec, content_view, auto_close) = if let Ok(st) = state().lock() {
         let win_id = st
             .windows
             .iter()
@@ -78,6 +77,8 @@ pub extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
                     .and_then(|v| v.parse().ok())
             }),
         )
+    } else {
+        (0, WindowSpec::default(), 0, None)
     };
 
     if detect_display_backend().is_none() {
@@ -213,19 +214,38 @@ pub extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
                 return false;
             }
             if let Some(ref frame) = last_frame {
-                let w = fb.width().min(frame.width);
-                let h = fb.height().min(frame.height);
-                let fb_width = fb.width();
-                let src = &frame.rgba;
-                let src_stride = frame.width * 4;
-                let dst = fb.pixels_mut();
-                for y in 0..h {
-                    let row_src = &src[y * src_stride..y * src_stride + w * 4];
-                    let row_dst = &mut dst[y * fb_width..y * fb_width + w];
-                    for (px_dst, px_src) in row_dst.iter_mut().zip(row_src.chunks_exact(4)) {
-                        *px_dst = (u32::from(px_src[0]) << 16)
-                            | (u32::from(px_src[1]) << 8)
-                            | u32::from(px_src[2]);
+                let frame_w = frame.width.max(1);
+                let frame_h = frame.height.max(1);
+                let needed = frame_w.saturating_mul(frame_h).saturating_mul(4);
+                if frame.rgba.len() < needed {
+                    warn!(
+                        "Ignoring invalid Metal PresentedFrame {}x{} ({} bytes, expected {})",
+                        frame.width,
+                        frame.height,
+                        frame.rgba.len(),
+                        needed
+                    );
+                    fb.clear(RgbaColor {
+                        r: 245,
+                        g: 246,
+                        b: 250,
+                        a: 255,
+                    });
+                } else {
+                    let w = fb.width().min(frame_w);
+                    let h = fb.height().min(frame_h);
+                    let fb_width = fb.width();
+                    let src = &frame.rgba;
+                    let src_stride = frame_w * 4;
+                    let dst = fb.pixels_mut();
+                    for y in 0..h {
+                        let row_src = &src[y * src_stride..y * src_stride + w * 4];
+                        let row_dst = &mut dst[y * fb_width..y * fb_width + w];
+                        for (px_dst, px_src) in row_dst.iter_mut().zip(row_src.chunks_exact(4)) {
+                            *px_dst = (u32::from(px_src[0]) << 16)
+                                | (u32::from(px_src[1]) << 8)
+                                | u32::from(px_src[2]);
+                        }
                     }
                 }
             } else {
@@ -350,10 +370,32 @@ pub extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
                               chars_no_mods: String,
                               repeat: bool,
                               is_key: bool| {
+            let (active_win_id, active_content_view) = state()
+                .lock()
+                .ok()
+                .map(|st| {
+                    let vis = st
+                        .windows
+                        .iter()
+                        .rev()
+                        .find(|id| st.window_data.get(id).is_some_and(|w| w.visible))
+                        .copied()
+                        .unwrap_or(win_id);
+                    let cv = if vis != 0 {
+                        st.window_data
+                            .get(&vis)
+                            .map(|w| w.content_view)
+                            .unwrap_or(content_view)
+                    } else {
+                        content_view
+                    };
+                    (vis, cv)
+                })
+                .unwrap_or((win_id, content_view));
             let event = quartzcore::create_nsevent(quartzcore::EventState {
                 event_type: ev_type,
                 location_in_window: loc,
-                window: win_id,
+                window: active_win_id,
                 window_number: 1,
                 timestamp: quartzcore::ca_current_media_time(),
                 modifier_flags: mod_flags,
@@ -371,7 +413,7 @@ pub extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
                 return;
             }
             let sel = sel_register_name(sel_name.as_ptr());
-            let target = find_event_target(win_id, content_view, loc, is_key, sel);
+            let target = find_event_target(active_win_id, active_content_view, loc, is_key, sel);
             if target != 0 {
                 // Ensure the target view and its immediate subviews match the window size if
                 // left at a stale initial size (e.g. NIB 400x500 placeholder).
@@ -419,7 +461,7 @@ pub extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
                 // Ensure the view receives focus on mouse clicks.
                 if ev_type == 1 || ev_type == 3 || ev_type == 25 {
                     if let Ok(mut st) = state().lock() {
-                        if let Some(w) = st.window_data.get_mut(&win_id) {
+                        if let Some(w) = st.window_data.get_mut(&active_win_id) {
                             w.first_responder = target;
                         }
                     }

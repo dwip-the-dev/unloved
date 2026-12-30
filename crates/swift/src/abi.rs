@@ -316,8 +316,19 @@ unsafe extern "C" fn pod_get_enum_tag_sp(
     if empty_cases == 0 || enum_ptr.is_null() {
         return 0;
     }
+    let enum_addr = enum_ptr as usize;
+    if !(0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&enum_addr) {
+        return 0;
+    }
     let (size, extra) =
         unsafe { metadata_vwt(md) }.map_or((8, 0), |v| (v.size, v.extra_inhabitant_count));
+    if size == 0 || size > 4096 {
+        return 0;
+    }
+    let access_len = size.saturating_add(1).max(8);
+    if !is_addr_readable(enum_addr, access_len) {
+        return 0;
+    }
     if empty_cases > extra {
         let extra_tag = unsafe { *enum_ptr.cast::<u8>().add(size) };
         if extra_tag != 0 {
@@ -346,11 +357,22 @@ unsafe extern "C" fn pod_store_enum_tag_sp(
     empty_cases: u32,
     md: *const c_void,
 ) {
-    if empty_cases == 0 || enum_ptr.is_null() || (enum_ptr as usize) >= 0x0000_8000_0000_0000 {
+    if empty_cases == 0 || enum_ptr.is_null() {
+        return;
+    }
+    let enum_addr = enum_ptr as usize;
+    if !(0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&enum_addr) {
         return;
     }
     let (size, extra) =
         unsafe { metadata_vwt(md) }.map_or((8, 0), |v| (v.size, v.extra_inhabitant_count));
+    if size == 0 || size > 4096 {
+        return;
+    }
+    let access_len = size.saturating_add(1).max(8);
+    if !is_addr_readable(enum_addr, access_len) {
+        return;
+    }
     if which_case == 0 {
         if empty_cases > extra {
             unsafe { *enum_ptr.cast::<u8>().add(size) = 0 };
@@ -1312,7 +1334,11 @@ pub extern "C" fn swift_get_type_by_mangled_name_in_context(
     _context: *const c_void,
     _generic_args: *const *const c_void,
 ) -> *const c_void {
-    if !type_name_start.is_null() && type_name_length > 0 {
+    if !type_name_start.is_null()
+        && type_name_length > 0
+        && type_name_length <= (1 << 20)
+        && is_addr_readable(type_name_start as usize, type_name_length)
+    {
         let bytes =
             unsafe { std::slice::from_raw_parts(type_name_start.cast::<u8>(), type_name_length) };
         if let Some(md) = crate::symbolic::resolve_symbolic_type_name(bytes) {
@@ -1382,12 +1408,16 @@ pub extern "C" fn swift_get_generic_metadata(
     args: *const *const c_void,
     description: *const c_void,
 ) -> MetadataResponse {
-    let a0 = if args.is_null() {
+    let a0 = if args.is_null()
+        || !is_addr_readable(args as usize, std::mem::size_of::<*const c_void>())
+    {
         0
     } else {
         (unsafe { *args }) as usize
     };
-    let a1 = if args.is_null() {
+    let a1 = if args.is_null()
+        || !is_addr_readable(args as usize, 2 * std::mem::size_of::<*const c_void>())
+    {
         0
     } else {
         (unsafe { *args.add(1) }) as usize
@@ -1548,32 +1578,52 @@ pub extern "C" fn swift_init_struct_metadata(
     field_types: *const *const c_void,
     field_offsets: *mut u32,
 ) {
-    if struct_md.is_null() {
+    let struct_addr = struct_md as usize;
+    if struct_md.is_null()
+        || !(0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&struct_addr)
+        || (struct_addr & 7) != 0
+    {
         return;
     }
     let mut offset: usize = 0;
     let mut max_align: usize = 0;
     let mut is_non_pod = false;
+    let field_count = num_fields.min(256);
     if !field_types.is_null() && !field_offsets.is_null() {
-        for i in 0..num_fields.min(256) {
-            let ft = unsafe { *field_types.add(i) };
-            let (sz, align_mask) = read_safe_type_layout(ft);
-            if ft as usize >= 0x10000 && (ft as usize & 7) == 0 {
-                let fl = unsafe { (*ft.cast::<TypeLayout>()).flags };
-                if (fl & VWF_IS_NON_POD) != 0 {
-                    is_non_pod = true;
+        let ft_bytes = field_count.saturating_mul(std::mem::size_of::<*const c_void>());
+        let fo_bytes = field_count.saturating_mul(std::mem::size_of::<u32>());
+        if ft_bytes == 0
+            || fo_bytes == 0
+            || !is_addr_readable(field_types as usize, ft_bytes)
+            || !is_addr_readable(field_offsets as usize, fo_bytes)
+        {
+            // fall through with no fields
+        } else {
+            'fields: for i in 0..field_count {
+                let ft = unsafe { *field_types.add(i) };
+                let (sz, align_mask) = read_safe_type_layout(ft);
+                if ft as usize >= 0x10000 && (ft as usize & 7) == 0 {
+                    if is_addr_readable(ft as usize, std::mem::size_of::<TypeLayout>()) {
+                        let fl = unsafe { (*ft.cast::<TypeLayout>()).flags };
+                        if (fl & VWF_IS_NON_POD) != 0 {
+                            is_non_pod = true;
+                        }
+                    }
                 }
+                offset = (offset + align_mask) & !align_mask;
+                if offset > u32::MAX as usize {
+                    break 'fields;
+                }
+                unsafe { *field_offsets.add(i) = offset as u32 };
+                offset = offset.saturating_add(sz);
+                max_align = max_align.max(align_mask);
             }
-            offset = (offset + align_mask) & !align_mask;
-            unsafe { *field_offsets.add(i) = offset as u32 };
-            offset += sz;
-            max_align = max_align.max(align_mask);
         }
     }
     let stride = if max_align > 0 {
         (offset + max_align) & !max_align
     } else {
-        offset
+        offset.max(1)
     };
     let mut vwt_flags = max_align as u32;
     if is_non_pod {
@@ -1836,8 +1886,23 @@ pub(crate) fn swift_type_descriptor_name(target_type: *const c_void) -> Option<&
     if !(0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&name_addr) {
         return None;
     }
-    let cstr = unsafe { std::ffi::CStr::from_ptr(name_addr as *const c_char) };
-    cstr.to_str().ok()
+    // Bounded CStr read: never trust an unbounded NUL-terminated string.
+    const MAX_NAME: usize = 4096;
+    let mut len = 0usize;
+    while len < MAX_NAME {
+        if !is_addr_readable(name_addr + len, 1) {
+            return None;
+        }
+        if unsafe { *(name_addr as *const u8).add(len) } == 0 {
+            break;
+        }
+        len += 1;
+    }
+    if len >= MAX_NAME {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(name_addr as *const u8, len) };
+    std::str::from_utf8(bytes).ok()
 }
 
 pub extern "C" fn swift_dynamic_cast(

@@ -32,6 +32,7 @@ pub const DARWIN_EHOSTUNREACH: c_int = 65;
 pub const DARWIN_ENOTEMPTY: c_int = 66;
 pub const DARWIN_ENOSYS: c_int = 78;
 pub const DARWIN_ECANCELED: c_int = 89;
+pub const DARWIN_EDEADLK: c_int = 11;
 
 thread_local! {
     static DARWIN_ERRNO: Cell<c_int> = const { Cell::new(0) };
@@ -70,6 +71,7 @@ pub fn linux_errno_to_darwin(linux_err: c_int) -> c_int {
         libc::ENOTEMPTY => DARWIN_ENOTEMPTY,
         libc::ENOSYS => DARWIN_ENOSYS,
         libc::ECANCELED => DARWIN_ECANCELED,
+        libc::EDEADLK => DARWIN_EDEADLK,
         other => other,
     }
 }
@@ -107,6 +109,7 @@ pub fn darwin_errno_to_linux(darwin_err: c_int) -> c_int {
         DARWIN_ENOTEMPTY => libc::ENOTEMPTY,
         DARWIN_ENOSYS => libc::ENOSYS,
         DARWIN_ECANCELED => libc::ECANCELED,
+        DARWIN_EDEADLK => libc::EDEADLK,
         other => other,
     }
 }

@@ -420,8 +420,13 @@ extern "C" fn string_from_utf16(ptr: *const u16, count: isize) -> SwiftString {
     if ptr.is_null() || count <= 0 {
         return rust_to_swift_string("");
     }
+    let count = (count as usize).min(1 << 20);
+    let byte_len = count.saturating_mul(2);
+    if !crate::abi::is_addr_readable(ptr as usize, byte_len) {
+        return rust_to_swift_string("");
+    }
     // SAFETY: Guest supplies valid UTF-16 slice of `count` code units.
-    let slice = unsafe { std::slice::from_raw_parts(ptr, count as usize) };
+    let slice = unsafe { std::slice::from_raw_parts(ptr, count) };
     let decoded = String::from_utf16_lossy(slice);
     rust_to_swift_string(&decoded)
 }

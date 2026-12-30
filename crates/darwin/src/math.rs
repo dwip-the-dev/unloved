@@ -367,7 +367,7 @@ pub extern "C" fn darwin_asin(x: f64) -> f64 {
     x.asin()
 }
 pub extern "C" fn darwin_asinf(x: f32) -> f32 {
-    x.sin()
+    x.asin()
 }
 pub extern "C" fn darwin_asinh(x: f64) -> f64 {
     x.asinh()

@@ -283,13 +283,19 @@ impl MappedImage {
                 .is_none()
             {
                 // SAFETY: `base_ptr` was just mapped with `mapped_len` bytes.
-                unsafe { libc::munmap(base_ptr.cast(), mapped_len) };
+                if arena.is_none() {
+                    // SAFETY: standalone mapping owned by this load attempt.
+                    unsafe { libc::munmap(base_ptr.cast(), mapped_len) };
+                }
                 return Err(LoaderError::AddressOutOfBounds(seg.vmaddr));
             }
 
             if seg_filesize > seg_vmsize {
                 // SAFETY: `base_ptr` was just mapped with `mapped_len` bytes.
-                unsafe { libc::munmap(base_ptr.cast(), mapped_len) };
+                if arena.is_none() {
+                    // SAFETY: standalone mapping owned by this load attempt.
+                    unsafe { libc::munmap(base_ptr.cast(), mapped_len) };
+                }
                 return Err(LoaderError::InvalidImage(format!(
                     "segment {} filesize ({seg_filesize}) exceeds vmsize ({seg_vmsize})",
                     seg.name
@@ -304,7 +310,10 @@ impl MappedImage {
                     .ok_or(LoaderError::AddressOutOfBounds(seg.fileoff))?;
                 let Some(src) = bytes.get(file_start..file_end) else {
                     // SAFETY: `base_ptr` was just mapped with `mapped_len` bytes.
+                    if arena.is_none() {
+                    // SAFETY: standalone mapping owned by this load attempt.
                     unsafe { libc::munmap(base_ptr.cast(), mapped_len) };
+                }
                     return Err(LoaderError::InvalidImage(format!(
                         "segment {} file data out of bounds",
                         seg.name
@@ -318,16 +327,21 @@ impl MappedImage {
                 }
             }
 
-            let host_addr = base_addr + rel_offset;
+            let host_addr = base_addr
+                .checked_add(rel_offset)
+                .ok_or(LoaderError::AddressOutOfBounds(seg.vmaddr))?;
             if (seg.initprot & VM_PROT_EXECUTE) != 0 {
-                executable_ranges.push((host_addr, host_addr + seg_vmsize));
+                let host_end = host_addr
+                    .checked_add(seg_vmsize)
+                    .ok_or(LoaderError::AddressOutOfBounds(seg.vmaddr))?;
+                executable_ranges.push((host_addr, host_end));
             }
 
             debug!(
                 "Mapped segment {} vm=0x{:x}..0x{:x} -> host=0x{:x} (prot={})",
                 seg.name,
                 seg.vmaddr,
-                seg.vmaddr + seg.vmsize,
+                seg.vmaddr.saturating_add(seg.vmsize),
                 host_addr,
                 seg.initprot
             );
@@ -349,8 +363,10 @@ impl MappedImage {
         let entry_offset_usize = usize::try_from(entry_offset)
             .map_err(|_| LoaderError::AddressOutOfBounds(preferred_entry))?;
         if entry_offset_usize >= mapped_len {
-            // SAFETY: `base_ptr` was mapped with `mapped_len` bytes.
-            unsafe { libc::munmap(base_ptr.cast(), mapped_len) };
+            if arena.is_none() {
+                // SAFETY: standalone mapping owned by this load attempt.
+                unsafe { libc::munmap(base_ptr.cast(), mapped_len) };
+            }
             return Err(LoaderError::AddressOutOfBounds(preferred_entry));
         }
 
@@ -360,7 +376,9 @@ impl MappedImage {
             mapped_len,
             preferred_base: min_vmaddr,
             slide,
-            entry_va: base_addr + entry_offset_usize,
+            entry_va: base_addr
+                .checked_add(entry_offset_usize)
+                .ok_or(LoaderError::AddressOutOfBounds(preferred_entry))? ,
             uses_main_entry: image.uses_main_entry,
             segments,
             executable_ranges,
@@ -530,8 +548,11 @@ fn host_page_size() -> usize {
 }
 
 fn align_up(val: usize, align: usize) -> usize {
+    if align == 0 {
+        return val;
+    }
     let mask = align - 1;
-    (val + mask) & !mask
+    val.saturating_add(mask) & !mask
 }
 
 fn darwin_prot_to_linux(prot: u32) -> libc::c_int {

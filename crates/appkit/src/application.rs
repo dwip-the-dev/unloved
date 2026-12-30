@@ -3,13 +3,15 @@ use super::*;
 // ---- NSApplication ----
 
 pub(crate) extern "C" fn nsapp_shared(cls: Id, _cmd: Sel) -> Id {
-    let mut st = state().lock().unwrap();
-    if st.ns_app == 0 {
-        let obj = objc_alloc_instance(cls.cast());
-        st.ns_app = obj as usize;
-        unsafe { NS_APP = st.ns_app };
+    if let Ok(mut st) = state().lock() {
+        if st.ns_app == 0 {
+            let obj = objc_alloc_instance(cls.cast());
+            st.ns_app = obj as usize;
+            unsafe { NS_APP = st.ns_app };
+        }
+        return st.ns_app as Id;
     }
-    st.ns_app as Id
+    ptr::null_mut()
 }
 
 pub(crate) extern "C" fn nsapp_set_delegate(_this: Id, _cmd: Sel, delegate: Id) {
@@ -51,8 +53,7 @@ pub(crate) extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
         }
     }
 
-    let (win_id, spec, content_view, auto_close) = {
-        let st = state().lock().unwrap();
+    let (win_id, spec, content_view, auto_close) = if let Ok(st) = state().lock() {
         let win_id = st
             .windows
             .iter()
@@ -109,6 +110,8 @@ pub(crate) extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
                     .and_then(|v| v.parse().ok())
             }),
         )
+    } else {
+        (0, WindowSpec::default(), 0, None)
     };
 
     if detect_display_backend().is_none() {
@@ -244,19 +247,38 @@ pub(crate) extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
                 return false;
             }
             if let Some(ref frame) = last_frame {
-                let w = fb.width().min(frame.width);
-                let h = fb.height().min(frame.height);
-                let fb_width = fb.width();
-                let src = &frame.rgba;
-                let src_stride = frame.width * 4;
-                let dst = fb.pixels_mut();
-                for y in 0..h {
-                    let row_src = &src[y * src_stride..y * src_stride + w * 4];
-                    let row_dst = &mut dst[y * fb_width..y * fb_width + w];
-                    for (px_dst, px_src) in row_dst.iter_mut().zip(row_src.chunks_exact(4)) {
-                        *px_dst = (u32::from(px_src[0]) << 16)
-                            | (u32::from(px_src[1]) << 8)
-                            | u32::from(px_src[2]);
+                let frame_w = frame.width.max(1);
+                let frame_h = frame.height.max(1);
+                let needed = frame_w.saturating_mul(frame_h).saturating_mul(4);
+                if frame.rgba.len() < needed {
+                    warn!(
+                        "Ignoring invalid Metal PresentedFrame {}x{} ({} bytes, expected {})",
+                        frame.width,
+                        frame.height,
+                        frame.rgba.len(),
+                        needed
+                    );
+                    fb.clear(RgbaColor {
+                        r: 245,
+                        g: 246,
+                        b: 250,
+                        a: 255,
+                    });
+                } else {
+                    let w = fb.width().min(frame_w);
+                    let h = fb.height().min(frame_h);
+                    let fb_width = fb.width();
+                    let src = &frame.rgba;
+                    let src_stride = frame_w * 4;
+                    let dst = fb.pixels_mut();
+                    for y in 0..h {
+                        let row_src = &src[y * src_stride..y * src_stride + w * 4];
+                        let row_dst = &mut dst[y * fb_width..y * fb_width + w];
+                        for (px_dst, px_src) in row_dst.iter_mut().zip(row_src.chunks_exact(4)) {
+                            *px_dst = (u32::from(px_src[0]) << 16)
+                                | (u32::from(px_src[1]) << 8)
+                                | u32::from(px_src[2]);
+                        }
                     }
                 }
             } else {

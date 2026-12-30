@@ -349,12 +349,23 @@ pub(crate) extern "C" fn nsscreen_main(cls: Id, _cmd: Sel) -> Id {
 }
 
 pub(crate) extern "C" fn nsscreen_frame(_this: Id, _cmd: Sel) -> CGRect {
+    let (w, h) = state()
+        .lock()
+        .ok()
+        .and_then(|st| {
+            st.host_size.or_else(|| {
+                st.window_data
+                    .values()
+                    .next()
+                    .map(|w| (w.frame.size.width, w.frame.size.height))
+            })
+        })
+        .unwrap_or((1920.0, 1080.0));
+    let w = if w > 1.0 { w } else { 1920.0 };
+    let h = if h > 1.0 { h } else { 1080.0 };
     CGRect {
         origin: CGPoint { x: 0.0, y: 0.0 },
-        size: CGSize {
-            width: 1920.0,
-            height: 1080.0,
-        },
+        size: CGSize { width: w, height: h },
     }
 }
 

@@ -460,15 +460,39 @@ impl HfsPlusVolume {
 
         let mut logical_pos = 0u64;
         for ext in extents {
-            let ext_bytes = u64::from(ext.block_count) * block_size;
-            if target_off >= logical_pos + ext_bytes {
-                logical_pos += ext_bytes;
+            let ext_bytes = match u64::from(ext.block_count).checked_mul(block_size) {
+                Some(v) if v > 0 => v,
+                _ => return Err(DmgError::Corrupt("invalid HFS+ extent size".into())),
+            };
+            let ext_end = match logical_pos.checked_add(ext_bytes) {
+                Some(v) => v,
+                None => return Err(DmgError::Corrupt("HFS+ extent range overflow".into())),
+            };
+            if target_off >= ext_end {
+                // Guard against overlapping/out-of-order extents.
+                if ext_end < logical_pos {
+                    return Err(DmgError::Corrupt("HFS+ extent overlap".into()));
+                }
+                logical_pos = ext_end;
                 continue;
             }
+            if target_off < logical_pos {
+                return Err(DmgError::Corrupt("HFS+ extent overlap or underflow".into()));
+            }
             let in_ext = target_off - logical_pos;
+            if in_ext >= ext_bytes {
+                return Err(DmgError::Corrupt("HFS+ extent underflow".into()));
+            }
             let avail = (ext_bytes - in_ext) as usize;
             let take = remaining.min(avail);
-            let phys = u64::from(ext.start_block) * block_size + in_ext;
+            let phys = match u64::from(ext.start_block).checked_mul(block_size) {
+                Some(v) => match v.checked_add(in_ext) {
+                    Some(p) => p,
+                    None => return Err(DmgError::Corrupt("HFS+ physical offset overflow".into())),
+                },
+                None => return Err(DmgError::Corrupt("HFS+ physical offset overflow".into())),
+            };
+            // Contain reads within the underlying image; read_exact_at validates bounds.
             self.image
                 .read_exact_at(phys, &mut out[written..written + take])?;
             written += take;
@@ -477,7 +501,7 @@ impl HfsPlusVolume {
             if remaining == 0 {
                 return Ok(out);
             }
-            logical_pos += ext_bytes;
+            logical_pos = ext_end;
         }
         Err(DmgError::Corrupt(format!(
             "HFS+ fork for CNID {file_id} ended early at offset {target_off}"

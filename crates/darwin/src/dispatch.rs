@@ -5,7 +5,8 @@ use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_int, c_long, c_void, CStr};
 use std::ptr;
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, OnceLock};
+use std::mem::MaybeUninit;
+use std::sync::{Condvar, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
 const BLOCK_IS_GLOBAL: c_int = 1 << 28;
@@ -365,7 +366,24 @@ pub struct DispatchQueue {
 }
 
 #[unsafe(no_mangle)]
-pub static mut DISPATCH_MAIN_Q: usize = 0;
+pub static mut DISPATCH_MAIN_Q: MaybeUninit<DispatchQueue> = MaybeUninit::uninit();
+
+fn ensure_dispatch_main_queue() {
+    static INIT: Once = Once::new();
+    INIT.call_once(|| {
+        // SAFETY: Initialize the global main queue object in place exactly once.
+        unsafe {
+            std::ptr::write(
+                (&raw mut DISPATCH_MAIN_Q).cast(),
+                DispatchQueue {
+                    label: "com.apple.main.dispatch-queue".to_string(),
+                    is_main: true,
+                    tasks: Mutex::new(VecDeque::new()),
+                },
+            );
+        }
+    });
+}
 
 fn main_queue_backlog() -> &'static Mutex<VecDeque<usize>> {
     static Q: OnceLock<Mutex<VecDeque<usize>>> = OnceLock::new();
@@ -620,7 +638,7 @@ pub unsafe extern "C" fn darwin_dispatch_semaphore_wait(
     let now_ns = monotonic_nanos();
     let wait_ns = if timeout > now_ns {
         timeout - now_ns
-    } else if timeout < 10_000_000_000 {
+    } else if timeout < now_ns / 2 || timeout < 10_000_000_000 {
         timeout
     } else {
         0
@@ -688,21 +706,60 @@ pub unsafe extern "C" fn darwin_dispatch_group_leave(group: *mut DispatchGroup) 
 /// `group` must have been returned by [`darwin_dispatch_group_create`].
 pub unsafe extern "C" fn darwin_dispatch_group_wait(
     group: *mut DispatchGroup,
-    _timeout: u64,
+    timeout: u64,
 ) -> c_long {
     if group.is_null() {
         return 0;
     }
     // SAFETY: Valid `DispatchGroup*`.
     let g = unsafe { &*group };
+
+    // DISPATCH_TIME_FOREVER = !0u64.
+    if timeout == u64::MAX {
+        let Ok(mut guard) = g.mu.lock() else {
+            return -1;
+        };
+        while guard.load(Ordering::Acquire) > 0 {
+            let Ok(next) = g.cv.wait(guard) else {
+                return -1;
+            };
+            guard = next;
+        }
+        return 0;
+    }
+
+    if timeout == 0 {
+        let Ok(guard) = g.mu.lock() else {
+            return -1;
+        };
+        return if guard.load(Ordering::Acquire) == 0 { 0 } else { 1 };
+    }
+
+    let now_ns = monotonic_nanos();
+    let wait_ns = if timeout > now_ns {
+        timeout - now_ns
+    } else if timeout < now_ns / 2 || timeout < 10_000_000_000 {
+        timeout
+    } else {
+        0
+    };
+    let deadline = Instant::now() + Duration::from_nanos(wait_ns);
+
     let Ok(mut guard) = g.mu.lock() else {
         return -1;
     };
     while guard.load(Ordering::Acquire) > 0 {
-        let Ok(next) = g.cv.wait(guard) else {
+        let now = Instant::now();
+        if now >= deadline {
+            return 1;
+        }
+        let Ok((next, res)) = g.cv.wait_timeout(guard, deadline - now) else {
             return -1;
         };
         guard = next;
+        if res.timed_out() && guard.load(Ordering::Acquire) > 0 {
+            return 1;
+        }
     }
     0
 }
@@ -761,24 +818,83 @@ pub unsafe extern "C" fn darwin_dispatch_async_f(
 /// # Safety
 /// `block` must point to a valid Apple block literal.
 pub unsafe extern "C" fn darwin_dispatch_after(
-    _when: u64,
+    when: u64,
     queue: *mut c_void,
     block: *const c_void,
 ) {
-    // SAFETY: Schedule copied block cleanly on target queue thread.
-    unsafe { darwin_dispatch_async(queue.cast(), block) };
+    if block.is_null() {
+        return;
+    }
+    // SAFETY: Copy the caller's block immediately so it survives the delay.
+    let copied = unsafe { darwin_block_copy(block) };
+    if copied.is_null() {
+        return;
+    }
+    let addr = copied as usize;
+    let queue_usize = queue as usize;
+    let when_copy = when;
+    std::thread::spawn(move || {
+        let now_ns = monotonic_nanos();
+        let delay_ns = if when_copy == u64::MAX {
+            return;
+        } else if when_copy > now_ns {
+            when_copy - now_ns
+        } else if when_copy < now_ns / 2 || when_copy < 10_000_000_000 {
+            when_copy
+        } else {
+            0
+        };
+        if delay_ns > 0 {
+            std::thread::sleep(Duration::from_nanos(delay_ns));
+        }
+        // SAFETY: Dispatch the copied block to the target queue.
+        unsafe {
+            let q = queue_usize as *mut DispatchQueue;
+            let main_q_addr = (&raw const DISPATCH_MAIN_Q) as usize;
+            let is_main = q.is_null() || queue_usize == main_q_addr || (!q.is_null() && (*q).is_main);
+            if is_main {
+                if let Ok(mut qq) = main_queue_backlog().lock() {
+                    qq.push_back(addr);
+                }
+            } else {
+                std::thread::spawn(move || invoke_and_release_block(addr as *mut c_void));
+            }
+        }
+    });
 }
 
 /// # Safety
 /// `work` must be a valid C callback expecting `context`.
 pub unsafe extern "C" fn darwin_dispatch_after_f(
-    _when: u64,
+    when: u64,
     queue: *mut c_void,
     context: *mut c_void,
     work: Option<unsafe extern "C" fn(*mut c_void)>,
 ) {
-    // SAFETY: Dispatches C callback on queue thread.
-    unsafe { darwin_dispatch_async_f(queue, context, work) };
+    let Some(cb) = work else {
+        return;
+    };
+    let ctx_addr = context as usize;
+    let cb_addr = cb as usize;
+    let queue_usize = queue as usize;
+    let when_copy = when;
+    std::thread::spawn(move || {
+        let now_ns = monotonic_nanos();
+        let delay_ns = if when_copy == u64::MAX {
+            return;
+        } else if when_copy > now_ns {
+            when_copy - now_ns
+        } else if when_copy < now_ns / 2 || when_copy < 10_000_000_000 {
+            when_copy
+        } else {
+            0
+        };
+        if delay_ns > 0 {
+            std::thread::sleep(Duration::from_nanos(delay_ns));
+        }
+        let f: unsafe extern "C" fn(*mut c_void) = unsafe { std::mem::transmute(cb_addr) };
+        unsafe { darwin_dispatch_async_f(queue_usize as *mut c_void, ctx_addr as *mut c_void, Some(f)) };
+    });
 }
 
 /// # Safety
@@ -831,7 +947,10 @@ pub fn resolve_dispatch_symbol(symbol_name: &str) -> Option<usize> {
         "_Block_release" => darwin_block_release as *const () as usize,
         "_Block_object_assign" => darwin_block_object_assign as *const () as usize,
         "_Block_object_dispose" => darwin_block_object_dispose as *const () as usize,
-        "_dispatch_main_q" => (&raw const DISPATCH_MAIN_Q) as usize,
+        "_dispatch_main_q" => {
+            ensure_dispatch_main_queue();
+            (&raw const DISPATCH_MAIN_Q) as usize
+        }
         "_dispatch_queue_attr_concurrent" => {
             (&raw const DISPATCH_QUEUE_ATTR_CONCURRENT_OBJ) as usize
         }

@@ -290,9 +290,9 @@ mod tests {
 
     #[test]
     fn pasteboard_stores_and_reads_utf8_text() {
-        let before = pb_state().lock().unwrap().change_count;
+        let before = pb_state().lock().ok().map(|s| s.change_count).unwrap_or(0);
         set_text_internal(TYPE_NS_STRING, "hello maccy", false);
-        let after = pb_state().lock().unwrap().change_count;
+        let after = pb_state().lock().ok().map(|s| s.change_count).unwrap_or(0);
         assert!(after > before);
         assert_eq!(
             get_text_internal(TYPE_UTF8_PLAIN).as_deref(),

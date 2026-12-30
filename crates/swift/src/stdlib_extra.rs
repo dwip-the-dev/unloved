@@ -58,9 +58,18 @@ unsafe fn vwt_of(md: *const c_void) -> Option<&'static ValueWitnessTable> {
 }
 
 pub extern "C" fn swift_alloc_box(md: *const c_void) -> BoxPair {
-    let (size, align_mask) =
-        unsafe { vwt_of(md) }.map_or((8, 7), |v| (v.size.max(8), (v.flags & 0xFF) as usize));
-    let total = 16usize + size;
+    let (size, align_mask) = unsafe { vwt_of(md) }.map_or((8, 7), |v| {
+        (v.size.max(8).min(1 << 20), (v.flags & 0xFF) as usize)
+    });
+    let total = match 16usize.checked_add(size) {
+        Some(v) if v <= (1 << 24) => v,
+        _ => {
+            return BoxPair {
+                object: ptr::null_mut(),
+                value: ptr::null_mut(),
+            }
+        }
+    };
     let obj = swift_alloc_object(md, total, align_mask.max(7));
     let val = if obj.is_null() {
         ptr::null_mut()
@@ -187,9 +196,24 @@ pub extern "C" fn swift_allocate_generic_class_metadata(
                         let name_rel = ptr::read_unaligned(name_field as *const i32);
                         let name_str = if name_rel != 0 {
                             let name_va = name_field.wrapping_add(name_rel as isize as usize);
-                            std::ffi::CStr::from_ptr(name_va as *const std::ffi::c_char)
-                                .to_string_lossy()
-                                .into_owned()
+                            // Bounded CStr read.
+                            let mut len = 0usize;
+                            while len < 4096 {
+                                if !crate::abi::is_addr_readable(name_va + len, 1) {
+                                    break;
+                                }
+                                if *(name_va as *const u8).add(len) == 0 {
+                                    break;
+                                }
+                                len += 1;
+                            }
+                            if len >= 4096 {
+                                "SwiftGenericClass".to_string()
+                            } else {
+                                let bytes =
+                                    std::slice::from_raw_parts(name_va as *const u8, len);
+                                String::from_utf8_lossy(bytes).into_owned()
+                            }
                         } else {
                             "SwiftGenericClass".to_string()
                         };

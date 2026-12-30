@@ -450,7 +450,9 @@ impl DynamicLinker {
             unit.mapped.finalize_protections()?;
             executable_ranges.extend_from_slice(unit.mapped.executable_ranges());
             let start_addr = unit.mapped.base_addr();
-            let end_addr = start_addr + unit.mapped.mapped_len();
+            let end_addr = start_addr
+                .checked_add(unit.mapped.mapped_len())
+                .ok_or_else(|| LinkerError::MalformedMetadata("mapped range overflow".into()))?;
             let header_addr = unit
                 .image
                 .segments
@@ -497,29 +499,49 @@ impl DynamicLinker {
 
         // LevelDB's PosixLogger::Logv formats thread ids through C++
         // stream/locale facets not yet emulated in `libcxx.rs`. Disable that
-        // diagnostic logging entry point so LevelDB opens cleanly.
+        // diagnostic logging entry point so LevelDB opens cleanly. Resolve the
+        // function by symbol name (version-independent) and bounds-check the
+        // patch site before writing.
         for unit in &units {
             if !unit.path.contains("Kit.framework") {
                 continue;
             }
-            let addr = unit.mapped.base_addr().wrapping_add(0x175940);
-            let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize };
-            let page_size = if page_size == 0 { 4096 } else { page_size };
-            let page = addr & !(page_size - 1);
-            unsafe {
-                libc::mprotect(
-                    page as *mut libc::c_void,
-                    page_size,
-                    libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
-                );
-                *(addr as *mut u8) = 0xC3; // ret
-                libc::mprotect(
-                    page as *mut libc::c_void,
-                    page_size,
-                    libc::PROT_READ | libc::PROT_EXEC,
-                );
+            for sym in &unit.image.symbols {
+                if sym.is_undefined
+                    || !(sym.name.contains("PosixLogger") && sym.name.contains("Logv"))
+                {
+                    continue;
+                }
+                let Some(patch_ptr) = unit.mapped.resolve_guest_va(sym.n_value) else {
+                    continue;
+                };
+                let addr = patch_ptr as usize;
+                let base = unit.mapped.base_addr();
+                let mapped_len = unit.mapped.mapped_len();
+                if addr < base || addr.saturating_add(1) > base.saturating_add(mapped_len) {
+                    continue;
+                }
+                let page_size = unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize };
+                let page_size = if page_size == 0 { 4096 } else { page_size };
+                let page = addr & !(page_size - 1);
+                if page.saturating_add(page_size) > base.saturating_add(mapped_len) {
+                    continue;
+                }
+                unsafe {
+                    libc::mprotect(
+                        page as *mut libc::c_void,
+                        page_size,
+                        libc::PROT_READ | libc::PROT_WRITE | libc::PROT_EXEC,
+                    );
+                    *(addr as *mut u8) = 0xC3; // ret
+                    libc::mprotect(
+                        page as *mut libc::c_void,
+                        page_size,
+                        libc::PROT_READ | libc::PROT_EXEC,
+                    );
+                }
+                tracing::info!("Patched PosixLogger::Logv at {:#x}", addr);
             }
-            tracing::info!("Patched PosixLogger::Logv at {:#x}", addr);
         }
 
         install_guest_dl_hooks();
@@ -839,7 +861,9 @@ pub(crate) fn read_x86_64_macho_file(path: &Path) -> Result<(MachOImage, Vec<u8>
                 .find(|s| s.architecture == Architecture::X86_64 && s.image.is_some())
                 .ok_or_else(|| LinkerError::NoX86_64Slice(path.to_path_buf()))?;
             let start = slice.offset as usize;
-            let end = start + slice.size as usize;
+            let end = start
+                .checked_add(slice.size as usize)
+                .ok_or_else(|| LinkerError::NoX86_64Slice(path.to_path_buf()))?;
             let sub = bytes
                 .get(start..end)
                 .ok_or_else(|| LinkerError::NoX86_64Slice(path.to_path_buf()))?
@@ -934,9 +958,15 @@ fn setup_tlv_for_unit(
     // Each TLVDescriptor is 24 bytes: [thunk: u64, key: u64, offset: u64].
     let desc_count = (tv_sec.size as usize) / 24;
     for i in 0..desc_count {
-        let desc_va = tv_sec.addr.wrapping_add((i * 24) as u64);
+        let desc_va = tv_sec
+            .addr
+            .checked_add((i as u64).saturating_mul(24))
+            .ok_or_else(|| LinkerError::MalformedMetadata("TLV descriptor overflow".into()))?;
         mapped.write_u64_at_guest_va(desc_va, thunk_addr)?;
-        mapped.write_u64_at_guest_va(desc_va + 8, tlv_key as u64)?;
+        let desc_va2 = desc_va.checked_add(8).ok_or_else(|| {
+            LinkerError::MalformedMetadata("TLV descriptor overflow".into())
+        })?;
+        mapped.write_u64_at_guest_va(desc_va2, tlv_key as u64)?;
     }
     debug!("Initialized {desc_count} Mach-O TLV descriptors (key={tlv_key})");
     Ok(())
@@ -974,7 +1004,10 @@ fn collect_initializers(
             if sec.sectname == "__mod_init_func" {
                 let count = (sec.size as usize) / 8;
                 for i in 0..count {
-                    let va = sec.addr.wrapping_add((i * 8) as u64);
+                    let va = sec
+                        .addr
+                        .checked_add((i as u64).saturating_mul(8))
+                        .ok_or_else(|| LinkerError::MalformedMetadata("section va overflow".into()))?;
                     let fn_ptr = mapped.read_u64_at_guest_va(va)? as usize;
                     if fn_ptr != 0 {
                         out.push(fn_ptr);
@@ -983,7 +1016,10 @@ fn collect_initializers(
             } else if sec.sectname == "__init_offsets" {
                 let count = (sec.size as usize) / 4;
                 for i in 0..count {
-                    let va = sec.addr.wrapping_add((i * 4) as u64);
+                    let va = sec
+                        .addr
+                        .checked_add((i as u64).saturating_mul(4))
+                        .ok_or_else(|| LinkerError::MalformedMetadata("section va overflow".into()))?;
                     let raw = mapped.read_u64_at_guest_va(va)?;
                     let offset = (raw & 0xffff_ffff) as usize;
                     if offset != 0 {
@@ -1140,7 +1176,12 @@ fn apply_chained_fixups_with_guest(
         as usize;
 
     for seg_idx in 0..seg_count {
-        let seg_off_entry = read_u32_le(starts, 4 + seg_idx * 4)
+        let seg_off_entry_off = 4usize
+            .checked_add(seg_idx.checked_mul(4).ok_or_else(|| {
+                LinkerError::MalformedMetadata("chained seg index overflow".into())
+            })?)
+            .ok_or_else(|| LinkerError::MalformedMetadata("chained seg offset overflow".into()))?;
+        let seg_off_entry = read_u32_le(starts, seg_off_entry_off)
             .ok_or_else(|| LinkerError::MalformedMetadata("seg_info_offset out of bounds".into()))?
             as usize;
         if seg_off_entry == 0 {
@@ -1167,7 +1208,12 @@ fn apply_chained_fixups_with_guest(
         }
 
         for page_idx in 0..page_count {
-            let page_start_val = read_u16_le(seg_info, 22 + page_idx * 2).ok_or_else(|| {
+            let page_start_off = 22usize
+                .checked_add(page_idx.checked_mul(2).ok_or_else(|| {
+                    LinkerError::MalformedMetadata("chained page index overflow".into())
+                })?)
+                .ok_or_else(|| LinkerError::MalformedMetadata("chained page offset overflow".into()))?;
+            let page_start_val = read_u16_le(seg_info, page_start_off).ok_or_else(|| {
                 LinkerError::MalformedMetadata("chained page_start out of bounds".into())
             })?;
             if page_start_val == DYLD_CHAINED_PTR_START_NONE {
@@ -1179,7 +1225,14 @@ fn apply_chained_fixups_with_guest(
                 ));
             }
 
-            let mut cur_off = segment_offset + page_idx * page_size + (page_start_val as usize);
+            let mut cur_off = segment_offset
+                .checked_add(page_idx.checked_mul(page_size).ok_or_else(|| {
+                    LinkerError::MalformedMetadata("chained page offset overflow".into())
+                })?)
+                .and_then(|v| v.checked_add(page_start_val as usize))
+                .ok_or_else(|| {
+                    LinkerError::MalformedMetadata("chained cursor offset overflow".into())
+                })?;
             loop {
                 let raw = mapped.read_u64_at_image_offset(cur_off)?;
                 let is_bind = ((raw >> 63) & 1) != 0;
@@ -1256,7 +1309,13 @@ fn parse_chained_imports(
     for idx in 0..imports_count {
         match imports_format {
             DYLD_CHAINED_IMPORT => {
-                let off = imports_offset + idx * 4;
+                let off = imports_offset
+                    .checked_add(idx.checked_mul(4).ok_or_else(|| {
+                        LinkerError::MalformedMetadata("chained import index overflow".into())
+                    })?)
+                    .ok_or_else(|| {
+                        LinkerError::MalformedMetadata("chained import offset overflow".into())
+                    })?;
                 let raw = read_u32_le(fixups, off).ok_or_else(|| {
                     LinkerError::MalformedMetadata("chained import out of bounds".into())
                 })?;
@@ -1276,7 +1335,13 @@ fn parse_chained_imports(
                 });
             }
             DYLD_CHAINED_IMPORT_ADDEND => {
-                let off = imports_offset + idx * 8;
+                let off = imports_offset
+                    .checked_add(idx.checked_mul(8).ok_or_else(|| {
+                        LinkerError::MalformedMetadata("chained import index overflow".into())
+                    })?)
+                    .ok_or_else(|| {
+                        LinkerError::MalformedMetadata("chained import offset overflow".into())
+                    })?;
                 let raw = read_u32_le(fixups, off).ok_or_else(|| {
                     LinkerError::MalformedMetadata("chained import addend out of bounds".into())
                 })?;
@@ -1297,11 +1362,20 @@ fn parse_chained_imports(
                 });
             }
             DYLD_CHAINED_IMPORT_ADDEND64 => {
-                let off = imports_offset + idx * 16;
+                let off = imports_offset
+                    .checked_add(idx.checked_mul(16).ok_or_else(|| {
+                        LinkerError::MalformedMetadata("chained import index overflow".into())
+                    })?)
+                    .ok_or_else(|| {
+                        LinkerError::MalformedMetadata("chained import offset overflow".into())
+                    })?;
                 let raw = read_u64_le(fixups, off).ok_or_else(|| {
                     LinkerError::MalformedMetadata("chained import addend64 out of bounds".into())
                 })?;
-                let addend = read_u64_le(fixups, off + 8).unwrap() as i64;
+                let addend_off = off.checked_add(8).ok_or_else(|| {
+                    LinkerError::MalformedMetadata("chained import addend offset overflow".into())
+                })?;
+                let addend = read_u64_le(fixups, addend_off).unwrap() as i64;
                 let lib_ordinal = (raw & 0xffff) as i16 as i32;
                 let weak = ((raw >> 16) & 1) != 0;
                 let name_off = (raw >> 32) as usize;
@@ -1341,7 +1415,9 @@ fn apply_dyld_info_opcodes_with_guest(
 ) -> Result<(), LinkerError> {
     if info.rebase_size > 0 {
         let start = info.rebase_off as usize;
-        let end = start + info.rebase_size as usize;
+        let end = start
+            .checked_add(info.rebase_size as usize)
+            .ok_or_else(|| LinkerError::MalformedMetadata("dyld rebase opcodes out of bounds".into()))?;
         let stream = bytes.get(start..end).ok_or_else(|| {
             LinkerError::MalformedMetadata("dyld rebase opcodes out of bounds".into())
         })?;
@@ -1355,7 +1431,9 @@ fn apply_dyld_info_opcodes_with_guest(
     ] {
         if sz > 0 {
             let start = off as usize;
-            let end = start + sz as usize;
+            let end = start
+                .checked_add(sz as usize)
+                .ok_or_else(|| LinkerError::MalformedMetadata("dyld bind opcodes out of bounds".into()))?;
             let stream = bytes.get(start..end).ok_or_else(|| {
                 LinkerError::MalformedMetadata("dyld bind opcodes out of bounds".into())
             })?;
@@ -1520,7 +1598,12 @@ fn run_bind_opcodes(
                     LinkerError::MalformedMetadata("unterminated bind symbol name".into())
                 })?;
                 symbol_name = String::from_utf8_lossy(&rest[..nul]).into_owned();
-                pos += nul + 1;
+                pos = pos
+                    .checked_add(nul)
+                    .and_then(|v| v.checked_add(1))
+                    .ok_or_else(|| {
+                        LinkerError::MalformedMetadata("bind symbol name offset overflow".into())
+                    })?;
             }
             0x50 => {}
             0x60 => addend = read_sleb128(stream, &mut pos)?,
@@ -1829,7 +1912,7 @@ extern "C" fn guest_macho_dlopen(
         return std::ptr::null_mut();
     };
     let base = mapped.base_addr();
-    let end = base + mapped.mapped_len();
+    let end = base.saturating_add(mapped.mapped_len());
     let header = image
         .segments
         .iter()

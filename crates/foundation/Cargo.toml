@@ -17,3 +17,4 @@ unloved-corefoundation.workspace = true
 unloved-darwin.workspace = true
 unloved-objc.workspace = true
 quick-xml = "0.41"
+plist = "1"

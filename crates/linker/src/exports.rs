@@ -85,13 +85,15 @@ fn walk_node(
         ));
     }
     let mut pos = offset;
-    let terminal_size = read_uleb128(trie, &mut pos)? as usize;
+    let terminal_size = usize::try_from(read_uleb128(trie, &mut pos)?)
+        .map_err(|_| LinkerError::MalformedMetadata("terminal size overflow".into()))?;
 
     if terminal_size > 0 {
         let mut tpos = pos;
         let flags = read_uleb128(trie, &mut tpos)?;
         if (flags & EXPORT_SYMBOL_FLAGS_REEXPORT) != 0 {
-            let lib_ordinal = read_uleb128(trie, &mut tpos)? as i32;
+            let lib_ordinal = i32::try_from(read_uleb128(trie, &mut tpos)?)
+                .map_err(|_| LinkerError::MalformedMetadata("library ordinal overflow".into()))?;
             let rest = trie.get(tpos..).ok_or_else(|| {
                 LinkerError::MalformedMetadata("truncated reexport name in export trie".into())
             })?;
@@ -127,7 +129,9 @@ fn walk_node(
         }
     }
 
-    pos += terminal_size;
+    pos = pos
+        .checked_add(terminal_size)
+        .ok_or_else(|| LinkerError::MalformedMetadata("export trie offset overflow".into()))?;
     let child_count = *trie
         .get(pos)
         .ok_or_else(|| LinkerError::MalformedMetadata("truncated export trie child count".into()))?
@@ -143,7 +147,8 @@ fn walk_node(
         })?;
         let edge = String::from_utf8_lossy(&rest[..nul]);
         pos += nul + 1;
-        let child_offset = read_uleb128(trie, &mut pos)? as usize;
+        let child_offset = usize::try_from(read_uleb128(trie, &mut pos)?)
+            .map_err(|_| LinkerError::MalformedMetadata("child offset overflow".into()))?;
         if child_offset >= trie.len() {
             return Err(LinkerError::MalformedMetadata(
                 "export trie child offset out of bounds".into(),

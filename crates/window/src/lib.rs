@@ -463,9 +463,8 @@ impl ApplicationHandler for DesktopApp {
                 managed.window.request_redraw();
             }
             WindowEvent::CursorMoved { position, .. } => {
-                let scale = managed.window.scale_factor().max(0.01);
-                let x = position.x / scale;
-                let y = position.y / scale;
+                let x = position.x;
+                let y = position.y;
                 if let Some(cb) = managed.on_input.as_mut() {
                     cb(InputEvent::CursorMoved { x, y });
                 }
@@ -524,8 +523,7 @@ impl ApplicationHandler for DesktopApp {
                         (f64::from(x) * 24.0, f64::from(y) * 24.0, false)
                     }
                     MouseScrollDelta::PixelDelta(pos) => {
-                        let scale = managed.window.scale_factor().max(0.01);
-                        (pos.x / scale, pos.y / scale, true)
+                        (pos.x, pos.y, true)
                     }
                 };
                 if let Some(cb) = managed.on_input.as_mut() {
@@ -674,9 +672,25 @@ impl ApplicationHandler for DesktopApp {
 /// Detects the active Linux display backend from environment variables.
 #[must_use]
 pub fn detect_display_backend() -> Option<DisplayBackend> {
-    if std::env::var_os("WAYLAND_DISPLAY").is_some() {
-        Some(DisplayBackend::Wayland)
-    } else if std::env::var_os("DISPLAY").is_some() {
+    if let Some(wayland) = std::env::var_os("WAYLAND_DISPLAY") {
+        let socket = std::path::PathBuf::from(&wayland);
+        let socket = if socket.is_absolute() {
+            socket
+        } else {
+            std::env::var_os("XDG_RUNTIME_DIR")
+                .map(|dir| std::path::PathBuf::from(dir).join(&wayland))
+                .unwrap_or(socket)
+        };
+        if socket.exists() {
+            return Some(DisplayBackend::Wayland);
+        }
+        // Fall back to X11 when the Wayland socket is unavailable.
+        if std::env::var_os("DISPLAY").is_some() {
+            return Some(DisplayBackend::X11);
+        }
+        return None;
+    }
+    if std::env::var_os("DISPLAY").is_some() {
         Some(DisplayBackend::X11)
     } else {
         None

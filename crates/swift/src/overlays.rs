@@ -237,8 +237,13 @@ pub extern "C" fn swift_string_with_cstring(
         count_and_flags: str_count_and_flags,
         object: str_obj,
     });
-    let cstr = std::ffi::CString::new(s).unwrap_or_else(|_| std::ffi::CString::new("").unwrap());
-    unsafe { body_fn(result_buf, cstr.as_ptr(), body_ctx) };
+    // Preserve interior NUL bytes: `CString` rejects them, which previously
+    // collapsed the whole string to an empty C string. Build a raw,
+    // null-terminated buffer instead so the callee sees the full contents.
+    let mut bytes = s.into_bytes();
+    bytes.push(0);
+    unsafe { body_fn(result_buf, bytes.as_ptr().cast(), body_ctx) };
+    drop(bytes);
 }
 
 /// Return pair `(ArrayStorage*, *mut Element)` in `(RAX, RDX)` for `_$ss27_allocateUninitializedArrayySayxG_BptBwlF`.

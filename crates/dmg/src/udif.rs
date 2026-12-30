@@ -296,11 +296,20 @@ impl DiskImage {
                 let mut comp = vec![0u8; comp_len];
                 self.file.seek(SeekFrom::Start(comp_pos))?;
                 self.file.read_exact(&mut comp)?;
-                let mut dec = ZlibDecoder::new(&comp[..]);
+                let dec = ZlibDecoder::new(&comp[..]);
                 let mut out = Vec::with_capacity(expected_len);
-                dec.read_to_end(&mut out).map_err(|e| {
+                // Cap expansion to the expected run size (+1 to detect overflow).
+                let mut limited = dec.take(expected_len as u64 + 1);
+                limited.read_to_end(&mut out).map_err(|e| {
                     DmgError::Corrupt(format!("zlib decompression failed in run {run_idx}: {e}"))
                 })?;
+                if out.len() != expected_len {
+                    return Err(DmgError::Corrupt(format!(
+                        "zlib decompression size mismatch in run {run_idx}: got {} expected {}",
+                        out.len(),
+                        expected_len
+                    )));
+                }
                 out
             }
             other => {

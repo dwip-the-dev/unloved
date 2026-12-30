@@ -1022,8 +1022,12 @@ fn ns_locale_ids() -> &'static Mutex<HashMap<usize, String>> {
     NS_LOCALE_IDS.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn lock_locale_ids() -> std::sync::MutexGuard<'static, std::collections::HashMap<usize, String>> {
+    ns_locale_ids().lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+}
+
 fn locale_id_for(obj: Id) -> String {
-    let guard = ns_locale_ids().lock().unwrap();
+    let guard = lock_locale_ids();
     guard
         .get(&(obj as usize))
         .cloned()
@@ -1032,7 +1036,7 @@ fn locale_id_for(obj: Id) -> String {
 
 extern "C" fn nslocale_init_with_identifier(this: Id, _cmd: Sel, identifier: Id) -> Id {
     let ident = cfstring_to_rust(identifier.cast()).unwrap_or_else(|| "en_US".to_string());
-    ns_locale_ids().lock().unwrap().insert(this as usize, ident);
+    lock_locale_ids().insert(this as usize, ident);
     this
 }
 
@@ -1041,12 +1045,12 @@ extern "C" fn nslocale_current_locale(_cls: Id, _cmd: Sel) -> Id {
     let obj = *CURRENT_LOCALE.get_or_init(|| {
         let cls = unsafe { unloved_objc::objc_get_class(c"NSLocale".as_ptr()) };
         let obj = unloved_objc::objc_alloc_instance(cls) as usize;
-        ns_locale_ids()
-            .lock()
-            .unwrap()
-            .insert(obj, "en_US".to_string());
+        lock_locale_ids().insert(obj, "en_US".to_string());
         obj
     });
+    // Keep one owning reference in the cache and hand callers an additional
+    // retained reference so releasing the returned object cannot free it.
+    unloved_objc::objc_retain(obj as Id);
     obj as Id
 }
 

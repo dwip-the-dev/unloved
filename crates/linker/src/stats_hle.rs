@@ -163,11 +163,29 @@ pub fn read_linux_thermal_sensors() -> Vec<(String, f64)> {
     out
 }
 
-unsafe extern "C" fn io_service_matching(name: *const c_char) -> *const c_void {
-    if name.is_null() {
-        return ptr::null();
+fn bounded_cstr(ptr: *const c_char, max: usize) -> Option<String> {
+    if ptr.is_null() {
+        return None;
     }
-    let s = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+    let mut len = 0usize;
+    while len < max {
+        let byte = unsafe { *ptr.add(len) as u8 };
+        if byte == 0 {
+            break;
+        }
+        len += 1;
+    }
+    if len == max {
+        return None;
+    }
+    let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), len) };
+    Some(String::from_utf8_lossy(bytes).into_owned())
+}
+
+unsafe extern "C" fn io_service_matching(name: *const c_char) -> *const c_void {
+    let Some(s) = bounded_cstr(name, 256) else {
+        return ptr::null();
+    };
     let dict = cf_dictionary_create_mutable(ptr::null(), 0, ptr::null(), ptr::null());
     cf_dictionary_set_value(
         dict,
@@ -178,10 +196,9 @@ unsafe extern "C" fn io_service_matching(name: *const c_char) -> *const c_void {
 }
 
 unsafe extern "C" fn io_service_name_matching(name: *const c_char) -> *const c_void {
-    if name.is_null() {
+    let Some(s) = bounded_cstr(name, 256) else {
         return ptr::null();
-    }
-    let s = unsafe { CStr::from_ptr(name) }.to_string_lossy();
+    };
     let dict = cf_dictionary_create_mutable(ptr::null(), 0, ptr::null(), ptr::null());
     cf_dictionary_set_value(
         dict,
@@ -196,10 +213,9 @@ unsafe extern "C" fn io_bsd_name_matching(
     _options: u32,
     bsd_name: *const c_char,
 ) -> *const c_void {
-    if bsd_name.is_null() {
+    let Some(s) = bounded_cstr(bsd_name, 256) else {
         return ptr::null();
-    }
-    let s = unsafe { CStr::from_ptr(bsd_name) }.to_string_lossy();
+    };
     let dict = cf_dictionary_create_mutable(ptr::null(), 0, ptr::null(), ptr::null());
     cf_dictionary_set_value(
         dict,
@@ -335,10 +351,22 @@ extern "C" fn sc_network_interface_bsd_name(iface: *const c_void) -> *const c_vo
     iface
 }
 
+fn safe_iface_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= 64
+        && !name.contains("..")
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
 extern "C" fn sc_network_interface_mac(iface: *const c_void) -> *const c_void {
     let Some(name) = unloved_corefoundation::cfstring_to_rust(iface) else {
         return ptr::null();
     };
+    if !safe_iface_name(&name) {
+        return ptr::null();
+    }
     let mac = std::fs::read_to_string(format!("/sys/class/net/{name}/address"))
         .unwrap_or_default()
         .trim()
@@ -354,6 +382,9 @@ extern "C" fn sc_network_interface_type(iface: *const c_void) -> *const c_void {
     let Some(name) = unloved_corefoundation::cfstring_to_rust(iface) else {
         return cfstring_from_str("Ethernet");
     };
+    if !safe_iface_name(&name) {
+        return cfstring_from_str("Ethernet");
+    }
     let wireless = std::path::Path::new(&format!("/sys/class/net/{name}/wireless")).exists();
     if wireless {
         cfstring_from_str("IEEE80211")
@@ -488,10 +519,15 @@ unsafe extern "C" fn swift_dynamic_cast_class_uncond(
 
 extern "C" fn swift_project_box(obj: *mut c_void) -> *mut c_void {
     if obj.is_null() {
-        ptr::null_mut()
-    } else {
-        unsafe { obj.cast::<u8>().add(16).cast() }
+        return ptr::null_mut();
     }
+    let addr = obj as usize;
+    // Basic validation: aligned pointer and no overflow when advancing to the
+    // project box field 16 bytes into the heap object.
+    if addr % 8 != 0 || addr.checked_add(16).is_none() {
+        return ptr::null_mut();
+    }
+    unsafe { obj.cast::<u8>().add(16).cast() }
 }
 
 extern "C" fn cstring_empty() -> *const c_char {

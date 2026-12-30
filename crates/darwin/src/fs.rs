@@ -3,7 +3,7 @@
 use std::ffi::{c_char, c_int, c_uint, c_void};
 use std::ptr;
 
-use crate::errno::{set_darwin_errno, sync_darwin_errno_from_host, DARWIN_ENOSYS};
+use crate::errno::{linux_errno_to_darwin, set_darwin_errno, sync_darwin_errno_from_host, DARWIN_ENOSYS};
 
 // Darwin `open(2)` flags (`<sys/fcntl.h>`).
 const DARWIN_O_ACCMODE: c_int = 0x0003;
@@ -15,6 +15,10 @@ const DARWIN_O_EXCL: c_int = 0x0800;
 const DARWIN_O_CLOEXEC: c_int = 0x0100_0000;
 
 // Darwin `mmap(2)` flags.
+const DARWIN_MAP_SHARED: c_int = 0x0001;
+const DARWIN_MAP_PRIVATE: c_int = 0x0002;
+const DARWIN_MAP_FIXED: c_int = 0x0010;
+const DARWIN_MAP_NORESERVE: c_int = 0x0040;
 const DARWIN_MAP_ANON: c_int = 0x1000;
 const DARWIN_MAP_JIT: c_int = 0x0800;
 
@@ -28,6 +32,8 @@ const DARWIN_F_GETLK: c_int = 7;
 const DARWIN_F_SETLK: c_int = 8;
 const DARWIN_F_SETLKW: c_int = 9;
 const DARWIN_F_DUPFD_CLOEXEC: c_int = 67;
+const DARWIN_F_NOCACHE: c_int = 48;
+const DARWIN_F_FULLFSYNC: c_int = 51;
 
 #[repr(C)]
 struct DarwinFlock {
@@ -376,7 +382,14 @@ pub extern "C" fn darwin_fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
             let linux_fl = darwin_open_flags_to_linux(arg as c_int);
             unsafe { libc::fcntl(fd, libc::F_SETFL, linux_fl) }
         }
-        51 => unsafe { libc::fsync(fd) },
+        DARWIN_F_NOCACHE => 0,
+        DARWIN_F_FULLFSYNC => {
+            let rc = unsafe { libc::fsync(fd) };
+            if rc < 0 {
+                sync_darwin_errno_from_host();
+            }
+            rc
+        }
         DARWIN_F_GETLK | DARWIN_F_SETLK | DARWIN_F_SETLKW => {
             let linux_cmd = match cmd {
                 DARWIN_F_GETLK => libc::F_GETLK,
@@ -438,7 +451,8 @@ pub extern "C" fn darwin_fcntl(fd: c_int, cmd: c_int, arg: usize) -> c_int {
 /// # Safety
 /// `path` must be a valid C string and `buf` writable for `DarwinStat`.
 pub unsafe extern "C" fn darwin_stat(path: *const c_char, buf: *mut DarwinStat) -> c_int {
-    if buf.is_null() {
+    if buf.is_null() || path.is_null() {
+        set_darwin_errno(linux_errno_to_darwin(libc::EFAULT));
         return -1;
     }
     if let Some(bytes) = virtual_file_bytes(path) {
@@ -467,7 +481,8 @@ pub unsafe extern "C" fn darwin_stat(path: *const c_char, buf: *mut DarwinStat) 
 /// # Safety
 /// `path` must be a valid C string and `buf` writable for `DarwinStat`.
 pub unsafe extern "C" fn darwin_lstat(path: *const c_char, buf: *mut DarwinStat) -> c_int {
-    if buf.is_null() {
+    if buf.is_null() || path.is_null() {
+        set_darwin_errno(linux_errno_to_darwin(libc::EFAULT));
         return -1;
     }
     // SAFETY: Zeroed stack `libc::stat`.
@@ -487,6 +502,7 @@ pub unsafe extern "C" fn darwin_lstat(path: *const c_char, buf: *mut DarwinStat)
 /// `buf` must be writable for `DarwinStat`.
 pub unsafe extern "C" fn darwin_fstat(fd: c_int, buf: *mut DarwinStat) -> c_int {
     if buf.is_null() {
+        set_darwin_errno(linux_errno_to_darwin(libc::EFAULT));
         return -1;
     }
     // SAFETY: Zeroed stack `libc::stat`.
@@ -550,11 +566,11 @@ pub unsafe extern "C" fn darwin_rename(old: *const c_char, new: *const c_char) -
 /// `path` must be a valid C string.
 pub unsafe extern "C" fn darwin_access(path: *const c_char, mode: c_int) -> c_int {
     if virtual_file_bytes(path).is_some() {
-        return if (mode & libc::W_OK) != 0 || (mode & libc::X_OK) != 0 {
-            -1
-        } else {
-            0
-        };
+        if (mode & libc::W_OK) != 0 || (mode & libc::X_OK) != 0 {
+            set_darwin_errno(linux_errno_to_darwin(libc::EACCES));
+            return -1;
+        }
+        return 0;
     }
     // SAFETY: Caller passes valid string.
     let rc = unsafe { libc::access(path, mode) };
@@ -598,9 +614,27 @@ pub unsafe extern "C" fn darwin_mmap(
     fd: c_int,
     offset: i64,
 ) -> *mut c_void {
-    let mut linux_flags = flags & !(DARWIN_MAP_ANON | DARWIN_MAP_JIT);
+    // Translate only Darwin flags with a Linux equivalent; mask out Darwin-only bits
+    // (MAP_JIT, MAP_NOCACHE, MAP_NOEXTEND, MAP_HASSEMAPHORE, MAP_RENAME, ...) so
+    // they cannot be misinterpreted as unrelated Linux `mmap` flags.
+    let mut linux_flags = 0;
+    if (flags & DARWIN_MAP_SHARED) != 0 {
+        linux_flags |= libc::MAP_SHARED;
+    }
+    if (flags & DARWIN_MAP_PRIVATE) != 0 {
+        linux_flags |= libc::MAP_PRIVATE;
+    }
+    if (flags & DARWIN_MAP_FIXED) != 0 {
+        linux_flags |= libc::MAP_FIXED;
+    }
     if (flags & DARWIN_MAP_ANON) != 0 {
         linux_flags |= libc::MAP_ANONYMOUS;
+    }
+    if (flags & DARWIN_MAP_NORESERVE) != 0 {
+        linux_flags |= libc::MAP_NORESERVE;
+    }
+    if linux_flags & (libc::MAP_SHARED | libc::MAP_PRIVATE) == 0 {
+        linux_flags |= libc::MAP_PRIVATE;
     }
     // SAFETY: Translated flags passed directly to Linux `mmap`.
     let res = unsafe { libc::mmap(addr, len, prot, linux_flags, fd, offset) };
@@ -633,15 +667,49 @@ pub unsafe extern "C" fn darwin_mprotect(addr: *mut c_void, len: usize, prot: c_
 }
 
 /// # Safety
+/// `fd` must be a valid open file descriptor.
+pub unsafe extern "C" fn darwin_fsync(fd: c_int) -> c_int {
+    // SAFETY: Caller provides a valid descriptor.
+    let rc = unsafe { libc::fsync(fd) };
+    if rc < 0 {
+        sync_darwin_errno_from_host();
+    }
+    rc
+}
+
+/// # Safety
+/// `fd` must be a valid open file descriptor.
+pub unsafe extern "C" fn darwin_ftruncate(fd: c_int, length: i64) -> c_int {
+    // SAFETY: Caller provides a valid descriptor and length.
+    let rc = unsafe { libc::ftruncate(fd, length) };
+    if rc < 0 {
+        sync_darwin_errno_from_host();
+    }
+    rc
+}
+
+/// # Safety
 /// `addr` and `len` must follow `madvise` contract.
 pub unsafe extern "C" fn darwin_madvise(addr: *mut c_void, len: usize, advice: c_int) -> c_int {
     let linux_advice = match advice {
-        0..=4 => advice,
-        5..=7 => libc::MADV_DONTNEED, // MADV_FREE / ZERO_WIRED_PAGES
-        _ => libc::MADV_NORMAL,
+        0 => libc::MADV_NORMAL,
+        1 => libc::MADV_RANDOM,
+        2 => libc::MADV_SEQUENTIAL,
+        3 => libc::MADV_WILLNEED,
+        4 => libc::MADV_DONTNEED,
+        5 => libc::MADV_FREE,
+        6..=8 => libc::MADV_DONTNEED,
+        _ => {
+            set_darwin_errno(linux_errno_to_darwin(libc::EINVAL));
+            return -1;
+        }
     };
     // SAFETY: Translated advice passed to host `madvise`.
-    unsafe { libc::madvise(addr, len, linux_advice) }
+    let rc = unsafe { libc::madvise(addr, len, linux_advice) };
+    if rc < 0 {
+        sync_darwin_errno_from_host();
+    }
+    rc
 }
 
 /// Darwin 64-bit `struct dirent` layout (`$INODE64`).

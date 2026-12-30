@@ -32,6 +32,7 @@ pub(crate) struct ViewState {
     pub wants_layer: bool,
     pub autoresizing_mask: usize,
     pub identifier: Option<String>,
+    pub flipped: bool,
 }
 
 #[derive(Clone, Copy)]
@@ -51,6 +52,7 @@ pub(crate) struct AppKitState {
     pub color_data: HashMap<usize, ColorState>,
     pub auto_close_frames: Option<u32>,
     pub bundle_title: Option<String>,
+    pub host_size: Option<(f64, f64)>,
 }
 
 pub(crate) fn state() -> &'static Mutex<AppKitState> {
@@ -65,6 +67,7 @@ pub(crate) fn state() -> &'static Mutex<AppKitState> {
             color_data: HashMap::new(),
             auto_close_frames: None,
             bundle_title: None,
+            host_size: None,
         })
     })
 }

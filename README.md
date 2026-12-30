@@ -145,6 +145,12 @@ cargo test --workspace
 
 ---
 
+## Project Maps
+
+- `PROJECT_MAP.md`: crate, module, class, and HLE resolver map.
+- `FUNCTION_MAP.md`: every Rust function definition by file and line.
+- `ARCHITECTURE_GRAPH.svg`: high-level crate/module dependency and call-flow graph.
+
 ## v0.3.0 Compatibility Matrix
 
 | Target | Arch | Status | Notes |

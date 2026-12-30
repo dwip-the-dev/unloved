@@ -228,8 +228,9 @@ pub unsafe extern "C" fn cc_hmac(
     data_len: usize,
     mac_out: *mut c_void,
 ) {
-    // kCCHmacAlgSHA256 = 2
-    if algorithm != 2 || mac_out.is_null() {
+    // Darwin `CCHmacAlgorithm`: kCCHmacAlgSHA256 = 2.
+    const K_CCHMAC_ALG_SHA256: u32 = 2;
+    if algorithm != K_CCHMAC_ALG_SHA256 || mac_out.is_null() {
         return;
     }
     let key_bytes = if key_len > 0 && !key.is_null() {

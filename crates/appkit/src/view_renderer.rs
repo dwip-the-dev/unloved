@@ -554,6 +554,9 @@ pub fn paint_view_tree(
     fb: &mut Framebuffer,
     view_lookup: &impl Fn(usize) -> Option<(CGRect, Vec<usize>)>,
 ) {
+    if fb.width() == 0 || fb.height() == 0 {
+        return;
+    }
     let w = fb.width() as f64;
     let h = fb.height() as f64;
     let mut hits = Vec::new();
