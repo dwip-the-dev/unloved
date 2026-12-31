@@ -285,6 +285,29 @@ pub extern "C" fn cg_affine_transform_make_translation(
     }
 }
 
+pub extern "C" fn cg_affine_transform_scale(
+    t: CGAffineTransform,
+    sx: CGFloat,
+    sy: CGFloat,
+) -> CGAffineTransform {
+    cg_affine_transform_concat(cg_affine_transform_make_scale(sx, sy), t)
+}
+
+pub extern "C" fn cg_affine_transform_translate(
+    t: CGAffineTransform,
+    tx: CGFloat,
+    ty: CGFloat,
+) -> CGAffineTransform {
+    cg_affine_transform_concat(cg_affine_transform_make_translation(tx, ty), t)
+}
+
+pub extern "C" fn cg_size_apply_affine_transform(s: CGSize, t: CGAffineTransform) -> CGSize {
+    CGSize {
+        width: s.width * t.a + s.height * t.c,
+        height: s.width * t.b + s.height * t.d,
+    }
+}
+
 pub extern "C" fn cg_affine_transform_concat(
     t1: CGAffineTransform,
     t2: CGAffineTransform,
@@ -615,12 +638,17 @@ pub fn resolve_coregraphics_symbol(symbol_name: &str) -> Option<usize> {
         "CGRectNull" => (&raw const path_image::CG_RECT_NULL) as usize,
         "CGSizeZero" => (&raw const path_image::CG_SIZE_ZERO) as usize,
         "CGRectIsNull" => path_image::cg_rect_is_null as *const () as usize,
+        "CGRectIsEmpty" => path_image::cg_rect_is_empty as *const () as usize,
+        "CGRectIntersectsRect" => path_image::cg_rect_intersects_rect as *const () as usize,
+        "CGRectOffset" => path_image::cg_rect_offset as *const () as usize,
+        "CGRectUnion" => path_image::cg_rect_union as *const () as usize,
         "CGRectEqualToRect" => path_image::cg_rect_equal_to_rect as *const () as usize,
         "CGRectContainsPoint" => path_image::cg_rect_contains_point as *const () as usize,
         "CGRectIntersection" => path_image::cg_rect_intersection as *const () as usize,
         "CGRectApplyAffineTransform" => {
             path_image::cg_rect_apply_affine_transform as *const () as usize
         }
+        "CGSizeApplyAffineTransform" => cg_size_apply_affine_transform as *const () as usize,
         "CGPathCreateMutable" => path_image::cg_path_create_mutable as *const () as usize,
         "CGPathRelease" => path_image::cg_path_release as *const () as usize,
         "CGPathMoveToPoint" => path_image::cg_path_move_to_point as *const () as usize,
@@ -628,6 +656,9 @@ pub fn resolve_coregraphics_symbol(symbol_name: &str) -> Option<usize> {
         "CGPathAddCurveToPoint" => path_image::cg_path_add_curve_to_point as *const () as usize,
         "CGPathCloseSubpath" => path_image::cg_path_close_subpath as *const () as usize,
         "CGPathCreateWithRect" => path_image::cg_path_create_with_rect as *const () as usize,
+        "CGPathCreateWithEllipseInRect" => {
+            path_image::cg_path_create_with_ellipse_in_rect as *const () as usize
+        }
         "CGPathCreateCopyByTransformingPath" => {
             path_image::cg_path_create_copy_by_transforming as *const () as usize
         }
@@ -641,12 +672,24 @@ pub fn resolve_coregraphics_symbol(symbol_name: &str) -> Option<usize> {
             path_image::cg_context_set_gray_fill_color as *const () as usize
         }
         "CGContextSetTextMatrix" => path_image::cg_context_set_text_matrix as *const () as usize,
+        "CGContextAddPath" => path_image::cg_context_add_path as *const () as usize,
+        "CGContextIsPathEmpty" => path_image::cg_context_is_path_empty as *const () as usize,
+        "CGContextRotateCTM" | "CGContextSetFontSize" => {
+            cg_context_rotate_or_size as *const () as usize
+        }
+        "CGContextSetFont" => cg_context_noop_ptr as *const () as usize,
+        "CGContextStrokeRectWithWidth" => cg_context_stroke_rect_with_width as *const () as usize,
+        "CGContextConvertPointToDeviceSpace" | "CGContextConvertPointToUserSpace" => {
+            cg_context_convert_point_identity as *const () as usize
+        }
         "CGContextSetTextDrawingMode" => cg_context_noop_u32 as *const () as usize,
         "CGContextDrawImage" => path_image::cg_context_draw_image as *const () as usize,
         "CGAffineTransformMakeScale" => cg_affine_transform_make_scale as *const () as usize,
+        "CGAffineTransformScale" => cg_affine_transform_scale as *const () as usize,
         "CGAffineTransformMakeTranslation" => {
             cg_affine_transform_make_translation as *const () as usize
         }
+        "CGAffineTransformTranslate" => cg_affine_transform_translate as *const () as usize,
         "CGAffineTransformConcat" => cg_affine_transform_concat as *const () as usize,
         "CGAffineTransformIsIdentity" => cg_affine_transform_is_identity as *const () as usize,
         "CGAffineTransformInvert" => cg_affine_transform_invert as *const () as usize,
@@ -722,6 +765,19 @@ extern "C" fn cg_event_zero_f64() -> f64 {
 
 extern "C" fn cg_window_list_copy_info(_options: u32, _relative_to: u32) -> *const c_void {
     unsafe { unloved_corefoundation::cf_array_create(ptr::null(), ptr::null(), 0, ptr::null()) }
+}
+
+extern "C" fn cg_context_rotate_or_size(_ctx: CGContextRef, _v: CGFloat) {}
+
+extern "C" fn cg_context_noop_ptr(_ctx: CGContextRef, _p: *const c_void) {}
+
+extern "C" fn cg_context_stroke_rect_with_width(ctx: CGContextRef, rect: CGRect, width: CGFloat) {
+    cg_context_set_line_width(ctx, width);
+    cg_context_stroke_rect(ctx, rect);
+}
+
+extern "C" fn cg_context_convert_point_identity(_ctx: CGContextRef, p: CGPoint) -> CGPoint {
+    p
 }
 
 #[cfg(test)]

@@ -522,9 +522,7 @@ impl ApplicationHandler for DesktopApp {
                     MouseScrollDelta::LineDelta(x, y) => {
                         (f64::from(x) * 24.0, f64::from(y) * 24.0, false)
                     }
-                    MouseScrollDelta::PixelDelta(pos) => {
-                        (pos.x, pos.y, true)
-                    }
+                    MouseScrollDelta::PixelDelta(pos) => (pos.x, pos.y, true),
                 };
                 if let Some(cb) = managed.on_input.as_mut() {
                     cb(InputEvent::MouseWheel { dx, dy, precise });

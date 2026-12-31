@@ -111,6 +111,12 @@ impl UdifPartition {
         let lower = self.name.to_ascii_lowercase();
         lower.contains("apple_hfs") || lower.contains("apple_hfsx") || lower.contains("hfs+")
     }
+
+    /// Returns `true` if this partition's name indicates APFS.
+    #[must_use]
+    pub fn is_apfs_candidate(&self) -> bool {
+        self.name.to_ascii_lowercase().contains("apple_apfs")
+    }
 }
 
 /// Random-access reader over a single UDIF partition or raw image file.
@@ -120,6 +126,7 @@ pub struct DiskImage {
     length: u64,
     runs: Vec<BlockRun>,
     raw_mode: bool,
+    pos: u64,
     cache: VecDeque<(usize, Vec<u8>)>,
 }
 
@@ -142,6 +149,7 @@ impl DiskImage {
             length,
             runs,
             raw_mode: false,
+            pos: 0,
             cache: VecDeque::with_capacity(MAX_CACHED_RUNS),
         }
     }
@@ -154,6 +162,7 @@ impl DiskImage {
             length,
             runs: Vec::new(),
             raw_mode: true,
+            pos: 0,
             cache: VecDeque::new(),
         }
     }
@@ -312,6 +321,23 @@ impl DiskImage {
                 }
                 out
             }
+            BLOCK_LZFSE => {
+                let mut comp = vec![0u8; comp_len];
+                self.file.seek(SeekFrom::Start(comp_pos))?;
+                self.file.read_exact(&mut comp)?;
+                let mut out = Vec::with_capacity(expected_len);
+                lzfse_rust::decode_bytes(&comp, &mut out).map_err(|e| {
+                    DmgError::Corrupt(format!("lzfse decompression failed in run {run_idx}: {e}"))
+                })?;
+                if out.len() != expected_len {
+                    return Err(DmgError::Corrupt(format!(
+                        "lzfse decompression size mismatch in run {run_idx}: got {} expected {}",
+                        out.len(),
+                        expected_len
+                    )));
+                }
+                out
+            }
             other => {
                 return Err(DmgError::UnsupportedCompression(
                     block_type_name(other).to_string(),
@@ -325,6 +351,38 @@ impl DiskImage {
         }
         self.cache.push_back((run_idx, decompressed));
         Ok(&self.cache.back().expect("just pushed").1)
+    }
+}
+
+impl Read for DiskImage {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos >= self.length || buf.is_empty() {
+            return Ok(0);
+        }
+        let avail = (self.length - self.pos) as usize;
+        let to_read = buf.len().min(avail);
+        self.read_exact_at(self.pos, &mut buf[..to_read])
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+        self.pos += to_read as u64;
+        Ok(to_read)
+    }
+}
+
+impl Seek for DiskImage {
+    fn seek(&mut self, style: SeekFrom) -> std::io::Result<u64> {
+        let next: i128 = match style {
+            SeekFrom::Start(off) => i128::from(off),
+            SeekFrom::Current(delta) => i128::from(self.pos) + i128::from(delta),
+            SeekFrom::End(delta) => i128::from(self.length) + i128::from(delta),
+        };
+        if next < 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "seek before start of disk image",
+            ));
+        }
+        self.pos = next as u64;
+        Ok(self.pos)
     }
 }
 

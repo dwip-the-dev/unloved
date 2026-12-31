@@ -325,6 +325,21 @@ pub extern "C" fn cg_image_source_copy_properties_at_index(
 /// Resolves `CoreText.framework`, `ImageIO.framework`, `CGFont*`, and `HIToolbox`
 /// key-layout/input constants.
 #[must_use]
+extern "C" fn ct_font_copy_traits(_font: *const c_void) -> *const c_void {
+    unloved_corefoundation::cf_dictionary_create_mutable(ptr::null(), 0, ptr::null(), ptr::null())
+        .cast()
+}
+
+extern "C" fn ct_font_create_with_graphics_font(
+    graphics_font: *const c_void,
+    size: f64,
+    matrix: *const c_void,
+    _attributes: *const c_void,
+) -> *const c_void {
+    let _ = graphics_font;
+    ct_font_create_with_name(cfstring_from_str("Helvetica"), size, matrix.cast())
+}
+
 pub fn resolve_coretext_symbol(symbol_name: &str) -> Option<usize> {
     ensure_coretext_initialized();
 
@@ -447,6 +462,8 @@ pub fn resolve_coretext_symbol(symbol_name: &str) -> Option<usize> {
         "TISGetInputSourceProperty" => {
             font_tables::tis_get_input_source_property as *const () as usize
         }
+        "CTFontCopyTraits" => ct_font_copy_traits as *const () as usize,
+        "CTFontCreateWithGraphicsFont" => ct_font_create_with_graphics_font as *const () as usize,
         _ => return None,
     };
     let _keep: c_char = 0;

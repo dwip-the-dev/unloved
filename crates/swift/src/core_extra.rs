@@ -274,6 +274,386 @@ extern "C" fn swift_update_class_metadata2(
     crate::abi::swift_init_class_metadata2(md, flags, num_fields, fields, offsets)
 }
 
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    r#"
+    .globl unloved_swift_get_at_key_path_thunk
+    .type unloved_swift_get_at_key_path_thunk, @function
+unloved_swift_get_at_key_path_thunk:
+    // SwiftCC: rax = out (sret), rdi = root, rsi = keyPath
+    sub rsp, 8
+    mov rdx, rax
+    call {inner}
+    add rsp, 8
+    ret
+
+    .globl unloved_call_kp_getter
+    .type unloved_call_kp_getter, @function
+unloved_call_kp_getter:
+    // rdi = out (sret), rsi = root, rdx = getter_fn
+    sub rsp, 8
+    mov rax, rdi
+    mov rdi, rsi
+    call rdx
+    add rsp, 8
+    ret
+
+    .globl unloved_view_loading_getter
+    .type unloved_view_loading_getter, @function
+unloved_view_loading_getter:
+    // SwiftCC: rax = sret, rdi = instance (NSViewController*), rsi = wrapped_kp, rdx = storage_kp
+    sub rsp, 8
+    mov rcx, rax
+    call {vl_get}
+    add rsp, 8
+    ret
+
+    .globl unloved_view_loading_setter
+    .type unloved_view_loading_setter, @function
+unloved_view_loading_setter:
+    // SwiftCC: rdi = *const new_value (or value), rsi = instance, rdx = wrapped_kp, rcx = storage_kp
+    sub rsp, 8
+    call {vl_set}
+    add rsp, 8
+    ret
+
+    .globl unloved_swift_iterator_next_thunk
+    .type unloved_swift_iterator_next_thunk, @function
+unloved_swift_iterator_next_thunk:
+    // SwiftCC: rax = sret (Optional<Element>*), r13 = inout self, rdi = Self_md, rsi = IteratorProtocol_wt
+    push rax
+    push rdi
+    push rsi
+    push r13
+    sub rsp, 8
+    mov rdx, rsi
+    mov rsi, rdi
+    mov rdi, rax
+    call {iter_next_resolve}
+    mov r11, rax
+    add rsp, 8
+    pop r13
+    pop rsi
+    pop rdi
+    pop rax
+    test r11, r11
+    jz 1f
+    jmp r11
+1:
+    ret
+    "#,
+    inner = sym swift_get_at_key_path_inner,
+    vl_get = sym view_loading_getter_inner,
+    vl_set = sym view_loading_setter_inner,
+    iter_next_resolve = sym swift_iterator_next_resolve,
+);
+
+#[cfg(target_arch = "x86_64")]
+extern "C" {
+    fn unloved_swift_get_at_key_path_thunk();
+    fn unloved_call_kp_getter(out: *mut u8, root: *const u8, getter_fn: usize);
+    fn unloved_view_loading_getter();
+    fn unloved_view_loading_setter();
+    fn unloved_swift_iterator_next_thunk();
+}
+
+#[cfg(target_arch = "x86_64")]
+extern "C" fn swift_iterator_next_resolve(
+    sret: *mut c_void,
+    _self_md: *const c_void,
+    wt: *const usize,
+) -> usize {
+    let default_wt = default_protocol_witness_table() as *const usize;
+    if !wt.is_null() && wt != default_wt && crate::abi::is_addr_readable(wt as usize, 24) {
+        let conf_desc = unsafe { *wt };
+        if crate::abi::lookup_interned_descriptor_name(conf_desc).is_none() {
+            let next_fn = unsafe { *wt.add(2) };
+            let is_stub = next_fn == 0
+                || next_fn == unloved_assoc_conf_default_thunk as *const () as usize
+                || next_fn == core_zero as *const () as usize;
+            if !is_stub
+                && (0x10000..0x0000_8000_0000_0000).contains(&next_fn)
+                && crate::abi::is_addr_readable(next_fn, 1)
+            {
+                return next_fn;
+            }
+        }
+    }
+    if !sret.is_null() && crate::abi::is_addr_writable(sret as usize) {
+        // Store Optional.none (extra inhabitant 0 -> tag 1) for pointer-sized / opaque payloads.
+        unsafe { *sret.cast::<u64>() = 0 };
+    }
+    0
+}
+
+fn kp_read_indirectable_ptr(addr: usize) -> usize {
+    if !crate::abi::is_addr_readable(addr, 4) {
+        return 0;
+    }
+    let rel = unsafe { std::ptr::read_unaligned(addr as *const i32) };
+    if rel == 0 {
+        return 0;
+    }
+    let is_indirect = (rel & 1) != 0;
+    let base = addr.wrapping_add((rel & !1) as isize as usize);
+    if is_indirect {
+        if crate::abi::is_addr_readable(base, 8) {
+            unsafe { std::ptr::read_unaligned(base as *const usize) }
+        } else {
+            0
+        }
+    } else {
+        base
+    }
+}
+
+fn kp_resolve_offset(cur: &mut usize, inline_off: usize) -> Option<usize> {
+    if inline_off == 0x007f_fffd || inline_off == 0x007f_ffff {
+        let target = kp_read_indirectable_ptr(*cur);
+        *cur += 4;
+        if target >= 0x10000 && crate::abi::is_addr_readable(target, 8) {
+            let off = unsafe { std::ptr::read_unaligned(target as *const usize) };
+            return (off <= 0x10000).then_some(off);
+        }
+        return None;
+    }
+    if inline_off == 0x007f_fffe && crate::abi::is_addr_readable(*cur, 4) {
+        let off = unsafe { std::ptr::read_unaligned(*cur as *const u32) } as usize;
+        *cur += 4;
+        return (off <= 0x10000).then_some(off);
+    }
+    Some(inline_off)
+}
+
+extern "C" fn view_loading_getter_inner(
+    instance: *mut u8,
+    _wrapped_kp: *const c_void,
+    storage_kp: *const c_void,
+    out: *mut usize,
+) {
+    if out.is_null() {
+        return;
+    }
+    unsafe { *out = 0 };
+    if instance.is_null() || storage_kp.is_null() {
+        return;
+    }
+    let inst_holder = instance;
+    let mut val: usize = 0;
+    swift_get_at_key_path_inner(
+        (&raw const inst_holder).cast::<u8>(),
+        storage_kp,
+        (&raw mut val).cast::<u8>(),
+    );
+    if val == 0 {
+        let send0: extern "C" fn(unloved_objc::Id, unloved_objc::Sel) -> unloved_objc::Id = unsafe {
+            std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+        };
+        let _ = send0(
+            instance.cast(),
+            unloved_objc::sel_register_name(c"view".as_ptr()),
+        );
+        swift_get_at_key_path_inner(
+            (&raw const inst_holder).cast::<u8>(),
+            storage_kp,
+            (&raw mut val).cast::<u8>(),
+        );
+    }
+    if val != 0 && crate::abi::is_addr_readable(val, 8) {
+        let _ = unloved_objc::objc_retain(val as unloved_objc::Id);
+    }
+    unsafe { *out = val };
+}
+
+extern "C" fn view_loading_setter_inner(
+    new_val_ptr: *const usize,
+    instance: *mut u8,
+    _wrapped_kp: *const c_void,
+    storage_kp: *const c_void,
+) {
+    if new_val_ptr.is_null() || instance.is_null() || storage_kp.is_null() {
+        return;
+    }
+    let new_val = if crate::abi::is_addr_readable(new_val_ptr as usize, 8) {
+        unsafe { *new_val_ptr }
+    } else {
+        0
+    };
+    let inst_holder = instance;
+    if let Some(field_ptr) =
+        resolve_kp_stored_ptr((&raw const inst_holder).cast::<u8>(), storage_kp)
+    {
+        if crate::abi::is_addr_writable(field_ptr as usize) {
+            if new_val != 0 && crate::abi::is_addr_readable(new_val, 8) {
+                let _ = unloved_objc::objc_retain(new_val as unloved_objc::Id);
+            }
+            unsafe { *(field_ptr.cast::<usize>()) = new_val };
+        }
+    }
+}
+
+fn resolve_kp_stored_ptr(root: *const u8, kp: *const c_void) -> Option<*mut u8> {
+    let pat = if crate::abi::is_addr_readable(kp as usize + 0x10, 8) {
+        unsafe { *((kp as usize + 0x10) as *const usize) }
+    } else {
+        0
+    };
+    if pat < 0x10000 || !crate::abi::is_addr_readable(pat, 0x1c) {
+        return None;
+    }
+    let buf_hdr = unsafe { std::ptr::read_unaligned((pat + 0x14) as *const u32) };
+    let buf_size = (buf_hdr & 0x00ff_ffff) as usize;
+    let end = pat + 0x18 + buf_size.min(256);
+    let mut cur = pat + 0x18;
+    let mut ptr = root;
+    while cur + 4 <= end && crate::abi::is_addr_readable(cur, 4) {
+        let hdr = unsafe { std::ptr::read_unaligned(cur as *const u32) };
+        cur += 4;
+        let kind = (hdr >> 24) & 0x7f;
+        let inline_off = (hdr & 0x007f_ffff) as usize;
+        match kind {
+            1 => {
+                let off = kp_resolve_offset(&mut cur, inline_off)?;
+                ptr = unsafe { ptr.add(off) };
+            }
+            3 => {
+                let off = kp_resolve_offset(&mut cur, inline_off)?;
+                if crate::abi::is_addr_readable(ptr as usize, 8) {
+                    let obj = unsafe { *(ptr.cast::<*const u8>()) };
+                    if !obj.is_null() {
+                        ptr = unsafe { obj.add(off) };
+                    } else {
+                        return None;
+                    }
+                } else {
+                    return None;
+                }
+            }
+            _ => return None,
+        }
+    }
+    Some(ptr.cast_mut())
+}
+
+fn kp_read_rel_ptr(addr: usize) -> usize {
+    if !crate::abi::is_addr_readable(addr, 4) {
+        return 0;
+    }
+    let rel = unsafe { std::ptr::read_unaligned(addr as *const i32) };
+    if rel == 0 {
+        0
+    } else {
+        addr.wrapping_add(rel as isize as usize)
+    }
+}
+
+fn copy_kp_value(out: *mut u8, src: *const u8, pat: usize) {
+    if out.is_null() || src.is_null() {
+        return;
+    }
+    // Try resolving the pattern's valueType symbolic name (`pat + 0x0c`) for exact size + copy semantics.
+    let val_name_addr = kp_read_rel_ptr(pat + 0x0c);
+    if val_name_addr >= 0x10000 && crate::abi::is_addr_readable(val_name_addr, 1) {
+        let mut len = 0usize;
+        while len < 64 && crate::abi::is_addr_readable(val_name_addr + len, 1) {
+            if unsafe { *(val_name_addr as *const u8).add(len) } == 0 {
+                break;
+            }
+            len += 1;
+        }
+        if len > 0 {
+            let bytes = unsafe { std::slice::from_raw_parts(val_name_addr as *const u8, len) };
+            if let Some(val_md) = crate::symbolic::resolve_symbolic_type_name(bytes) {
+                if let Some(vwt) = unsafe { crate::abi::metadata_vwt(val_md) } {
+                    let f: extern "C" fn(*mut c_void, *mut c_void, *const c_void) -> *mut c_void =
+                        unsafe { std::mem::transmute(vwt.initialize_with_copy) };
+                    f(out.cast(), src.cast_mut().cast(), val_md);
+                    return;
+                }
+            }
+        }
+    }
+    // Default fallback: copy a single pointer/word.
+    unsafe { std::ptr::copy_nonoverlapping(src, out, 8) };
+}
+
+extern "C" fn swift_get_at_key_path_inner(root: *const u8, kp: *const c_void, out: *mut u8) {
+    if root.is_null() || kp.is_null() || out.is_null() {
+        return;
+    }
+    let pat = if crate::abi::is_addr_readable(kp as usize + 0x10, 8) {
+        unsafe { *((kp as usize + 0x10) as *const usize) }
+    } else {
+        0
+    };
+    if pat < 0x10000 || !crate::abi::is_addr_readable(pat, 0x1c) {
+        return;
+    }
+    let buf_hdr = unsafe { std::ptr::read_unaligned((pat + 0x14) as *const u32) };
+    let buf_size = (buf_hdr & 0x00ff_ffff) as usize;
+    let end = pat + 0x18 + buf_size.min(256);
+    let mut cur = pat + 0x18;
+    let mut ptr = root;
+    while cur + 4 <= end && crate::abi::is_addr_readable(cur, 4) {
+        let hdr = unsafe { std::ptr::read_unaligned(cur as *const u32) };
+        cur += 4;
+        let kind = (hdr >> 24) & 0x7f;
+        match kind {
+            // Struct stored property
+            1 => {
+                let inline_off = (hdr & 0x007f_ffff) as usize;
+                let Some(off) = kp_resolve_offset(&mut cur, inline_off) else {
+                    return;
+                };
+                if crate::abi::is_addr_readable(ptr as usize + off, 1) {
+                    ptr = unsafe { ptr.add(off) };
+                } else {
+                    tracing::warn!("swift_getAtKeyPath: bad struct offset {off:#x} (pat={pat:#x}, hdr={hdr:#x})");
+                    return;
+                }
+            }
+            // Class stored property
+            3 => {
+                let inline_off = (hdr & 0x007f_ffff) as usize;
+                let Some(off) = kp_resolve_offset(&mut cur, inline_off) else {
+                    return;
+                };
+                if crate::abi::is_addr_readable(ptr as usize, 8) {
+                    let obj = unsafe { *(ptr.cast::<*const u8>()) };
+                    if !obj.is_null() && crate::abi::is_addr_readable(obj as usize + off, 1) {
+                        ptr = unsafe { obj.add(off) };
+                    } else {
+                        return;
+                    }
+                } else {
+                    return;
+                }
+            }
+            // Computed property
+            2 => {
+                // Skip `id` (4 bytes), read relative `getter` (4 bytes).
+                let getter = kp_read_rel_ptr(cur + 4);
+                if getter >= 0x10000 && crate::abi::is_addr_readable(getter, 4) {
+                    #[cfg(target_arch = "x86_64")]
+                    unsafe {
+                        unloved_call_kp_getter(out, ptr, getter);
+                    }
+                    return;
+                }
+                tracing::warn!(
+                    "swift_getAtKeyPath: invalid computed getter (pat={pat:#x}, hdr={hdr:#x})"
+                );
+                return;
+            }
+            _ => {
+                tracing::warn!("swift_getAtKeyPath: unhandled component kind={kind} (pat={pat:#x}, hdr={hdr:#x})");
+                return;
+            }
+        }
+    }
+    copy_kp_value(out, ptr, pat);
+}
+
 extern "C" fn swift_noop() {}
 
 /// Real `swift_initEnumMetadataSinglePayload(enum_md, flags, payload_layout, empty_cases)`.
@@ -457,15 +837,16 @@ extern "C" fn core_alloc_box(
     swift_alloc_object(md, 64, 7)
 }
 
-extern "C" fn core_zero(
-    _a: usize,
-    _b: usize,
-    _c: usize,
-    _d: usize,
-    _e: usize,
-    _f: usize,
-) -> usize {
+extern "C" fn core_zero(_a: usize, _b: usize, _c: usize, _d: usize, _e: usize, _f: usize) -> usize {
     0
+}
+
+extern "C" fn swift_empty_array_storage() -> usize {
+    (&raw const crate::overlays::SWIFT_EMPTY_ARRAY_STORAGE) as usize
+}
+
+extern "C" fn swift_empty_set_singleton() -> usize {
+    (&raw const crate::overlays::SWIFT_EMPTY_SET_SINGLETON) as usize
 }
 
 extern "C" fn swift_command_line_arguments() -> usize {
@@ -520,9 +901,47 @@ pub fn resolve_core_extra_symbol(sym: &str) -> Option<usize> {
             swift_is_escaping_closure_noop as *const () as usize
         }
         "swift_stdlib_random" => swift_stdlib_random as *const () as usize,
-        "swift_getAtKeyPath" | "swift_setAtReferenceWritableKeyPath" => {
-            swift_noop as *const () as usize
+        "$sSo16NSViewControllerC6AppKitE11ViewLoadingV18_enclosingInstance7wrapped7storagexqd___s24ReferenceWritableKeyPathCyqd__xGAJyqd__AEy_xGGtcABRbd__luigZ" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_view_loading_getter as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                swift_noop as *const () as usize
+            }
         }
+        "$sSo16NSViewControllerC6AppKitE11ViewLoadingV18_enclosingInstance7wrapped7storagexqd___s24ReferenceWritableKeyPathCyqd__xGAJyqd__AEy_xGGtcABRbd__luisZ" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_view_loading_setter as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                swift_noop as *const () as usize
+            }
+        }
+        "$sSt4next7ElementQzSgyFTj" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_swift_iterator_next_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                core_zero as *const () as usize
+            }
+        }
+        "swift_getAtKeyPath" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_swift_get_at_key_path_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                swift_noop as *const () as usize
+            }
+        }
+        "swift_setAtReferenceWritableKeyPath" => swift_noop as *const () as usize,
 
         // Standard library implemented helpers
         "$ss6HasherV8_combineyys5UInt8VF" => hasher_combine_u8 as *const () as usize,
@@ -552,6 +971,16 @@ pub fn resolve_core_extra_symbol(sym: &str) -> Option<usize> {
         "$ss11CommandLineO9argumentsSaySSGvgZ" => swift_command_line_arguments as *const () as usize,
         "$ss15ContiguousArrayV28_allocateBufferUninitialized15minimumCapacitys01_abD0VyxGSi_tFZ" => {
             crate::network_and_ui::swift_array_allocate_buffer_uninitialized as *const () as usize
+        }
+        "$ss15ContiguousArrayVAByxGycfC"
+        | "$sSaySayxGqd__c7ElementQyd__RszSTRd__lufC" => {
+            swift_empty_array_storage as *const () as usize
+        }
+        "$sShyShyxGqd__nc7ElementQyd__RszSTRd__lufC" => {
+            swift_empty_set_singleton as *const () as usize
+        }
+        "$ss15ContiguousArrayV6appendyyxnF" => {
+            crate::overlays::swift_array_append as *const () as usize
         }
         "$ss21_findStringSwitchCase5cases6stringSiSays06StaticB0VG_SStF" => {
             swift_find_string_switch_case as *const () as usize

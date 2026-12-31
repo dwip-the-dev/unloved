@@ -734,16 +734,120 @@ extern "C" fn swift_any_hashable_eq(lhs: *const [u64; 5], rhs: *const [u64; 5]) 
     a[3] == b[3] && a[0] == b[0] && a[1] == b[1]
 }
 
+extern "C" fn swift_number_bridge_to_objc_double(val: f64) -> *mut c_void {
+    let cf = unsafe {
+        unloved_corefoundation::cf_number_create(std::ptr::null(), 13, (&raw const val).cast())
+    };
+    cf.cast_mut().cast()
+}
+
+extern "C" fn swift_number_bridge_to_objc_float(val: f32) -> *mut c_void {
+    let d = f64::from(val);
+    swift_number_bridge_to_objc_double(d)
+}
+
+extern "C" fn swift_number_from_objc_i64(num: *mut c_void) -> isize {
+    let mut out = 0i64;
+    if !num.is_null() {
+        unsafe {
+            unloved_corefoundation::cf_number_get_value(num.cast(), 4, (&raw mut out).cast())
+        };
+    }
+    out as isize
+}
+
+extern "C" fn swift_number_from_objc_f32(num: *mut c_void) -> f32 {
+    let mut out = 0f64;
+    if !num.is_null() {
+        unsafe {
+            unloved_corefoundation::cf_number_get_value(num.cast(), 13, (&raw mut out).cast())
+        };
+    }
+    out as f32
+}
+
+extern "C" fn swift_int_hash_value(val: isize) -> isize {
+    val
+}
+
+extern "C" fn swift_float_hash_value(val: f32) -> isize {
+    val.to_bits() as isize
+}
+
+extern "C" fn swift_double_description(val: f64) -> SwiftString {
+    rust_to_swift_string(&val.to_string())
+}
+
 extern "C" fn foundation_zero() -> usize {
     0
 }
 
 extern "C" fn foundation_noop() {}
 
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    r#"
+    .globl unloved_swift_nc_add_observer_token
+    .type unloved_swift_nc_add_observer_token, @function
+unloved_swift_nc_add_observer_token:
+    // SwiftCC: rax = sret (*mut ObservationToken)
+    sub rsp, 8
+    mov rdi, rax
+    call {inner}
+    add rsp, 8
+    ret
+    "#,
+    inner = sym swift_nc_add_observer_token_inner,
+);
+
+#[cfg(target_arch = "x86_64")]
+extern "C" {
+    fn unloved_swift_nc_add_observer_token();
+}
+
+static MD_OBSERVATION_TOKEN: crate::abi::FullTypeMetadata = crate::abi::FullTypeMetadata {
+    vwt: &raw const crate::abi::VWT_NATIVE_OBJECT,
+    kind: crate::abi::METADATA_KIND_STRUCT,
+    descriptor: std::ptr::null(),
+    extra0: 0,
+    extra1: 0,
+    tail: crate::abi::SAFE_MD_TAIL,
+};
+
+extern "C" fn ma_observation_token(_req: usize) -> crate::abi::MetadataResponse {
+    crate::abi::MetadataResponse {
+        value: MD_OBSERVATION_TOKEN.metadata_ptr(),
+        state: 0,
+    }
+}
+
+extern "C" fn swift_nc_add_observer_token_inner(sret: *mut usize) {
+    if !sret.is_null() {
+        let obj = crate::abi::swift_alloc_object(MD_OBSERVATION_TOKEN.metadata_ptr(), 32, 7);
+        unsafe { *sret = obj as usize };
+    }
+}
+
 /// Resolves `libswiftFoundation` symbols.
 #[must_use]
 pub fn resolve_foundation_extra_symbol(sym: &str) -> Option<usize> {
     let addr = match sym {
+        "$sSo20NSNotificationCenterC10FoundationE16ObservationTokenVMa" => {
+            ma_observation_token as *const () as usize
+        }
+        "$sSo20NSNotificationCenterC10FoundationE11addObserver2of3for5usingAbCE16ObservationTokenV7SubjectQy__xyq_ScMYcctAbCE17MessageIdentifierRzAbCE09MainActorL0R_0L4TypeQzRs_AKRLCr0_lF"
+        | "$sSo20NSNotificationCenterC10FoundationE11addObserver2of3for5usingAbCE16ObservationTokenV7SubjectQy__xyq_YaYbctAbCE17MessageIdentifierRzAbCE05AsyncL0R_0L4TypeQzRs_AKRLCr0_lF"
+        | "$sSo20NSNotificationCenterC10FoundationE11addObserver2of3for5usingAbCE16ObservationTokenV7SubjectQy_m_xyq_ScMYcctAbCE17MessageIdentifierRzAbCE09MainActorL0R_0L4TypeQzRs_r0_lF"
+        | "$sSo20NSNotificationCenterC10FoundationE11addObserver2of3for5usingAbCE16ObservationTokenV7SubjectQzSg_xmyxScMYcctAbCE16MainActorMessageRzAKRLClF" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_swift_nc_add_observer_token as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                foundation_zero as *const () as usize
+            }
+        }
         // JSONEncoder.OutputFormatting
         "$s10Foundation11JSONEncoderC16OutputFormattingV10sortedKeysAEvgZ" => {
             json_sorted_keys_getter as *const () as usize
@@ -848,6 +952,26 @@ pub fn resolve_foundation_extra_symbol(sym: &str) -> Option<usize> {
         }
         "$ss11AnyHashableV2eeoiySbAB_ABtFZ" => swift_any_hashable_eq as *const () as usize,
 
+        // Numeric <-> NSNumber bridging & basic numeric conformances
+        "$sSd10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF" => {
+            swift_number_bridge_to_objc_double as *const () as usize
+        }
+        "$sSf10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF" => {
+            swift_number_bridge_to_objc_float as *const () as usize
+        }
+        "$sSi10FoundationE36_unconditionallyBridgeFromObjectiveCySiSo8NSNumberCSgFZ" => {
+            swift_number_from_objc_i64 as *const () as usize
+        }
+        "$sSf10FoundationE36_unconditionallyBridgeFromObjectiveCySfSo8NSNumberCSgFZ" => {
+            swift_number_from_objc_f32 as *const () as usize
+        }
+        "$sSi9hashValueSivg" => swift_int_hash_value as *const () as usize,
+        "$sSf9hashValueSivg" => swift_float_hash_value as *const () as usize,
+        "$sSd11descriptionSSvg" => swift_double_description as *const () as usize,
+        "$s12CoreGraphics14CGPathFillRuleO7windingyA2CmFWC" => {
+            (&raw const URL_DIR_HINT_INFER) as usize
+        }
+
         // Remaining Foundation overlay entries (Data, URL, AttributedString, Predicate, KVO, Combine publisher)
         "$s10Foundation13__DataStorageC5bytes6length4copy11deallocator6offsetACSvSg_SiSbySv_SitcSgSitcfc"
         | "$s10Foundation13__DataStorageC5bytes6lengthACSVSg_Sitcfc"
@@ -873,7 +997,6 @@ pub fn resolve_foundation_extra_symbol(sym: &str) -> Option<usize> {
         | "$s10Foundation3URLV25deletingLastPathComponentACyF"
         | "$s10Foundation3URLV9appending4path13directoryHintACx_AC09DirectoryF0OtSyRzlF"
         | "$s10Foundation4DataV10LargeSliceV21ensureUniqueReferenceyyF"
-        | "$s10Foundation4DataV10contentsOf7optionsAcA3URLVh_So20NSDataReadingOptionsVtKcfC"
         | "$s10Foundation4DataV15_RepresentationO15replaceSubrange_4with5countySnySiG_SVSgSitF"
         | "$s10Foundation4DataV15_RepresentationO6append10contentsOfySW_tF"
         | "$s10Foundation4DataV4hash4intoys6HasherVz_tF"

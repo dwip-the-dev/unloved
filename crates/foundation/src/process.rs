@@ -69,6 +69,37 @@ pub(crate) extern "C" fn nsprocessinfo_environment(_this: Id, _cmd: Sel) -> Id {
     dict.cast()
 }
 
+extern "C" fn nsprocessinfo_noop_void(_this: Id, _cmd: Sel) {}
+extern "C" fn nsprocessinfo_noop_id(_this: Id, _cmd: Sel, _arg: Id) {}
+extern "C" fn nsprocessinfo_begin_activity(_this: Id, _cmd: Sel, _opts: u64, _reason: Id) -> Id {
+    let cls = unsafe { unloved_objc::objc_get_class(c"NSObject".as_ptr()) };
+    unloved_objc::objc_alloc_instance(cls)
+}
+extern "C" fn nsprocessinfo_perform_activity(
+    _this: Id,
+    _cmd: Sel,
+    _opts: u64,
+    _reason: Id,
+    block: Id,
+) {
+    if !block.is_null() {
+        #[repr(C)]
+        struct BlockLiteral {
+            _isa: *const std::ffi::c_void,
+            _flags: i32,
+            _reserved: i32,
+            invoke: *const std::ffi::c_void,
+        }
+        unsafe {
+            let invoke = (*(block as *const BlockLiteral)).invoke;
+            if !invoke.is_null() {
+                let f: extern "C" fn(Id) = std::mem::transmute(invoke);
+                f(block);
+            }
+        }
+    }
+}
+
 pub(crate) fn register_nsprocessinfo() {
     register_native_class(
         "NSProcessInfo",
@@ -104,6 +135,31 @@ pub(crate) fn register_nsprocessinfo() {
                 nsprocessinfo_environment as *const () as usize,
             ),
             ("arguments", nsprocessinfo_arguments as *const () as usize),
+            (
+                "enableSuddenTermination",
+                nsprocessinfo_noop_void as *const () as usize,
+            ),
+            (
+                "disableSuddenTermination",
+                nsprocessinfo_noop_void as *const () as usize,
+            ),
+            (
+                "enableAutomaticTermination:",
+                nsprocessinfo_noop_id as *const () as usize,
+            ),
+            (
+                "disableAutomaticTermination:",
+                nsprocessinfo_noop_id as *const () as usize,
+            ),
+            (
+                "beginActivityWithOptions:reason:",
+                nsprocessinfo_begin_activity as *const () as usize,
+            ),
+            ("endActivity:", nsprocessinfo_noop_id as *const () as usize),
+            (
+                "performActivityWithOptions:reason:usingBlock:",
+                nsprocessinfo_perform_activity as *const () as usize,
+            ),
         ],
         &[(
             "processInfo",
@@ -306,7 +362,12 @@ pub(crate) extern "C" fn nsfm_enumerator_at_url(
         .cast()
 }
 
-pub(crate) extern "C" fn nsfm_attributes_of_item(_this: Id, _cmd: Sel, path: Id, error: *mut Id) -> Id {
+pub(crate) extern "C" fn nsfm_attributes_of_item(
+    _this: Id,
+    _cmd: Sel,
+    path: Id,
+    error: *mut Id,
+) -> Id {
     if !error.is_null() {
         unsafe { *error = ptr::null_mut() };
     }
@@ -344,4 +405,3 @@ pub(crate) extern "C" fn nsfm_attributes_of_item(_this: Id, _cmd: Sel, path: Id,
     }
     dict.cast()
 }
-

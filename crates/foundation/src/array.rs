@@ -126,7 +126,12 @@ pub(crate) extern "C" fn nsarray_init(_this: Id, _cmd: Sel) -> Id {
     cf_array_create_mutable(ptr::null(), 0, ptr::null()).cast()
 }
 
-pub(crate) extern "C" fn nsarray_set_object_at_indexed_subscript(this: Id, _cmd: Sel, obj: Id, idx: usize) {
+pub(crate) extern "C" fn nsarray_set_object_at_indexed_subscript(
+    this: Id,
+    _cmd: Sel,
+    obj: Id,
+    idx: usize,
+) {
     if this.is_null() {
         return;
     }

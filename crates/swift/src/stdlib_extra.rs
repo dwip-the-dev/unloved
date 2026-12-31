@@ -93,6 +93,28 @@ pub extern "C" fn swift_init_static_object(md: *const c_void, obj: *mut c_void) 
     obj
 }
 
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    r#"
+    .globl unloved_swift_raw_representable_init_thunk
+    .type unloved_swift_raw_representable_init_thunk, @function
+unloved_swift_raw_representable_init_thunk:
+    test rdx, rdx
+    je 1f
+    mov r11, [rdx + 16]
+    test r11, r11
+    je 1f
+    jmp r11
+1:
+    ret
+    "#
+);
+
+#[cfg(target_arch = "x86_64")]
+extern "C" {
+    fn unloved_swift_raw_representable_init_thunk();
+}
+
 pub extern "C" fn swift_set_deallocating(_obj: *mut c_void) {}
 
 pub extern "C" fn swift_is_uniquely_referenced_non_objc_non_null_bridge(obj: *mut c_void) -> bool {
@@ -101,7 +123,7 @@ pub extern "C" fn swift_is_uniquely_referenced_non_objc_non_null_bridge(obj: *mu
         return false;
     }
     let cleaned = (raw & !0x4000_0000_0000_0007) as *const SwiftHeapObject;
-    if (cleaned as usize) < 0x10000 {
+    if (cleaned as usize) < 0x10000 || !crate::abi::is_addr_readable(cleaned as usize, 16) {
         return false;
     }
     let rc = unsafe { (*cleaned).ref_counts.load(Ordering::Acquire) };
@@ -185,9 +207,24 @@ pub extern "C" fn swift_allocate_generic_class_metadata(
                         .position(|&b| b == 0)
                         .unwrap_or(super_bytes.len());
                     let sbytes = &super_bytes[..len];
+                    let mut outer_args = [0usize; 4];
+                    let mut outer_len = 0usize;
+                    if !args.is_null() {
+                        for i in 0..num_params.min(4) {
+                            let a = *args.add(i) as usize;
+                            if (0x10000..0x0000_8000_0000_0000).contains(&a) {
+                                outer_args[outer_len] = a;
+                                outer_len += 1;
+                            }
+                        }
+                    }
                     let super_cls = crate::symbolic::resolve_objc_mangled_class(sbytes)
                         .or_else(|| {
-                            crate::symbolic::resolve_symbolic_type_name(sbytes).map(|p| p as usize)
+                            crate::symbolic::resolve_symbolic_type_name_with_args(
+                                sbytes,
+                                &outer_args[..outer_len],
+                            )
+                            .map(|p| p as usize)
                         })
                         .unwrap_or(0);
                     if super_cls >= 0x10000 {
@@ -210,8 +247,7 @@ pub extern "C" fn swift_allocate_generic_class_metadata(
                             if len >= 4096 {
                                 "SwiftGenericClass".to_string()
                             } else {
-                                let bytes =
-                                    std::slice::from_raw_parts(name_va as *const u8, len);
+                                let bytes = std::slice::from_raw_parts(name_va as *const u8, len);
                                 String::from_utf8_lossy(bytes).into_owned()
                             }
                         } else {
@@ -232,12 +268,15 @@ pub extern "C" fn swift_allocate_generic_class_metadata(
         if !args.is_null() {
             for i in 0..num_params {
                 let arg = *args.add(i) as usize;
-                if arg >= 0x10000 && generic_arg_word + i < pos_words {
+                if (0x10000..0x0000_8000_0000_0000).contains(&arg)
+                    && generic_arg_word + i < pos_words
+                {
                     *md.add(generic_arg_word + i) = arg;
                 }
             }
             let a0 = *args as usize;
-            if a0 >= 0x10000 && *md.add(10) == 0 && pos_words > 10 {
+            if (0x10000..0x0000_8000_0000_0000).contains(&a0) && *md.add(10) == 0 && pos_words > 10
+            {
                 *md.add(10) = a0; // +0x50
             }
         }
@@ -533,8 +572,16 @@ pub extern "C" fn swift_get_error_value(
 
 pub extern "C" fn swift_will_throw(_error: *mut c_void) {}
 
-pub extern "C" fn swift_get_key_path(_pattern: *const c_void, _args: *const c_void) -> *mut c_void {
-    swift_alloc_object(MD_INT.metadata_ptr(), 32, 7)
+pub extern "C" fn swift_get_key_path(pattern: *const c_void, args: *const c_void) -> *mut c_void {
+    let obj = swift_alloc_object(MD_INT.metadata_ptr(), 32, 7);
+    if !obj.is_null() {
+        unsafe {
+            let words = obj.cast::<usize>();
+            *words.add(2) = pattern as usize;
+            *words.add(3) = args as usize;
+        }
+    }
+    obj
 }
 
 pub extern "C" fn swift_report_unimplemented_initializer(
@@ -589,8 +636,14 @@ pub extern "C" fn swift_is_os_version_at_least(
 /// `Hasher(_seed:)` returns its result through `r13` (indirect result) with the
 /// seed in `rdi`; `_combine` receives the value in `rdi`; `finalize` returns
 /// the hash in `rax`.
+#[inline]
+fn is_valid_hasher_ptr(ptr: *mut u64) -> bool {
+    let addr = ptr as usize;
+    (0x10000..0x0000_8000_0000_0000).contains(&addr) && (addr & 7) == 0
+}
+
 pub extern "C" fn swift_hasher_init_seed_impl(seed: isize, out: *mut u64) {
-    if !out.is_null() && (out as usize) >= 0x10000 && (out as usize & 7) == 0 {
+    if is_valid_hasher_ptr(out) {
         unsafe { *out = 0xcbf2_9ce4_8422_2325u64 ^ (seed as u64) };
     }
 }
@@ -615,7 +668,7 @@ pub extern "C" fn swift_hasher_init_empty() {
 }
 
 extern "C" fn swift_hasher_combine_impl(value: u64, hasher: *mut u64) {
-    if !hasher.is_null() {
+    if is_valid_hasher_ptr(hasher) {
         let mut h = unsafe { *hasher };
         h ^= value;
         h = h.wrapping_mul(0x0100_0000_01b3);
@@ -637,7 +690,7 @@ pub extern "C" fn swift_hasher_combine_usize(value: usize, hasher: *mut u64) {
 }
 
 pub extern "C" fn swift_hasher_finalize_impl(hasher: *mut u64) -> isize {
-    if hasher.is_null() {
+    if !is_valid_hasher_ptr(hasher) {
         0
     } else {
         unsafe { *hasher as isize }
@@ -732,6 +785,207 @@ pub extern "C" fn swift_string_from_substring(
 }
 
 pub extern "C" fn swift_string_guts_grow(_min_cap: usize, _self_ptr: *mut c_void) {}
+
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    r#"
+    .globl unloved_enc_init_raw
+    .type unloved_enc_init_raw, @function
+unloved_enc_init_raw:
+    test rax, rax
+    jz 1f
+    mov [rax], rdi
+1:
+    ret
+
+    .globl unloved_enc_utf8
+    .type unloved_enc_utf8, @function
+unloved_enc_utf8:
+    test rax, rax
+    jz 1f
+    mov qword ptr [rax], 4
+1:
+    ret
+
+    .globl unloved_enc_ascii
+    .type unloved_enc_ascii, @function
+unloved_enc_ascii:
+    test rax, rax
+    jz 1f
+    mov qword ptr [rax], 1
+1:
+    ret
+
+    .globl unloved_enc_latin1
+    .type unloved_enc_latin1, @function
+unloved_enc_latin1:
+    test rax, rax
+    jz 1f
+    mov qword ptr [rax], 5
+1:
+    ret
+
+    .globl unloved_enc_non_lossy_ascii
+    .type unloved_enc_non_lossy_ascii, @function
+unloved_enc_non_lossy_ascii:
+    test rax, rax
+    jz 1f
+    mov qword ptr [rax], 7
+1:
+    ret
+
+    .globl unloved_enc_utf16
+    .type unloved_enc_utf16, @function
+unloved_enc_utf16:
+    test rax, rax
+    jz 1f
+    mov qword ptr [rax], 10
+1:
+    ret
+
+    .globl unloved_enc_utf16be
+    .type unloved_enc_utf16be, @function
+unloved_enc_utf16be:
+    test rax, rax
+    jz 1f
+    mov rcx, 0x90000100
+    mov [rax], rcx
+1:
+    ret
+
+    .globl unloved_enc_utf16le
+    .type unloved_enc_utf16le, @function
+unloved_enc_utf16le:
+    test rax, rax
+    jz 1f
+    mov rcx, 0x94000100
+    mov [rax], rcx
+1:
+    ret
+
+    .globl unloved_enc_utf32
+    .type unloved_enc_utf32, @function
+unloved_enc_utf32:
+    test rax, rax
+    jz 1f
+    mov rcx, 0x8c000100
+    mov [rax], rcx
+1:
+    ret
+
+    .globl unloved_enc_utf32be
+    .type unloved_enc_utf32be, @function
+unloved_enc_utf32be:
+    test rax, rax
+    jz 1f
+    mov rcx, 0x98000100
+    mov [rax], rcx
+1:
+    ret
+
+    .globl unloved_enc_utf32le
+    .type unloved_enc_utf32le, @function
+unloved_enc_utf32le:
+    test rax, rax
+    jz 1f
+    mov rcx, 0x9c000100
+    mov [rax], rcx
+1:
+    ret
+
+    .globl unloved_enc_raw_get
+    .type unloved_enc_raw_get, @function
+unloved_enc_raw_get:
+    xor eax, eax
+    test r13, r13
+    jz 1f
+    mov rax, [r13]
+1:
+    ret
+    "#
+);
+
+#[cfg(target_arch = "x86_64")]
+extern "C" {
+    fn unloved_enc_init_raw();
+    fn unloved_enc_utf8();
+    fn unloved_enc_ascii();
+    fn unloved_enc_latin1();
+    fn unloved_enc_non_lossy_ascii();
+    fn unloved_enc_utf16();
+    fn unloved_enc_utf16be();
+    fn unloved_enc_utf16le();
+    fn unloved_enc_utf32();
+    fn unloved_enc_utf32be();
+    fn unloved_enc_utf32le();
+    fn unloved_enc_raw_get();
+}
+
+extern "C" fn swift_string_encoding_eq(a: *const usize, b: *const usize) -> bool {
+    let av = if !a.is_null() && crate::abi::is_addr_readable(a as usize, 8) {
+        unsafe { *a }
+    } else {
+        0
+    };
+    let bv = if !b.is_null() && crate::abi::is_addr_readable(b as usize, 8) {
+        unsafe { *b }
+    } else {
+        0
+    };
+    av == bv
+}
+
+extern "C" fn swift_available_string_encodings() -> *mut c_void {
+    const ENCODINGS: [usize; 10] = [
+        4,           // UTF-8
+        1,           // ASCII
+        5,           // ISO Latin 1
+        7,           // Non-lossy ASCII
+        10,          // UTF-16
+        0x9000_0100, // UTF-16 BE
+        0x9400_0100, // UTF-16 LE
+        0x8c00_0100, // UTF-32
+        0x9800_0100, // UTF-32 BE
+        0x9c00_0100, // UTF-32 LE
+    ];
+    let storage = crate::network_and_ui::swift_array_allocate_buffer_uninitialized(
+        ENCODINGS.len() as isize,
+        crate::overlays::MD_UINT.metadata_ptr(),
+    );
+    if storage.is_null() {
+        return (&raw const crate::overlays::SWIFT_EMPTY_ARRAY_STORAGE) as *mut c_void;
+    }
+    unsafe {
+        *storage.cast::<usize>().add(2) = ENCODINGS.len(); // +0x10 count
+        let elems = storage.cast::<u8>().add(0x20).cast::<usize>();
+        for (i, &enc) in ENCODINGS.iter().enumerate() {
+            *elems.add(i) = enc;
+        }
+    }
+    storage
+}
+
+extern "C" fn swift_string_encoding_localized_name(enc_ptr: *const usize) -> SwiftString {
+    let raw = if !enc_ptr.is_null() && crate::abi::is_addr_readable(enc_ptr as usize, 8) {
+        unsafe { *enc_ptr }
+    } else {
+        4
+    };
+    let name = match raw {
+        1 => "Western (ASCII)",
+        4 => "Unicode (UTF-8)",
+        5 => "Western (ISO Latin 1)",
+        7 => "Non-lossy ASCII",
+        10 => "Unicode (UTF-16)",
+        0x9000_0100 => "Unicode (UTF-16BE)",
+        0x9400_0100 => "Unicode (UTF-16LE)",
+        0x8c00_0100 => "Unicode (UTF-32)",
+        0x9800_0100 => "Unicode (UTF-32BE)",
+        0x9c00_0100 => "Unicode (UTF-32LE)",
+        _ => "Unknown",
+    };
+    swift_string_from_bytes(name.as_bytes(), true)
+}
 
 pub extern "C" fn swift_string_encoding_utf8() -> usize {
     4 // NSUTF8StringEncoding
@@ -1311,8 +1565,166 @@ pub extern "C" fn swift_bridge_to_objc_passthrough(obj: *const c_void) -> Id {
     obj.cast_mut().cast()
 }
 
-pub extern "C" fn swift_cocoa_array_end_index(_arr: Id) -> isize {
-    0
+#[inline]
+fn untag_bridge_ptr(arr: Id) -> Id {
+    let raw = arr as usize;
+    if raw == 0 {
+        return ptr::null_mut();
+    }
+    if (raw & 1) != 0 {
+        arr
+    } else {
+        (raw & 0x00ff_ffff_ffff_fff8) as Id
+    }
+}
+
+fn cocoa_array_count(arr: Id) -> isize {
+    let arr = untag_bridge_ptr(arr);
+    if arr.is_null() {
+        return 0;
+    }
+    if unloved_corefoundation::is_cf_object(arr.cast()) {
+        return unloved_corefoundation::cf_array_get_count(arr.cast());
+    }
+    let count_sel = unloved_objc::sel_register_name(c"count".as_ptr());
+    let send0: extern "C" fn(Id, unloved_objc::Sel) -> isize = unsafe {
+        std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+    };
+    send0(arr, count_sel).max(0)
+}
+
+fn cocoa_array_object_at(arr: Id, idx: isize) -> Id {
+    let arr = untag_bridge_ptr(arr);
+    if arr.is_null() || idx < 0 {
+        return ptr::null_mut();
+    }
+    if unloved_corefoundation::is_cf_object(arr.cast()) {
+        let count = unloved_corefoundation::cf_array_get_count(arr.cast());
+        if idx >= count {
+            return ptr::null_mut();
+        }
+        return unloved_corefoundation::cf_array_get_value_at_index(arr.cast(), idx)
+            .cast_mut()
+            .cast();
+    }
+    let obj_at_sel = unloved_objc::sel_register_name(c"objectAtIndex:".as_ptr());
+    let send1: extern "C" fn(Id, unloved_objc::Sel, isize) -> Id = unsafe {
+        std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+    };
+    send1(arr, obj_at_sel, idx)
+}
+
+pub extern "C" fn swift_cocoa_array_end_index(arr: Id) -> isize {
+    cocoa_array_count(arr)
+}
+
+pub extern "C" fn swift_cocoa_array_subscript(idx: isize, arr: Id) -> Id {
+    let elem = cocoa_array_object_at(arr, idx);
+    if !elem.is_null() {
+        unloved_objc::objc_retain(elem);
+    }
+    elem
+}
+
+pub extern "C" fn swift_cocoa_array_copy_contents(
+    lower: isize,
+    upper: isize,
+    dest: *mut Id,
+    arr: Id,
+) -> *mut Id {
+    if dest.is_null() || arr.is_null() || upper <= lower {
+        return dest;
+    }
+    let count = cocoa_array_count(arr);
+    let start = lower.clamp(0, count);
+    let end = upper.clamp(start, count);
+    let mut out = dest;
+    for i in start..end {
+        let elem = cocoa_array_object_at(arr, i);
+        if !elem.is_null() {
+            unloved_objc::objc_retain(elem);
+        }
+        // SAFETY: Swift provides a valid uninitialized buffer covering [lower..upper).
+        unsafe {
+            out.write(elem);
+            out = out.add(1);
+        }
+    }
+    out
+}
+
+extern "C" fn swift_array_create_new_buffer_anyobject_inner(
+    _buffer_is_unique: u8,
+    min_cap: isize,
+    grow_for_append: u8,
+    self_ptr: *mut usize,
+) {
+    if self_ptr.is_null() {
+        return;
+    }
+    let old_raw = unsafe { *self_ptr };
+    let is_cocoa = (old_raw & 0x4000_0000_0000_0001) != 0;
+    let old_count = if old_raw == 0 {
+        0isize
+    } else if is_cocoa {
+        cocoa_array_count(old_raw as Id)
+    } else {
+        let p = untag_bridge_ptr(old_raw as Id) as *const isize;
+        if p.is_null() {
+            0
+        } else {
+            unsafe { *p.add(2) }.max(0)
+        }
+    };
+    let new_cap = if grow_for_append != 0 {
+        min_cap.max(old_count.saturating_mul(2)).max(1)
+    } else {
+        min_cap.max(old_count).max(1)
+    } as usize;
+
+    let total_size = 32usize.saturating_add(new_cap.saturating_mul(8));
+    let new_storage =
+        crate::swift_alloc_object(crate::overlays::MD_ARRAY.metadata_ptr(), total_size, 7);
+    if new_storage.is_null() {
+        return;
+    }
+    unsafe {
+        let dst_words = new_storage.cast::<usize>();
+        *dst_words.add(2) = old_count as usize;
+        *dst_words.add(3) = new_cap << 1;
+        let dst_elems = dst_words.add(4).cast::<Id>();
+        if is_cocoa {
+            for i in 0..old_count {
+                let elem = cocoa_array_object_at(old_raw as Id, i);
+                if !elem.is_null() {
+                    unloved_objc::objc_retain(elem);
+                }
+                dst_elems.add(i as usize).write(elem);
+            }
+        } else if old_raw != 0 {
+            let src_ptr = untag_bridge_ptr(old_raw as Id) as *const Id;
+            if !src_ptr.is_null() {
+                let src_elems = src_ptr.add(4);
+                for i in 0..old_count as usize {
+                    let elem = *src_elems.add(i);
+                    if !elem.is_null() {
+                        unloved_objc::objc_retain(elem);
+                    }
+                    dst_elems.add(i).write(elem);
+                }
+            }
+        }
+        *self_ptr = new_storage as usize;
+    }
+}
+
+#[unsafe(naked)]
+pub unsafe extern "C" fn swift_array_create_new_buffer_anyobject() {
+    core::arch::naked_asm!(
+        "mov rcx, r13",
+        "jmp {inner}",
+        inner = sym swift_array_create_new_buffer_anyobject_inner,
+    );
 }
 
 pub extern "C" fn swift_dispatch_queue_main() -> Id {
@@ -1410,6 +1822,16 @@ pub fn resolve_extra_symbol(normalized: &str) -> Option<usize> {
         // Extended runtime
         "swift_allocBox" => swift_alloc_box as *const () as usize,
         "swift_initStaticObject" => swift_init_static_object as *const () as usize,
+        "$sSY8rawValuexSg03RawB0Qz_tcfCTj" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_swift_raw_representable_init_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                swift_noop_ret_zero as *const () as usize
+            }
+        }
         "swift_setDeallocating" => swift_set_deallocating as *const () as usize,
         "swift_isUniquelyReferencedNonObjC_nonNull_bridgeObject" => {
             swift_is_uniquely_referenced_non_objc_non_null_bridge as *const () as usize
@@ -1467,7 +1889,133 @@ pub fn resolve_extra_symbol(normalized: &str) -> Option<usize> {
         | "$sSsySsSnySS5IndexVGcig" => swift_noop_ret_zero as *const () as usize,
         "$ss11_StringGutsV4growyySiF" => swift_string_guts_grow as *const () as usize,
         "$sSS10FoundationE8EncodingV4utf8ACvgZ" => {
-            swift_string_encoding_utf8 as *const () as usize
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_enc_utf8 as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                swift_string_encoding_utf8 as *const () as usize
+            }
+        }
+        "$sSS10FoundationE8EncodingV5asciiACvgZ" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_enc_ascii as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                swift_string_encoding_utf8 as *const () as usize
+            }
+        }
+        "$sSS10FoundationE8EncodingV9isoLatin1ACvgZ" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_enc_latin1 as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                swift_string_encoding_utf8 as *const () as usize
+            }
+        }
+        "$sSS10FoundationE8EncodingV13nonLossyASCIIACvgZ" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_enc_non_lossy_ascii as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                swift_string_encoding_utf8 as *const () as usize
+            }
+        }
+        "$sSS10FoundationE8EncodingV5utf16ACvgZ" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_enc_utf16 as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                swift_string_encoding_utf8 as *const () as usize
+            }
+        }
+        "$sSS10FoundationE8EncodingV14utf16BigEndianACvgZ" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_enc_utf16be as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                swift_string_encoding_utf8 as *const () as usize
+            }
+        }
+        "$sSS10FoundationE8EncodingV17utf16LittleEndianACvgZ" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_enc_utf16le as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                swift_string_encoding_utf8 as *const () as usize
+            }
+        }
+        "$sSS10FoundationE8EncodingV5utf32ACvgZ" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_enc_utf32 as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                swift_string_encoding_utf8 as *const () as usize
+            }
+        }
+        "$sSS10FoundationE8EncodingV14utf32BigEndianACvgZ" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_enc_utf32be as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                swift_string_encoding_utf8 as *const () as usize
+            }
+        }
+        "$sSS10FoundationE8EncodingV17utf32LittleEndianACvgZ" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_enc_utf32le as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                swift_string_encoding_utf8 as *const () as usize
+            }
+        }
+        "$sSS10FoundationE8EncodingV8rawValueACSu_tcfC" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_enc_init_raw as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                swift_noop_ret_zero as *const () as usize
+            }
+        }
+        "$sSS10FoundationE8EncodingV8rawValueSuvg" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_enc_raw_get as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                swift_noop_ret_zero as *const () as usize
+            }
+        }
+        "$sSS10FoundationE8EncodingV2eeoiySbAC_ACtFZ" => {
+            swift_string_encoding_eq as *const () as usize
+        }
+        "$sSS10FoundationE24availableStringEncodingsSaySSAAE8EncodingVGvgZ" => {
+            swift_available_string_encodings as *const () as usize
+        }
+        "$sSS10FoundationE13localizedName2ofS2SAAE8EncodingV_tFZ" => {
+            swift_string_encoding_localized_name as *const () as usize
         }
         "$sSy10FoundationE4data5using20allowLossyConversionAA4DataVSgSSAAE8EncodingV_SbtF" => {
             swift_string_data_using as *const () as usize
@@ -1494,14 +2042,22 @@ pub fn resolve_extra_symbol(normalized: &str) -> Option<usize> {
             swift_set_storage_alloc as *const () as usize
         }
         "$ss12_ArrayBufferV18_typeCheckSlowPathyySiF"
-        | "$ss18_CocoaArrayWrapperV13_copyContents8subRange12initializingSpyyXlGSnySiG_AFtF"
-        | "$ss18_CocoaArrayWrapperVyyXlSicig"
         | "$sSlsE5first7ElementQzSgvg"
         | "$sSQ2eeoiySbx_xtFZTj"
         | "$ss10SetAlgebraPyxqd__ncSTRd__7ElementQyd__ACRtzlufCTj"
         | "$ss20_SwiftNewtypeWrapperPsSHRzSH8RawValueSYRpzrlE20_toCustomAnyHashables0hI0VSgyF"
         | "$ss23ExpressibleByNilLiteralP03nilD0xyt_tcfCTj" => swift_noop_ret_zero as *const () as usize,
         "$ss18_CocoaArrayWrapperV8endIndexSivg" => swift_cocoa_array_end_index as *const () as usize,
+        "$ss18_CocoaArrayWrapperVyyXlSicig"
+        | "$ss12_ArrayBufferV19_getElementSlowPathyyXlSiFyXl_Ts5" => {
+            swift_cocoa_array_subscript as *const () as usize
+        }
+        "$sSa16_createNewBuffer14bufferIsUnique15minimumCapacity13growForAppendySb_SiSbtFyXl_Ts5" => {
+            swift_array_create_new_buffer_anyobject as *const () as usize
+        }
+        "$ss18_CocoaArrayWrapperV13_copyContents8subRange12initializingSpyyXlGSnySiG_AFtF" => {
+            swift_cocoa_array_copy_contents as *const () as usize
+        }
         "$ss17_assertionFailure__5flagss5NeverOs12StaticStringV_SSs6UInt32VtF" => {
             swift_assertion_failure_short as *const () as usize
         }

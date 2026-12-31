@@ -387,7 +387,12 @@ pub(crate) extern "C" fn nswindow_frame(this: Id, _cmd: Sel) -> CGRect {
         .unwrap_or(unloved_coregraphics::CG_RECT_ZERO)
 }
 
-pub(crate) extern "C" fn nswindow_set_frame_display(this: Id, _cmd: Sel, frame: CGRect, _display: bool) {
+pub(crate) extern "C" fn nswindow_set_frame_display(
+    this: Id,
+    _cmd: Sel,
+    frame: CGRect,
+    _display: bool,
+) {
     let content_view = if let Ok(mut st) = state().lock() {
         if let Some(w) = st.window_data.get_mut(&(this as usize)) {
             w.frame = frame;
@@ -496,7 +501,11 @@ pub(crate) extern "C" fn nswindow_first_responder(this: Id, _cmd: Sel) -> Id {
 pub(crate) extern "C" fn nswindow_window_number(_this: Id, _cmd: Sel) -> isize {
     1
 }
-pub(crate) extern "C" fn nswindow_convert_point_screen(_this: Id, _cmd: Sel, pt: CGPoint) -> CGPoint {
+pub(crate) extern "C" fn nswindow_convert_point_screen(
+    _this: Id,
+    _cmd: Sel,
+    pt: CGPoint,
+) -> CGPoint {
     pt
 }
 pub(crate) extern "C" fn nswindow_convert_rect_screen(_this: Id, _cmd: Sel, r: CGRect) -> CGRect {
@@ -558,11 +567,110 @@ pub(crate) fn register_nswindow() {
                 pasteboard::nspasteboard_write_objects as *const () as usize,
             ),
         ],
-        &[(
-            "generalPasteboard",
-            nspasteboard_general as *const () as usize,
-        )],
+        &[
+            (
+                "generalPasteboard",
+                nspasteboard_general as *const () as usize,
+            ),
+            (
+                "pasteboardWithName:",
+                nspasteboard_general as *const () as usize,
+            ),
+        ],
     );
+    fn nswindow_toolbars() -> &'static std::sync::Mutex<std::collections::HashMap<usize, usize>> {
+        static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
+            std::sync::OnceLock::new();
+        MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    }
+
+    fn nswindow_appearances() -> &'static std::sync::Mutex<std::collections::HashMap<usize, usize>>
+    {
+        static MAP: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, usize>>> =
+            std::sync::OnceLock::new();
+        MAP.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+    }
+
+    extern "C" fn nswindow_set_toolbar(this: Id, _cmd: Sel, toolbar: Id) {
+        if !toolbar.is_null() {
+            let _ = unloved_objc::objc_retain(toolbar);
+        }
+        if let Ok(mut m) = nswindow_toolbars().lock() {
+            m.insert(this as usize, toolbar as usize);
+        }
+    }
+
+    extern "C" fn nswindow_toolbar(this: Id, _cmd: Sel) -> Id {
+        nswindow_toolbars()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&(this as usize)).copied())
+            .unwrap_or(0) as Id
+    }
+
+    extern "C" fn nswindow_set_appearance(this: Id, _cmd: Sel, appearance: Id) {
+        if !appearance.is_null() {
+            let _ = unloved_objc::objc_retain(appearance);
+        }
+        if let Ok(mut m) = nswindow_appearances().lock() {
+            m.insert(this as usize, appearance as usize);
+        }
+    }
+
+    extern "C" fn nswindow_appearance(this: Id, _cmd: Sel) -> Id {
+        nswindow_appearances()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&(this as usize)).copied())
+            .unwrap_or(0) as Id
+    }
+
+    extern "C" fn nswindow_cascade_top_left(
+        _this: Id,
+        _cmd: Sel,
+        pt: unloved_coregraphics::CGPoint,
+    ) -> unloved_coregraphics::CGPoint {
+        unloved_coregraphics::CGPoint {
+            x: pt.x + 22.0,
+            y: (pt.y - 22.0).max(40.0),
+        }
+    }
+
+    extern "C" fn nswindow_style_mask(_this: Id, _cmd: Sel) -> usize {
+        15 // titled | closable | miniaturizable | resizable
+    }
+
+    extern "C" fn nswindow_min_size(_this: Id, _cmd: Sel) -> unloved_coregraphics::CGSize {
+        unloved_coregraphics::CGSize {
+            width: 400.0,
+            height: 300.0,
+        }
+    }
+
+    extern "C" fn nswindow_with_content_view_controller(cls: Id, _cmd: Sel, vc: Id) -> Id {
+        let cls_ptr = if cls.is_null() {
+            unsafe { unloved_objc::objc_get_class(c"NSWindow".as_ptr()) }
+        } else {
+            cls.cast()
+        };
+        let win = objc_alloc_instance(cls_ptr);
+        if win.is_null() {
+            return ptr::null_mut();
+        }
+        let rect = unloved_coregraphics::CGRect {
+            origin: unloved_coregraphics::CGPoint { x: 100.0, y: 100.0 },
+            size: unloved_coregraphics::CGSize {
+                width: 800.0,
+                height: 600.0,
+            },
+        };
+        let win = nswindow_init(win, ptr::null(), rect, 15, 2, false);
+        if !vc.is_null() {
+            nswindow_set_content_view_controller(win, ptr::null(), vc);
+        }
+        win
+    }
+
     register_native_class(
         "NSWindow",
         Some("NSObject"),
@@ -638,7 +746,28 @@ pub(crate) fn register_nswindow() {
             ("isVisible", nswindow_true as *const () as usize),
             ("setIsVisible:", nswindow_noop_bool as *const () as usize),
             ("setLevel:", nswindow_noop_id as *const () as usize),
-            ("setToolbar:", nswindow_noop_id as *const () as usize),
+            ("setToolbar:", nswindow_set_toolbar as *const () as usize),
+            ("toolbar", nswindow_toolbar as *const () as usize),
+            (
+                "setAppearance:",
+                nswindow_set_appearance as *const () as usize,
+            ),
+            ("appearance", nswindow_appearance as *const () as usize),
+            (
+                "effectiveAppearance",
+                nswindow_appearance as *const () as usize,
+            ),
+            ("setTabbingMode:", nswindow_noop_id as *const () as usize),
+            ("tabbingMode", nswindow_false as *const () as usize),
+            (
+                "setTabbingIdentifier:",
+                nswindow_noop_id as *const () as usize,
+            ),
+            ("tabbingIdentifier", nswindow_noop_id as *const () as usize),
+            (
+                "cascadeTopLeftFromPoint:",
+                nswindow_cascade_top_left as *const () as usize,
+            ),
             (
                 "setBackgroundColor:",
                 nswindow_noop_id as *const () as usize,
@@ -661,6 +790,9 @@ pub(crate) fn register_nswindow() {
                 nswindow_set_frame_origin as *const () as usize,
             ),
             ("setMinSize:", nswindow_noop_size as *const () as usize),
+            ("minSize", nswindow_min_size as *const () as usize),
+            ("styleMask", nswindow_style_mask as *const () as usize),
+            ("setStyleMask:", nswindow_noop_id as *const () as usize),
             ("setMaxSize:", nswindow_noop_size as *const () as usize),
             (
                 "setFrameUsingName:",
@@ -683,6 +815,9 @@ pub(crate) fn register_nswindow() {
                 nswindow_scale_factor as *const () as usize,
             ),
         ],
-        &[],
+        &[(
+            "windowWithContentViewController:",
+            nswindow_with_content_view_controller as *const () as usize,
+        )],
     );
 }

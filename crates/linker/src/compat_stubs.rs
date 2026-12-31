@@ -24,6 +24,71 @@ static CONSTANT_SLOTS: OnceLock<HashMap<&'static str, usize>> = OnceLock::new();
 
 /// Exported global constants (`CFStringRef`/`NSStringRef`-style data symbols).
 const CONSTANT_NAMES: &[&str] = &[
+    "AVFoundationErrorDomain",
+    "NSAccessibilityMenuButtonRole",
+    "NSAllRomanInputSourcesLocaleIdentifier",
+    "NSAppearanceNameAccessibilityHighContrastAqua",
+    "NSAppearanceNameAccessibilityHighContrastVibrantLight",
+    "NSAppearanceNameAqua",
+    "NSApplicationDidUpdateNotification",
+    "NSBackgroundColorAttributeName",
+    "NSFileOwnerAccountName",
+    "NSFileTypeSymbolicLink",
+    "NSFontDescriptorSystemDesignSerif",
+    "NSFontFeatureSelectorIdentifierKey",
+    "NSFontFeatureSettingsAttribute",
+    "NSFontFeatureTypeIdentifierKey",
+    "NSKernAttributeName",
+    "NSLigatureAttributeName",
+    "NSLocalizedFailureErrorKey",
+    "NSMetadataItemFSNameKey",
+    "NSMetadataItemURLKey",
+    "NSMetadataQueryDidUpdateNotification",
+    "NSMetadataQueryUbiquitousDataScope",
+    "NSPasteboardNameDrag",
+    "NSPasteboardNameFind",
+    "NSPasteboardNameGeneral",
+    "NSPasteboardTypeMultipleTextSelection",
+    "NSPreferredScrollerStyleDidChangeNotification",
+    "NSPrintHeaderAndFooter",
+    "NSPrintPanelAccessorySummaryItemDescriptionKey",
+    "NSPrintPanelAccessorySummaryItemNameKey",
+    "NSRecoveryAttempterErrorKey",
+    "NSRegistrationDomain",
+    "NSStringEncodingErrorKey",
+    "NSStringTransformFullwidthToHalfwidth",
+    "NSTextContentTypeURL",
+    "NSTextDidChangeNotification",
+    "NSTextStorageDidProcessEditingNotification",
+    "NSTextStorageWillProcessEditingNotification",
+    "NSTextViewDidChangeSelectionNotification",
+    "NSToolbarInspectorTrackingSeparatorItemIdentifier",
+    "NSToolbarPrintItemIdentifier",
+    "NSToolbarSidebarTrackingSeparatorItemIdentifier",
+    "NSToolbarSpaceItemIdentifier",
+    "NSToolbarToggleInspectorItemIdentifier",
+    "NSToolbarToggleSidebarItemIdentifier",
+    "NSToolbarWritingToolsItemIdentifier",
+    "NSTouchBarItemIdentifierFixedSpaceSmall",
+    "NSTouchBarItemIdentifierOtherItemsProxy",
+    "NSURLContentModificationDateKey",
+    "NSURLContentTypeKey",
+    "NSURLCreationDateKey",
+    "NSURLErrorKey",
+    "NSURLIsAliasFileKey",
+    "NSURLIsExecutableKey",
+    "NSURLIsHiddenKey",
+    "NSURLIsReadableKey",
+    "NSURLIsSymbolicLinkKey",
+    "NSURLIsUserImmutableKey",
+    "NSURLIsWritableKey",
+    "NSURLNameKey",
+    "NSUnderlineStyleAttributeName",
+    "NSViewBoundsDidChangeNotification",
+    "NSViewFrameDidChangeNotification",
+    "NSWindowDidExitVersionBrowserNotification",
+    "NSWindowDidResignMainNotification",
+    "NSWindowWillEnterVersionBrowserNotification",
     "AVAssetExportPresetHighestQuality",
     "AVFileType3GPP",
     "AVFileType3GPP2",
@@ -121,6 +186,7 @@ const CONSTANT_NAMES: &[&str] = &[
 
 /// Function-style symbols resolved to a neutral stub.
 const STUB_NAMES: &[&str] = &[
+    "AudioServicesPlaySystemSound",
     "AuthorizationCreate",
     "AuthorizationCreateFromExternalForm",
     "AuthorizationExecuteWithPrivileges",
@@ -445,6 +511,20 @@ pub fn resolve_compat_stub(symbol_name: &str) -> Option<usize> {
         return Some(slot);
     }
     if stub_set().contains(normalized) {
+        return Some(compat_stub_zero as *const () as usize);
+    }
+    if let Some(cls_name) = normalized.strip_prefix("OBJC_CLASS_$_") {
+        if matches!(cls_name, "QLPreviewPanel" | "QLPreviewView" | "OSAScript") {
+            let ns_obj = unsafe { unloved_objc::objc_get_class(c"NSObject".as_ptr()) };
+            if !ns_obj.is_null() {
+                return Some(ns_obj as usize);
+            }
+        }
+    }
+    // Neutral Swift stdlib / optional framework fallback for mangled Swift symbols
+    // not yet backed by a dedicated overlay (e.g. StoreKit, VisionKit, Symbols,
+    // UniformTypeIdentifiers, Observation, CoreTransferable, StringProcessing).
+    if normalized.starts_with("$s") || normalized.starts_with("$S") {
         return Some(compat_stub_zero as *const () as usize);
     }
     None

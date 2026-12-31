@@ -216,7 +216,7 @@ fn alloc_cf(isa: usize, type_id: CFTypeID, payload: CfPayload) -> CFTypeRef {
 #[inline]
 fn is_constant_cfstring(obj: CFTypeRef) -> bool {
     let addr = obj as usize;
-    if !(0x10000..0x0000_8000_0000_0000).contains(&addr) || (addr & 7) != 0 {
+    if !(0x0000_4000_0000_0000..0x0000_8000_0000_0000).contains(&addr) || (addr & 7) != 0 {
         return false;
     }
     if runloop::is_runloop_handle(obj) {
@@ -1548,8 +1548,18 @@ pub fn resolve_corefoundation_symbol(symbol_name: &str) -> Option<usize> {
         "CFStringConvertEncodingToNSStringEncoding" => {
             cf_string_convert_encoding_to_ns as *const () as usize
         }
+        "CFStringConvertNSStringEncodingToEncoding" => {
+            cf_string_convert_ns_to_encoding as *const () as usize
+        }
         "CFStringConvertIANACharSetNameToEncoding" => {
             cf_string_convert_iana_to_encoding as *const () as usize
+        }
+        "CFStringConvertEncodingToIANACharSetName" => {
+            cf_string_convert_encoding_to_iana as *const () as usize
+        }
+        "CFStringGetFileSystemRepresentation" => cf_string_get_fs_rep as *const () as usize,
+        "CFStringGetMaximumSizeOfFileSystemRepresentation" => {
+            cf_string_get_max_fs_rep_size as *const () as usize
         }
         "kCFRunLoopDefaultMode" => cf_default_mode_sym(),
         "kCFRunLoopCommonModes" => cf_common_modes_sym(),
@@ -1731,6 +1741,51 @@ extern "C" fn cf_string_convert_encoding_to_ns(encoding: u32) -> usize {
         0x0100 => 10,                   // NSUTF16StringEncoding
         _ => 4,
     }
+}
+
+extern "C" fn cf_string_convert_ns_to_encoding(ns_enc: usize) -> u32 {
+    match ns_enc {
+        1 => 0x0600,                    // NSASCIIStringEncoding
+        4 => K_CF_STRING_ENCODING_UTF8, // NSUTF8StringEncoding
+        5 => 0x0201,                    // NSISOLatin1StringEncoding
+        10 => 0x0100,                   // NSUTF16StringEncoding
+        _ => K_CF_STRING_ENCODING_UTF8,
+    }
+}
+
+extern "C" fn cf_string_convert_encoding_to_iana(encoding: u32) -> CFTypeRef {
+    let name = match encoding {
+        K_CF_STRING_ENCODING_UTF8 => "utf-8",
+        0x0600 => "us-ascii",
+        0x0201 => "iso-8859-1",
+        0x0100 => "utf-16",
+        _ => return ptr::null(),
+    };
+    cfstring_from_str(name)
+}
+
+extern "C" fn cf_string_get_max_fs_rep_size(s: CFTypeRef) -> isize {
+    let len = cfstring_to_rust(s).map_or(0, |st| st.len());
+    (len * 4 + 1) as isize
+}
+
+extern "C" fn cf_string_get_fs_rep(s: CFTypeRef, buf: *mut c_char, max_len: isize) -> u8 {
+    if buf.is_null() || max_len <= 0 {
+        return 0;
+    }
+    let Some(st) = cfstring_to_rust(s) else {
+        return 0;
+    };
+    let bytes = st.as_bytes();
+    if bytes.len() + 1 > max_len as usize {
+        return 0;
+    }
+    // SAFETY: Caller supplies writable `buf` of at least `max_len` bytes.
+    unsafe {
+        ptr::copy_nonoverlapping(bytes.as_ptr(), buf.cast::<u8>(), bytes.len());
+        *buf.add(bytes.len()) = 0;
+    }
+    1
 }
 
 extern "C" fn cf_string_convert_iana_to_encoding(name: CFTypeRef) -> u32 {

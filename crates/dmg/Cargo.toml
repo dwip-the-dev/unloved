@@ -10,7 +10,9 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+apfs = "0.6"
 flate2 = { version = "1.0", default-features = false, features = ["rust_backend"] }
+lzfse_rust = "0.2"
 quick-xml = "0.41"
 serde.workspace = true
 thiserror.workspace = true

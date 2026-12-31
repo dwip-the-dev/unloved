@@ -129,9 +129,11 @@ fn plist_value_to_id(value: &plist::Value) -> Option<Id> {
             };
             Some(data.cast_mut().cast())
         }
-        plist::Value::Date(d) => {
-            Some(unloved_corefoundation::cfstring_from_str(&d.to_xml_format()).cast_mut().cast())
-        }
+        plist::Value::Date(d) => Some(
+            unloved_corefoundation::cfstring_from_str(&d.to_xml_format())
+                .cast_mut()
+                .cast(),
+        ),
         plist::Value::Real(r) => {
             let v = *r;
             Some(
@@ -176,12 +178,20 @@ fn plist_value_to_id(value: &plist::Value) -> Option<Id> {
                 None
             }
         }
-        plist::Value::String(s) => Some(unloved_corefoundation::cfstring_from_str(s).cast_mut().cast()),
+        plist::Value::String(s) => Some(
+            unloved_corefoundation::cfstring_from_str(s)
+                .cast_mut()
+                .cast(),
+        ),
         plist::Value::Uid(u) => {
             let v = u.get() as i64;
             Some(
                 unsafe {
-                    unloved_corefoundation::cf_number_create(std::ptr::null(), 4, (&raw const v).cast())
+                    unloved_corefoundation::cf_number_create(
+                        std::ptr::null(),
+                        4,
+                        (&raw const v).cast(),
+                    )
                 }
                 .cast_mut()
                 .cast(),

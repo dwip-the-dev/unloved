@@ -3,9 +3,9 @@
 
 use std::collections::{HashMap, VecDeque};
 use std::ffi::{c_char, c_int, c_long, c_void, CStr};
+use std::mem::MaybeUninit;
 use std::ptr;
 use std::sync::atomic::{AtomicI64, AtomicU32, AtomicUsize, Ordering};
-use std::mem::MaybeUninit;
 use std::sync::{Condvar, Mutex, Once, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -732,7 +732,11 @@ pub unsafe extern "C" fn darwin_dispatch_group_wait(
         let Ok(guard) = g.mu.lock() else {
             return -1;
         };
-        return if guard.load(Ordering::Acquire) == 0 { 0 } else { 1 };
+        return if guard.load(Ordering::Acquire) == 0 {
+            0
+        } else {
+            1
+        };
     }
 
     let now_ns = monotonic_nanos();
@@ -851,7 +855,8 @@ pub unsafe extern "C" fn darwin_dispatch_after(
         unsafe {
             let q = queue_usize as *mut DispatchQueue;
             let main_q_addr = (&raw const DISPATCH_MAIN_Q) as usize;
-            let is_main = q.is_null() || queue_usize == main_q_addr || (!q.is_null() && (*q).is_main);
+            let is_main =
+                q.is_null() || queue_usize == main_q_addr || (!q.is_null() && (*q).is_main);
             if is_main {
                 if let Ok(mut qq) = main_queue_backlog().lock() {
                     qq.push_back(addr);
@@ -893,7 +898,9 @@ pub unsafe extern "C" fn darwin_dispatch_after_f(
             std::thread::sleep(Duration::from_nanos(delay_ns));
         }
         let f: unsafe extern "C" fn(*mut c_void) = unsafe { std::mem::transmute(cb_addr) };
-        unsafe { darwin_dispatch_async_f(queue_usize as *mut c_void, ctx_addr as *mut c_void, Some(f)) };
+        unsafe {
+            darwin_dispatch_async_f(queue_usize as *mut c_void, ctx_addr as *mut c_void, Some(f))
+        };
     });
 }
 

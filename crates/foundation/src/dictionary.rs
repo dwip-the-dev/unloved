@@ -152,7 +152,12 @@ pub(crate) extern "C" fn nsdict_enumerate_keys_and_objects_using_block(
     }
 }
 
-pub(crate) extern "C" fn nsarray_subarray_with_range(this: Id, _cmd: Sel, loc: usize, len: usize) -> Id {
+pub(crate) extern "C" fn nsarray_subarray_with_range(
+    this: Id,
+    _cmd: Sel,
+    loc: usize,
+    len: usize,
+) -> Id {
     let count = nsarray_count(this, ptr::null());
     let end = loc.saturating_add(len).min(count);
     if loc >= count || end <= loc {

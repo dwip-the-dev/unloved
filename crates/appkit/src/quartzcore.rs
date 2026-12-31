@@ -11,6 +11,874 @@ use unloved_objc::{register_native_class, Id, ObjcObject, Sel};
 
 #[repr(C)]
 #[derive(Clone, Copy)]
+struct NsRange {
+    location: usize,
+    length: usize,
+}
+
+#[derive(Default)]
+struct TextKitViewState {
+    text_container: usize,
+    layout_manager: usize,
+    text_storage: usize,
+    delegate: usize,
+    typing_attributes: usize,
+    link_text_attributes: usize,
+    font: usize,
+    _text_color: usize,
+    _background_color: usize,
+    inset: unloved_coregraphics::CGSize,
+    max_size: unloved_coregraphics::CGSize,
+    min_size: unloved_coregraphics::CGSize,
+    selected_range: (usize, usize),
+    horiz_resizable: bool,
+    vert_resizable: bool,
+    allows_undo: bool,
+    rich_text: bool,
+    editable: bool,
+    selectable: bool,
+    uses_find_bar: bool,
+    draws_background: bool,
+}
+
+#[derive(Default)]
+struct TextStorageState {
+    text: String,
+    layout_managers: Vec<usize>,
+}
+
+#[derive(Default)]
+struct LayoutManagerState {
+    text_storage: usize,
+    text_containers: Vec<usize>,
+}
+
+#[derive(Default)]
+struct TextContainerState {
+    layout_manager: usize,
+    text_view: usize,
+    size: unloved_coregraphics::CGSize,
+    line_fragment_padding: f64,
+    width_tracks_text_view: bool,
+    _height_tracks_text_view: bool,
+}
+
+fn textview_states() -> &'static Mutex<HashMap<usize, TextKitViewState>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, TextKitViewState>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn text_storage_states() -> &'static Mutex<HashMap<usize, TextStorageState>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, TextStorageState>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn layout_manager_states() -> &'static Mutex<HashMap<usize, LayoutManagerState>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, LayoutManagerState>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn text_container_states() -> &'static Mutex<HashMap<usize, TextContainerState>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, TextContainerState>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn split_view_verticals() -> &'static Mutex<HashMap<usize, bool>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, bool>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn appearance_names() -> &'static Mutex<HashMap<usize, String>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, String>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+extern "C" fn split_view_init_with_frame(
+    this: Id,
+    _cmd: Sel,
+    frame: unloved_coregraphics::CGRect,
+) -> Id {
+    crate::propagate_view_frame(this as usize, frame, true);
+    crate::view_renderer::update_props(this as usize, |p| {
+        p.orientation = 0;
+        p.spacing = 1.0;
+    });
+    this
+}
+
+extern "C" fn split_view_is_vertical(this: Id, _cmd: Sel) -> bool {
+    split_view_verticals()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).copied())
+        .unwrap_or(true)
+}
+
+extern "C" fn split_view_set_vertical(this: Id, _cmd: Sel, vertical: bool) {
+    if let Ok(mut m) = split_view_verticals().lock() {
+        m.insert(this as usize, vertical);
+    }
+    crate::view_renderer::update_props(this as usize, |p| {
+        p.orientation = if vertical { 0 } else { 1 };
+    });
+}
+
+extern "C" fn split_view_arranged_subviews(this: Id, _cmd: Sel) -> Id {
+    let items: Vec<*const std::ffi::c_void> = crate::view_renderer::get_props(this as usize)
+        .arranged_subviews
+        .into_iter()
+        .map(|id| id as *const std::ffi::c_void)
+        .collect();
+    unsafe {
+        unloved_corefoundation::cf_array_create(
+            ptr::null(),
+            items.as_ptr(),
+            items.len() as isize,
+            ptr::null(),
+        )
+        .cast_mut()
+        .cast()
+    }
+}
+
+extern "C" fn split_vc_split_view(this: Id, cmd: Sel) -> Id {
+    split_vc_view(this, cmd)
+}
+
+extern "C" fn split_vc_set_split_view(this: Id, _cmd: Sel, view: Id) {
+    if !view.is_null() {
+        let _ = unloved_objc::objc_retain(view);
+        if let Ok(mut m) = split_vc_views().lock() {
+            m.insert(this as usize, view as usize);
+        }
+    }
+}
+
+extern "C" fn split_vc_items_getter(this: Id, _cmd: Sel) -> Id {
+    let items: Vec<*const std::ffi::c_void> = split_vc_items()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).cloned())
+        .unwrap_or_default()
+        .into_iter()
+        .map(|id| id as *const std::ffi::c_void)
+        .collect();
+    unsafe {
+        unloved_corefoundation::cf_array_create(
+            ptr::null(),
+            items.as_ptr(),
+            items.len() as isize,
+            ptr::null(),
+        )
+        .cast_mut()
+        .cast()
+    }
+}
+
+extern "C" fn split_vc_insert_item(this: Id, cmd: Sel, item: Id, _idx: isize) {
+    split_vc_add_item(this, cmd, item);
+}
+
+extern "C" fn nsappearance_named(cls: Id, _cmd: Sel, name: Id) -> Id {
+    let cls_ptr = if cls.is_null() {
+        unsafe { unloved_objc::objc_get_class(c"NSAppearance".as_ptr()) }
+    } else {
+        cls.cast()
+    };
+    let inst = unloved_objc::objc_alloc_instance(cls_ptr);
+    if !inst.is_null() {
+        let name_str =
+            cfstring_to_rust_local(name).unwrap_or_else(|| "NSAppearanceNameAqua".to_string());
+        if let Ok(mut m) = appearance_names().lock() {
+            m.insert(inst as usize, name_str);
+        }
+    }
+    inst
+}
+
+extern "C" fn nsappearance_name(this: Id, _cmd: Sel) -> Id {
+    let s = appearance_names()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).cloned())
+        .unwrap_or_else(|| "NSAppearanceNameAqua".to_string());
+    cfstring_from_str(&s).cast_mut().cast()
+}
+
+fn cfstring_to_rust_local(ptr: Id) -> Option<String> {
+    if ptr.is_null() {
+        return None;
+    }
+    unloved_corefoundation::cfstring_to_rust(ptr.cast())
+}
+
+extern "C" fn text_storage_init(this: Id, _cmd: Sel) -> Id {
+    if let Ok(mut m) = text_storage_states().lock() {
+        m.entry(this as usize).or_default();
+    }
+    this
+}
+
+extern "C" fn text_storage_init_with_string(this: Id, _cmd: Sel, s: Id) -> Id {
+    let text = cfstring_to_rust_local(s).unwrap_or_default();
+    if let Ok(mut m) = text_storage_states().lock() {
+        m.entry(this as usize).or_default().text = text;
+    }
+    this
+}
+
+extern "C" fn text_storage_string(this: Id, _cmd: Sel) -> Id {
+    let text = text_storage_states()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|st| st.text.clone()))
+        .unwrap_or_default();
+    cfstring_from_str(&text).cast_mut().cast()
+}
+
+extern "C" fn text_storage_length(this: Id, _cmd: Sel) -> usize {
+    text_storage_states()
+        .lock()
+        .ok()
+        .and_then(|m| {
+            m.get(&(this as usize))
+                .map(|st| st.text.encode_utf16().count())
+        })
+        .unwrap_or(0)
+}
+
+extern "C" fn text_storage_replace_chars(this: Id, _cmd: Sel, range: NsRange, s: Id) {
+    let replacement = cfstring_to_rust_local(s).unwrap_or_default();
+    if let Ok(mut m) = text_storage_states().lock() {
+        let st = m.entry(this as usize).or_default();
+        let mut utf16: Vec<u16> = st.text.encode_utf16().collect();
+        let start = range.location.min(utf16.len());
+        let end = (range.location.saturating_add(range.length)).min(utf16.len());
+        let rep16: Vec<u16> = replacement.encode_utf16().collect();
+        utf16.splice(start..end, rep16);
+        st.text = String::from_utf16_lossy(&utf16);
+    }
+}
+
+extern "C" fn text_storage_add_lm(this: Id, _cmd: Sel, lm: Id) {
+    if lm.is_null() {
+        return;
+    }
+    let _ = unloved_objc::objc_retain(lm);
+    if let Ok(mut m) = text_storage_states().lock() {
+        let st = m.entry(this as usize).or_default();
+        if !st.layout_managers.contains(&(lm as usize)) {
+            st.layout_managers.push(lm as usize);
+        }
+    }
+    if let Ok(mut m) = layout_manager_states().lock() {
+        m.entry(lm as usize).or_default().text_storage = this as usize;
+    }
+}
+
+extern "C" fn text_storage_lms(this: Id, _cmd: Sel) -> Id {
+    let list: Vec<*const std::ffi::c_void> = text_storage_states()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|st| st.layout_managers.clone()))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| p as *const std::ffi::c_void)
+        .collect();
+    unsafe {
+        unloved_corefoundation::cf_array_create(
+            ptr::null(),
+            list.as_ptr(),
+            list.len() as isize,
+            ptr::null(),
+        )
+        .cast_mut()
+        .cast()
+    }
+}
+
+extern "C" fn lm_init(this: Id, _cmd: Sel) -> Id {
+    if let Ok(mut m) = layout_manager_states().lock() {
+        m.entry(this as usize).or_default();
+    }
+    this
+}
+
+extern "C" fn lm_text_storage(this: Id, _cmd: Sel) -> Id {
+    layout_manager_states()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|st| st.text_storage))
+        .unwrap_or(0) as Id
+}
+
+extern "C" fn lm_set_text_storage(this: Id, _cmd: Sel, ts: Id) {
+    if !ts.is_null() {
+        let _ = unloved_objc::objc_retain(ts);
+    }
+    if let Ok(mut m) = layout_manager_states().lock() {
+        m.entry(this as usize).or_default().text_storage = ts as usize;
+    }
+}
+
+extern "C" fn lm_add_text_container(this: Id, _cmd: Sel, tc: Id) {
+    if tc.is_null() {
+        return;
+    }
+    let _ = unloved_objc::objc_retain(tc);
+    if let Ok(mut m) = layout_manager_states().lock() {
+        let st = m.entry(this as usize).or_default();
+        if !st.text_containers.contains(&(tc as usize)) {
+            st.text_containers.push(tc as usize);
+        }
+    }
+    if let Ok(mut m) = text_container_states().lock() {
+        m.entry(tc as usize).or_default().layout_manager = this as usize;
+    }
+}
+
+extern "C" fn lm_text_containers(this: Id, _cmd: Sel) -> Id {
+    let list: Vec<*const std::ffi::c_void> = layout_manager_states()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|st| st.text_containers.clone()))
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| p as *const std::ffi::c_void)
+        .collect();
+    unsafe {
+        unloved_corefoundation::cf_array_create(
+            ptr::null(),
+            list.as_ptr(),
+            list.len() as isize,
+            ptr::null(),
+        )
+        .cast_mut()
+        .cast()
+    }
+}
+
+extern "C" fn lm_first_text_view(this: Id, _cmd: Sel) -> Id {
+    let first_tc = layout_manager_states()
+        .lock()
+        .ok()
+        .and_then(|m| {
+            m.get(&(this as usize))
+                .and_then(|st| st.text_containers.first().copied())
+        })
+        .unwrap_or(0);
+    if first_tc == 0 {
+        return ptr::null_mut();
+    }
+    text_container_states()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&first_tc).map(|st| st.text_view))
+        .unwrap_or(0) as Id
+}
+
+extern "C" fn lm_attributed_string(this: Id, _cmd: Sel) -> Id {
+    let ts = lm_text_storage(this, _cmd);
+    if !ts.is_null() {
+        return ts;
+    }
+    let cls = unsafe { unloved_objc::objc_get_class(c"NSTextStorage".as_ptr()) };
+    unloved_objc::objc_alloc_instance(cls)
+}
+
+extern "C" fn lm_default_line_height(_this: Id, _cmd: Sel, font: Id) -> f64 {
+    if font.is_null() {
+        return 16.0;
+    }
+    let sel = unloved_objc::sel_register_name(c"pointSize".as_ptr());
+    let send0: extern "C" fn(Id, Sel) -> f64 = unsafe {
+        std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+    };
+    let pt = send0(font, sel);
+    if pt > 0.0 {
+        (pt * 1.35).ceil()
+    } else {
+        16.0
+    }
+}
+
+extern "C" fn lm_default_baseline_offset(_this: Id, _cmd: Sel, font: Id) -> f64 {
+    if font.is_null() {
+        return 12.0;
+    }
+    let sel = unloved_objc::sel_register_name(c"ascender".as_ptr());
+    let send0: extern "C" fn(Id, Sel) -> f64 = unsafe {
+        std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+    };
+    let asc = send0(font, sel);
+    if asc > 0.0 {
+        asc
+    } else {
+        12.0
+    }
+}
+
+extern "C" fn lm_used_rect(_this: Id, _cmd: Sel, _tc: Id) -> unloved_coregraphics::CGRect {
+    unloved_coregraphics::CGRect {
+        origin: unloved_coregraphics::CGPoint { x: 0.0, y: 0.0 },
+        size: unloved_coregraphics::CGSize {
+            width: 400.0,
+            height: 200.0,
+        },
+    }
+}
+
+extern "C" fn tc_init_with_size(this: Id, _cmd: Sel, size: unloved_coregraphics::CGSize) -> Id {
+    if let Ok(mut m) = text_container_states().lock() {
+        let st = m.entry(this as usize).or_default();
+        st.size = size;
+        st.line_fragment_padding = 5.0;
+        st.width_tracks_text_view = true;
+    }
+    this
+}
+
+extern "C" fn tc_size(this: Id, _cmd: Sel) -> unloved_coregraphics::CGSize {
+    text_container_states()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|st| st.size))
+        .unwrap_or(unloved_coregraphics::CGSize {
+            width: 1e7,
+            height: 1e7,
+        })
+}
+
+extern "C" fn tc_set_size(this: Id, _cmd: Sel, size: unloved_coregraphics::CGSize) {
+    if let Ok(mut m) = text_container_states().lock() {
+        m.entry(this as usize).or_default().size = size;
+    }
+}
+
+extern "C" fn tc_layout_manager(this: Id, _cmd: Sel) -> Id {
+    text_container_states()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|st| st.layout_manager))
+        .unwrap_or(0) as Id
+}
+
+extern "C" fn tc_set_layout_manager(this: Id, _cmd: Sel, lm: Id) {
+    if let Ok(mut m) = text_container_states().lock() {
+        m.entry(this as usize).or_default().layout_manager = lm as usize;
+    }
+}
+
+extern "C" fn tc_text_view(this: Id, _cmd: Sel) -> Id {
+    text_container_states()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|st| st.text_view))
+        .unwrap_or(0) as Id
+}
+
+extern "C" fn tc_set_text_view(this: Id, _cmd: Sel, tv: Id) {
+    if let Ok(mut m) = text_container_states().lock() {
+        m.entry(this as usize).or_default().text_view = tv as usize;
+    }
+}
+
+extern "C" fn tc_line_fragment_padding(this: Id, _cmd: Sel) -> f64 {
+    text_container_states()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|st| st.line_fragment_padding))
+        .unwrap_or(5.0)
+}
+
+extern "C" fn tc_set_line_fragment_padding(this: Id, _cmd: Sel, pad: f64) {
+    if let Ok(mut m) = text_container_states().lock() {
+        m.entry(this as usize).or_default().line_fragment_padding = pad;
+    }
+}
+
+extern "C" fn tc_line_fragment_rect(
+    _this: Id,
+    _cmd: Sel,
+    proposed: unloved_coregraphics::CGRect,
+    _char_index: usize,
+    _dir: isize,
+    _remaining: *mut unloved_coregraphics::CGRect,
+) -> unloved_coregraphics::CGRect {
+    proposed
+}
+
+fn ensure_textview_pipeline(tv_id: usize, explicit_tc: Id) {
+    let mut need_alloc_tc = false;
+    let tc_id = if !explicit_tc.is_null() {
+        let _ = unloved_objc::objc_retain(explicit_tc);
+        explicit_tc as usize
+    } else {
+        need_alloc_tc = true;
+        0
+    };
+    let mut st_tc = tc_id;
+    let mut st_lm = 0usize;
+    let mut st_ts = 0usize;
+    if st_tc != 0 {
+        if let Ok(m) = text_container_states().lock() {
+            if let Some(tcs) = m.get(&st_tc) {
+                st_lm = tcs.layout_manager;
+            }
+        }
+        if st_lm != 0 {
+            if let Ok(m) = layout_manager_states().lock() {
+                if let Some(lms) = m.get(&st_lm) {
+                    st_ts = lms.text_storage;
+                }
+            }
+        }
+    }
+    if need_alloc_tc {
+        let cls = unsafe { unloved_objc::objc_get_class(c"NSTextContainer".as_ptr()) };
+        st_tc = unloved_objc::objc_alloc_instance(cls) as usize;
+    }
+    if st_lm == 0 {
+        let cls = unsafe { unloved_objc::objc_get_class(c"NSLayoutManager".as_ptr()) };
+        st_lm = unloved_objc::objc_alloc_instance(cls) as usize;
+        lm_add_text_container(st_lm as Id, ptr::null(), st_tc as Id);
+    }
+    if st_ts == 0 {
+        let cls = unsafe { unloved_objc::objc_get_class(c"NSTextStorage".as_ptr()) };
+        st_ts = unloved_objc::objc_alloc_instance(cls) as usize;
+        text_storage_add_lm(st_ts as Id, ptr::null(), st_lm as Id);
+    }
+    if let Ok(mut m) = text_container_states().lock() {
+        m.entry(st_tc).or_default().text_view = tv_id;
+    }
+    if let Ok(mut m) = textview_states().lock() {
+        let st = m.entry(tv_id).or_default();
+        st.text_container = st_tc;
+        st.layout_manager = st_lm;
+        st.text_storage = st_ts;
+        st.vert_resizable = true;
+        st.editable = true;
+        st.selectable = true;
+        st.draws_background = true;
+        st.max_size = unloved_coregraphics::CGSize {
+            width: 1e7,
+            height: 1e7,
+        };
+    }
+}
+
+extern "C" fn tv_init_with_frame_tc(
+    this: Id,
+    _cmd: Sel,
+    frame: unloved_coregraphics::CGRect,
+    tc: Id,
+) -> Id {
+    crate::propagate_view_frame(this as usize, frame, true);
+    ensure_textview_pipeline(this as usize, tc);
+    this
+}
+
+extern "C" fn tv_init_with_frame(this: Id, cmd: Sel, frame: unloved_coregraphics::CGRect) -> Id {
+    tv_init_with_frame_tc(this, cmd, frame, ptr::null_mut())
+}
+
+extern "C" fn tv_text_container(this: Id, _cmd: Sel) -> Id {
+    let existing = textview_states()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|st| st.text_container))
+        .unwrap_or(0);
+    if existing != 0 {
+        return existing as Id;
+    }
+    ensure_textview_pipeline(this as usize, ptr::null_mut());
+    textview_states()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|st| st.text_container))
+        .unwrap_or(0) as Id
+}
+
+extern "C" fn tv_layout_manager(this: Id, _cmd: Sel) -> Id {
+    let _ = tv_text_container(this, _cmd);
+    textview_states()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|st| st.layout_manager))
+        .unwrap_or(0) as Id
+}
+
+extern "C" fn tv_text_storage(this: Id, _cmd: Sel) -> Id {
+    let _ = tv_text_container(this, _cmd);
+    textview_states()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|st| st.text_storage))
+        .unwrap_or(0) as Id
+}
+
+extern "C" fn tv_string(this: Id, _cmd: Sel) -> Id {
+    let ts = tv_text_storage(this, _cmd);
+    if !ts.is_null() {
+        return text_storage_string(ts, _cmd);
+    }
+    let s = crate::view_renderer::get_props(this as usize)
+        .string_value
+        .unwrap_or_default();
+    cfstring_from_str(&s).cast_mut().cast()
+}
+
+extern "C" fn tv_set_string(this: Id, _cmd: Sel, s: Id) {
+    let text = cfstring_to_rust_local(s).unwrap_or_default();
+    let ts = tv_text_storage(this, _cmd);
+    if !ts.is_null() {
+        if let Ok(mut m) = text_storage_states().lock() {
+            m.entry(ts as usize).or_default().text = text.clone();
+        }
+    }
+    crate::view_renderer::update_props(this as usize, |p| {
+        p.string_value = Some(text);
+    });
+}
+
+extern "C" fn tv_inset(this: Id, _cmd: Sel) -> unloved_coregraphics::CGSize {
+    textview_states()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|st| st.inset))
+        .unwrap_or(unloved_coregraphics::CGSize {
+            width: 0.0,
+            height: 0.0,
+        })
+}
+
+extern "C" fn tv_set_inset(this: Id, _cmd: Sel, sz: unloved_coregraphics::CGSize) {
+    if let Ok(mut m) = textview_states().lock() {
+        m.entry(this as usize).or_default().inset = sz;
+    }
+}
+
+extern "C" fn tv_max_size(this: Id, _cmd: Sel) -> unloved_coregraphics::CGSize {
+    textview_states()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|st| st.max_size))
+        .unwrap_or(unloved_coregraphics::CGSize {
+            width: 1e7,
+            height: 1e7,
+        })
+}
+
+extern "C" fn tv_set_max_size(this: Id, _cmd: Sel, sz: unloved_coregraphics::CGSize) {
+    if let Ok(mut m) = textview_states().lock() {
+        m.entry(this as usize).or_default().max_size = sz;
+    }
+}
+
+extern "C" fn tv_min_size(this: Id, _cmd: Sel) -> unloved_coregraphics::CGSize {
+    textview_states()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|st| st.min_size))
+        .unwrap_or(unloved_coregraphics::CGSize {
+            width: 0.0,
+            height: 0.0,
+        })
+}
+
+extern "C" fn tv_set_min_size(this: Id, _cmd: Sel, sz: unloved_coregraphics::CGSize) {
+    if let Ok(mut m) = textview_states().lock() {
+        m.entry(this as usize).or_default().min_size = sz;
+    }
+}
+
+extern "C" fn tv_selected_range(this: Id, _cmd: Sel) -> NsRange {
+    let (loc, len) = textview_states()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|st| st.selected_range))
+        .unwrap_or((0, 0));
+    NsRange {
+        location: loc,
+        length: len,
+    }
+}
+
+extern "C" fn tv_set_selected_range(this: Id, _cmd: Sel, r: NsRange) {
+    if let Ok(mut m) = textview_states().lock() {
+        m.entry(this as usize).or_default().selected_range = (r.location, r.length);
+    }
+}
+
+extern "C" fn tv_selected_ranges(this: Id, cmd: Sel) -> Id {
+    let _r = tv_selected_range(this, cmd);
+    unsafe {
+        unloved_corefoundation::cf_array_create(ptr::null(), ptr::null(), 0, ptr::null())
+            .cast_mut()
+            .cast()
+    }
+}
+
+extern "C" fn tv_typing_attributes(this: Id, _cmd: Sel) -> Id {
+    let existing = textview_states()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|st| st.typing_attributes))
+        .unwrap_or(0);
+    if existing != 0 {
+        return existing as Id;
+    }
+    unsafe {
+        unloved_corefoundation::cf_dictionary_create(
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            0,
+            ptr::null(),
+            ptr::null(),
+        )
+        .cast_mut()
+        .cast()
+    }
+}
+
+extern "C" fn tv_set_typing_attributes(this: Id, _cmd: Sel, dict: Id) {
+    if !dict.is_null() {
+        let _ = unloved_objc::objc_retain(dict);
+    }
+    if let Ok(mut m) = textview_states().lock() {
+        m.entry(this as usize).or_default().typing_attributes = dict as usize;
+    }
+}
+
+extern "C" fn tv_link_attributes(this: Id, _cmd: Sel) -> Id {
+    let existing = textview_states()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|st| st.link_text_attributes))
+        .unwrap_or(0);
+    if existing != 0 {
+        return existing as Id;
+    }
+    unsafe {
+        unloved_corefoundation::cf_dictionary_create(
+            ptr::null(),
+            ptr::null(),
+            ptr::null(),
+            0,
+            ptr::null(),
+            ptr::null(),
+        )
+        .cast_mut()
+        .cast()
+    }
+}
+
+extern "C" fn tv_set_link_attributes(this: Id, _cmd: Sel, dict: Id) {
+    if !dict.is_null() {
+        let _ = unloved_objc::objc_retain(dict);
+    }
+    if let Ok(mut m) = textview_states().lock() {
+        m.entry(this as usize).or_default().link_text_attributes = dict as usize;
+    }
+}
+
+extern "C" fn tv_set_font(this: Id, _cmd: Sel, font: Id) {
+    if !font.is_null() {
+        let _ = unloved_objc::objc_retain(font);
+        let send0: extern "C" fn(Id, Sel) -> f64 = unsafe {
+            std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+        };
+        let pt = send0(font, unloved_objc::sel_register_name(c"pointSize".as_ptr()));
+        if pt > 0.0 {
+            crate::view_renderer::update_props(this as usize, |p| {
+                p.font_size = Some(pt as f32);
+            });
+        }
+    }
+    if let Ok(mut m) = textview_states().lock() {
+        m.entry(this as usize).or_default().font = font as usize;
+    }
+}
+
+extern "C" fn tv_font(this: Id, _cmd: Sel) -> Id {
+    textview_states()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|st| st.font))
+        .unwrap_or(0) as Id
+}
+
+extern "C" fn tv_set_delegate(this: Id, _cmd: Sel, del: Id) {
+    if let Ok(mut m) = textview_states().lock() {
+        m.entry(this as usize).or_default().delegate = del as usize;
+    }
+}
+
+extern "C" fn tv_delegate(this: Id, _cmd: Sel) -> Id {
+    textview_states()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|st| st.delegate))
+        .unwrap_or(0) as Id
+}
+
+extern "C" fn objc_ret_true(_this: Id, _cmd: Sel) -> bool {
+    true
+}
+
+extern "C" fn tv_get_bool(this: Id, cmd: Sel) -> bool {
+    let name_ptr = unsafe { unloved_objc::sel_get_name(cmd) };
+    let name = if name_ptr.is_null() {
+        ""
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(name_ptr).to_str().unwrap_or("") }
+    };
+    let st = textview_states().lock().ok();
+    let entry = st.as_ref().and_then(|m| m.get(&(this as usize)));
+    match name {
+        "isHorizontallyResizable" => entry.map(|e| e.horiz_resizable).unwrap_or(false),
+        "isVerticallyResizable" => entry.map(|e| e.vert_resizable).unwrap_or(true),
+        "allowsUndo" => entry.map(|e| e.allows_undo).unwrap_or(true),
+        "isRichText" => entry.map(|e| e.rich_text).unwrap_or(false),
+        "isEditable" => entry.map(|e| e.editable).unwrap_or(true),
+        "isSelectable" => entry.map(|e| e.selectable).unwrap_or(true),
+        "usesFindBar" => entry.map(|e| e.uses_find_bar).unwrap_or(false),
+        "drawsBackground" => entry.map(|e| e.draws_background).unwrap_or(true),
+        _ => false,
+    }
+}
+
+extern "C" fn tv_set_bool(this: Id, cmd: Sel, v: bool) {
+    let name_ptr = unsafe { unloved_objc::sel_get_name(cmd) };
+    let name = if name_ptr.is_null() {
+        ""
+    } else {
+        unsafe { std::ffi::CStr::from_ptr(name_ptr).to_str().unwrap_or("") }
+    };
+    if let Ok(mut m) = textview_states().lock() {
+        let e = m.entry(this as usize).or_default();
+        match name {
+            "setHorizontallyResizable:" => e.horiz_resizable = v,
+            "setVerticallyResizable:" => e.vert_resizable = v,
+            "setAllowsUndo:" => e.allows_undo = v,
+            "setRichText:" => e.rich_text = v,
+            "setEditable:" => e.editable = v,
+            "setSelectable:" => e.selectable = v,
+            "setUsesFindBar:" => e.uses_find_bar = v,
+            "setDrawsBackground:" => e.draws_background = v,
+            _ => {}
+        }
+    }
+}
+
+fn vc_view_did_load_called() -> &'static Mutex<std::collections::HashSet<usize>> {
+    static SET: OnceLock<Mutex<std::collections::HashSet<usize>>> = OnceLock::new();
+    SET.get_or_init(|| Mutex::new(std::collections::HashSet::new()))
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
 struct NsEdgeInsets {
     top: f64,
     left: f64,
@@ -33,6 +901,25 @@ fn split_vc_views() -> &'static Mutex<HashMap<usize, usize>> {
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn split_item_collapsed() -> &'static Mutex<HashMap<usize, bool>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, bool>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+extern "C" fn split_item_is_collapsed(this: Id, _cmd: Sel) -> bool {
+    split_item_collapsed()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).copied())
+        .unwrap_or(false)
+}
+
+extern "C" fn split_item_set_collapsed(this: Id, _cmd: Sel, collapsed: bool) {
+    if let Ok(mut m) = split_item_collapsed().lock() {
+        m.insert(this as usize, collapsed);
+    }
+}
+
 extern "C" fn split_item_with_vc(cls: Id, _cmd: Sel, vc: Id) -> Id {
     let cls_ptr = if cls.is_null() {
         unsafe { unloved_objc::objc_get_class(c"NSSplitViewItem".as_ptr()) }
@@ -46,7 +933,7 @@ extern "C" fn split_item_with_vc(cls: Id, _cmd: Sel, vc: Id) -> Id {
             m.insert(item as usize, vc as usize);
         }
     }
-    item
+    unloved_objc::runtime::objc_autorelease_return_value(item)
 }
 
 extern "C" fn split_item_vc(this: Id, _cmd: Sel) -> Id {
@@ -78,6 +965,14 @@ extern "C" fn split_vc_add_item(this: Id, _cmd: Sel, item: Id) {
 }
 
 fn attach_split_item_pane(root_view: usize, item_id: usize) {
+    if split_item_collapsed()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&item_id).copied())
+        .unwrap_or(false)
+    {
+        return;
+    }
     let vc = split_item_vcs()
         .lock()
         .ok()
@@ -96,27 +991,47 @@ fn attach_split_item_pane(root_view: usize, item_id: usize) {
 }
 
 extern "C" fn split_vc_view(this: Id, _cmd: Sel) -> Id {
+    let key = this as usize;
     if let Some(existing) = split_vc_views()
         .lock()
         .ok()
-        .and_then(|m| m.get(&(this as usize)).copied())
+        .and_then(|m| m.get(&key).copied())
     {
         return existing as Id;
     }
-    let stack_cls = unsafe { unloved_objc::objc_get_class(c"NSStackView".as_ptr()) };
-    let root = unloved_objc::objc_alloc_instance(stack_cls);
+    let split_cls = unsafe { unloved_objc::objc_get_class(c"NSSplitView".as_ptr()) };
+    let root = unloved_objc::objc_alloc_instance(split_cls);
     if !root.is_null() {
         crate::view_renderer::update_props(root as usize, |p| {
             p.orientation = 0; // horizontal sidebar + detail pane
             p.spacing = 1.0;
         });
         if let Ok(mut m) = split_vc_views().lock() {
-            m.insert(this as usize, root as usize);
+            m.insert(key, root as usize);
+        }
+        if let Ok(mut m) = vc_views().lock() {
+            m.insert(key, root as usize);
+        }
+        let first_load = vc_view_did_load_called()
+            .lock()
+            .ok()
+            .map(|mut s| s.insert(key))
+            .unwrap_or(false);
+        if first_load {
+            let send0: extern "C" fn(Id, Sel) = unsafe {
+                std::mem::transmute(
+                    unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize,
+                )
+            };
+            send0(
+                this,
+                unloved_objc::sel_register_name(c"viewDidLoad".as_ptr()),
+            );
         }
         let items = split_vc_items()
             .lock()
             .ok()
-            .and_then(|m| m.get(&(this as usize)).cloned())
+            .and_then(|m| m.get(&key).cloned())
             .unwrap_or_default();
         for item_id in items {
             attach_split_item_pane(root as usize, item_id);
@@ -137,10 +1052,161 @@ extern "C" fn ctrl_add_subview_pos(this: Id, _cmd: Sel, subview: Id, _place: isi
     crate::register_subview_link(this as usize, subview as usize);
 }
 
+fn enclosing_scroll_map() -> &'static Mutex<HashMap<usize, usize>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn scroll_doc_map() -> &'static Mutex<HashMap<usize, usize>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn scroll_ruler_map() -> &'static Mutex<HashMap<usize, usize>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn ruler_state_map() -> &'static Mutex<HashMap<usize, (usize, usize, usize, f64)>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, (usize, usize, usize, f64)>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn lm_state_map() -> &'static Mutex<HashMap<usize, (usize, bool)>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, (usize, bool)>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+extern "C" fn lm_delegate(this: Id, _cmd: Sel) -> Id {
+    lm_state_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|s| s.0))
+        .unwrap_or(0) as Id
+}
+
+extern "C" fn lm_set_delegate(this: Id, _cmd: Sel, del: Id) {
+    if let Ok(mut m) = lm_state_map().lock() {
+        m.entry(this as usize).or_insert((0, true)).0 = del as usize;
+    }
+}
+
+extern "C" fn lm_allows_non_contiguous(this: Id, _cmd: Sel) -> bool {
+    lm_state_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|s| s.1))
+        .unwrap_or(true)
+}
+
+extern "C" fn lm_set_allows_non_contiguous(this: Id, _cmd: Sel, val: bool) {
+    if let Ok(mut m) = lm_state_map().lock() {
+        m.entry(this as usize).or_insert((0, true)).1 = val;
+    }
+}
+
+extern "C" fn tv_enclosing_scroll_view(this: Id, _cmd: Sel) -> Id {
+    if let Some(sv) = enclosing_scroll_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).copied())
+    {
+        return sv as Id;
+    }
+    ptr::null_mut()
+}
+
+extern "C" fn scroll_document_view(this: Id, _cmd: Sel) -> Id {
+    scroll_doc_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).copied())
+        .unwrap_or(0) as Id
+}
+
+extern "C" fn scroll_content_view(this: Id, _cmd: Sel) -> Id {
+    this
+}
+
+extern "C" fn scroll_vertical_ruler(this: Id, _cmd: Sel) -> Id {
+    scroll_ruler_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).copied())
+        .unwrap_or(0) as Id
+}
+
+extern "C" fn scroll_set_vertical_ruler(this: Id, _cmd: Sel, ruler: Id) {
+    if !ruler.is_null() {
+        let _ = unloved_objc::objc_retain(ruler);
+        crate::register_subview_link(this as usize, ruler as usize);
+        if let Ok(mut m) = scroll_ruler_map().lock() {
+            m.insert(this as usize, ruler as usize);
+        }
+    }
+}
+
+extern "C" fn scroll_ret_one_f64(_this: Id, _cmd: Sel) -> f64 {
+    1.0
+}
+
+extern "C" fn scroll_noop_f64(_this: Id, _cmd: Sel, _val: f64) {}
+
+extern "C" fn ruler_init_with_scroll(this: Id, _cmd: Sel, sv: Id, orient: usize) -> Id {
+    if !this.is_null() {
+        if let Ok(mut m) = ruler_state_map().lock() {
+            m.insert(this as usize, (sv as usize, orient, 0, 32.0));
+        }
+    }
+    this
+}
+
+extern "C" fn ruler_scroll_view(this: Id, _cmd: Sel) -> Id {
+    ruler_state_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|s| s.0))
+        .unwrap_or(0) as Id
+}
+
+extern "C" fn ruler_client_view(this: Id, _cmd: Sel) -> Id {
+    ruler_state_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|s| s.2))
+        .unwrap_or(0) as Id
+}
+
+extern "C" fn ruler_set_client_view(this: Id, _cmd: Sel, v: Id) {
+    if let Ok(mut m) = ruler_state_map().lock() {
+        m.entry(this as usize).or_insert((0, 1, 0, 32.0)).2 = v as usize;
+    }
+}
+
+extern "C" fn ruler_thickness(this: Id, _cmd: Sel) -> f64 {
+    ruler_state_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|s| s.3))
+        .unwrap_or(32.0)
+}
+
+extern "C" fn ruler_set_thickness(this: Id, _cmd: Sel, t: f64) {
+    if let Ok(mut m) = ruler_state_map().lock() {
+        m.entry(this as usize).or_insert((0, 1, 0, 32.0)).3 = t;
+    }
+}
+
 extern "C" fn scroll_set_document_view(this: Id, _cmd: Sel, doc: Id) {
     if !doc.is_null() {
         let _ = unloved_objc::objc_retain(doc);
         crate::register_subview_link(this as usize, doc as usize);
+        if let Ok(mut m) = enclosing_scroll_map().lock() {
+            m.insert(doc as usize, this as usize);
+        }
+        if let Ok(mut m) = scroll_doc_map().lock() {
+            m.insert(this as usize, doc as usize);
+        }
     }
 }
 
@@ -327,6 +1393,771 @@ extern "C" fn seg_selected_segment(this: Id, _cmd: Sel) -> isize {
 
 extern "C" fn seg_set_selected_segment(this: Id, _cmd: Sel, idx: isize) {
     crate::view_renderer::update_props(this as usize, |p| p.state = idx);
+}
+
+// ---------------------------------------------------------------------------
+// NSWindowController / NSDocument / NSDocumentController / NSAppleEventManager
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Default)]
+struct WindowControllerState {
+    window: usize,
+    document: usize,
+}
+
+fn wc_map() -> &'static Mutex<HashMap<usize, WindowControllerState>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, WindowControllerState>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+extern "C" fn wc_init_with_window(this: Id, _cmd: Sel, window: Id) -> Id {
+    wc_set_window(this, ptr::null(), window);
+    this
+}
+
+extern "C" fn wc_set_window(this: Id, _cmd: Sel, window: Id) {
+    if !window.is_null() {
+        let _ = unloved_objc::objc_retain(window);
+    }
+    if let Ok(mut m) = wc_map().lock() {
+        m.entry(this as usize).or_default().window = window as usize;
+    }
+}
+
+extern "C" fn wc_window(this: Id, _cmd: Sel) -> Id {
+    wc_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|s| s.window as Id))
+        .unwrap_or(ptr::null_mut())
+}
+
+extern "C" fn wc_set_document(this: Id, _cmd: Sel, doc: Id) {
+    if let Ok(mut m) = wc_map().lock() {
+        m.entry(this as usize).or_default().document = doc as usize;
+    }
+}
+
+extern "C" fn wc_document(this: Id, _cmd: Sel) -> Id {
+    wc_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|s| s.document as Id))
+        .unwrap_or(ptr::null_mut())
+}
+
+extern "C" fn wc_is_window_loaded(this: Id, _cmd: Sel) -> bool {
+    !wc_window(this, _cmd).is_null()
+}
+
+extern "C" fn wc_content_vc(this: Id, _cmd: Sel) -> Id {
+    let win = wc_window(this, _cmd);
+    if win.is_null() {
+        return ptr::null_mut();
+    }
+    let send0: extern "C" fn(Id, Sel) -> Id = unsafe {
+        std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+    };
+    send0(
+        win,
+        unloved_objc::sel_register_name(c"contentViewController".as_ptr()),
+    )
+}
+
+extern "C" fn wc_set_content_vc(this: Id, _cmd: Sel, vc: Id) {
+    let win = wc_window(this, _cmd);
+    if !win.is_null() {
+        let send1: extern "C" fn(Id, Sel, Id) = unsafe {
+            std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+        };
+        send1(
+            win,
+            unloved_objc::sel_register_name(c"setContentViewController:".as_ptr()),
+            vc,
+        );
+    }
+}
+
+extern "C" fn wc_sync_title(this: Id, _cmd: Sel) {
+    let win = wc_window(this, _cmd);
+    let doc = wc_document(this, _cmd);
+    if win.is_null() || doc.is_null() {
+        return;
+    }
+    let send0: extern "C" fn(Id, Sel) -> Id = unsafe {
+        std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+    };
+    let send1: extern "C" fn(Id, Sel, Id) = unsafe {
+        std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+    };
+    let name = send0(
+        doc,
+        unloved_objc::sel_register_name(c"displayName".as_ptr()),
+    );
+    if !name.is_null() {
+        send1(
+            win,
+            unloved_objc::sel_register_name(c"setTitle:".as_ptr()),
+            name,
+        );
+    }
+}
+
+extern "C" fn doc_window_for_sheet(this: Id, _cmd: Sel) -> Id {
+    let wc = doc_map()
+        .lock()
+        .ok()
+        .and_then(|m| {
+            m.get(&(this as usize))
+                .and_then(|s| s.window_controllers.first().copied())
+        })
+        .unwrap_or(0);
+    if wc == 0 {
+        return ptr::null_mut();
+    }
+    wc_window(wc as Id, _cmd)
+}
+
+extern "C" fn doc_present_error(_this: Id, _cmd: Sel, err: Id) -> bool {
+    if !err.is_null() {
+        let send0: extern "C" fn(Id, Sel) -> Id = unsafe {
+            std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+        };
+        let desc = send0(
+            err,
+            unloved_objc::sel_register_name(c"localizedDescription".as_ptr()),
+        );
+        let msg = cf_str_arg(desc).unwrap_or_else(|| "<error>".to_string());
+        tracing::warn!("NSDocument presentError: {msg}");
+    }
+    false
+}
+
+extern "C" fn wc_show_window(this: Id, _cmd: Sel, sender: Id) {
+    wc_sync_title(this, _cmd);
+    let win = wc_window(this, _cmd);
+    if !win.is_null() {
+        let sel = unloved_objc::sel_register_name(c"makeKeyAndOrderFront:".as_ptr());
+        let send: extern "C" fn(Id, Sel, Id) = unsafe {
+            std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+        };
+        send(win, sel, sender);
+    }
+}
+
+#[derive(Clone, Default)]
+struct DocumentState {
+    window_controllers: Vec<usize>,
+    file_url: usize,
+    file_type: Option<String>,
+    display_name: Option<String>,
+    change_count: isize,
+}
+
+fn doc_map() -> &'static Mutex<HashMap<usize, DocumentState>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, DocumentState>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+extern "C" fn doc_init_with_type_error(
+    this: Id,
+    _cmd: Sel,
+    type_name: Id,
+    _out_err: *mut Id,
+) -> Id {
+    let send_init: extern "C" fn(Id, Sel) -> Id = unsafe {
+        std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+    };
+    let doc = send_init(this, unloved_objc::sel_register_name(c"init".as_ptr()));
+    if doc.is_null() {
+        return ptr::null_mut();
+    }
+    let ft = cf_str_arg(type_name);
+    if let Ok(mut m) = doc_map().lock() {
+        m.entry(doc as usize).or_default().file_type = ft;
+    }
+    doc
+}
+
+extern "C" fn doc_add_window_controller(this: Id, _cmd: Sel, wc: Id) {
+    if wc.is_null() {
+        return;
+    }
+    let _ = unloved_objc::objc_retain(wc);
+    wc_set_document(wc, ptr::null(), this);
+    if let Ok(mut m) = doc_map().lock() {
+        let st = m.entry(this as usize).or_default();
+        if !st.window_controllers.contains(&(wc as usize)) {
+            st.window_controllers.push(wc as usize);
+        }
+    }
+}
+
+extern "C" fn doc_remove_window_controller(this: Id, _cmd: Sel, wc: Id) {
+    if let Ok(mut m) = doc_map().lock() {
+        if let Some(st) = m.get_mut(&(this as usize)) {
+            st.window_controllers.retain(|&x| x != wc as usize);
+        }
+    }
+}
+
+extern "C" fn doc_window_controllers(this: Id, _cmd: Sel) -> Id {
+    let ptrs: Vec<*const std::ffi::c_void> = doc_map()
+        .lock()
+        .ok()
+        .and_then(|m| {
+            m.get(&(this as usize)).map(|s| {
+                s.window_controllers
+                    .iter()
+                    .map(|&p| p as *const _)
+                    .collect()
+            })
+        })
+        .unwrap_or_default();
+    unsafe {
+        unloved_corefoundation::cf_array_create(
+            ptr::null(),
+            ptrs.as_ptr(),
+            ptrs.len() as isize,
+            ptr::null(),
+        )
+    }
+    .cast_mut()
+    .cast()
+}
+
+extern "C" fn doc_show_windows(this: Id, _cmd: Sel) {
+    let wcs: Vec<usize> = doc_map()
+        .lock()
+        .ok()
+        .and_then(|m| {
+            m.get(&(this as usize))
+                .map(|s| s.window_controllers.clone())
+        })
+        .unwrap_or_default();
+    let sel = unloved_objc::sel_register_name(c"showWindow:".as_ptr());
+    let send: extern "C" fn(Id, Sel, Id) = unsafe {
+        std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+    };
+    for wc in wcs {
+        send(wc as Id, sel, this);
+    }
+}
+
+extern "C" fn doc_display_name(this: Id, _cmd: Sel) -> Id {
+    let name = doc_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).and_then(|s| s.display_name.clone()))
+        .unwrap_or_else(|| "Untitled".to_string());
+    cfstring_from_str(&name).cast_mut().cast()
+}
+
+extern "C" fn doc_set_display_name(this: Id, _cmd: Sel, name: Id) {
+    if let Ok(mut m) = doc_map().lock() {
+        m.entry(this as usize).or_default().display_name = cf_str_arg(name);
+    }
+}
+
+extern "C" fn doc_file_url(this: Id, _cmd: Sel) -> Id {
+    doc_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|s| s.file_url as Id))
+        .unwrap_or(ptr::null_mut())
+}
+
+extern "C" fn doc_set_file_url(this: Id, _cmd: Sel, url: Id) {
+    if !url.is_null() {
+        let _ = unloved_objc::objc_retain(url);
+    }
+    if let Ok(mut m) = doc_map().lock() {
+        m.entry(this as usize).or_default().file_url = url as usize;
+    }
+}
+
+extern "C" fn doc_file_type(this: Id, _cmd: Sel) -> Id {
+    let ft = doc_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).and_then(|s| s.file_type.clone()))
+        .unwrap_or_else(|| "public.plain-text".to_string());
+    cfstring_from_str(&ft).cast_mut().cast()
+}
+
+extern "C" fn doc_set_file_type(this: Id, _cmd: Sel, ft: Id) {
+    if let Ok(mut m) = doc_map().lock() {
+        m.entry(this as usize).or_default().file_type = cf_str_arg(ft);
+    }
+}
+
+extern "C" fn doc_is_edited(this: Id, _cmd: Sel) -> bool {
+    doc_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|s| s.change_count != 0))
+        .unwrap_or(false)
+}
+
+extern "C" fn doc_update_change_count(this: Id, _cmd: Sel, change: isize) {
+    if let Ok(mut m) = doc_map().lock() {
+        let st = m.entry(this as usize).or_default();
+        if change == 2 {
+            // NSChangeCleared
+            st.change_count = 0;
+        } else {
+            st.change_count = st.change_count.saturating_add(1);
+        }
+    }
+}
+
+#[derive(Default)]
+struct DocControllerState {
+    shared: usize,
+    documents: Vec<usize>,
+    autosaving_delay: f64,
+}
+
+fn doc_controller_state() -> &'static Mutex<DocControllerState> {
+    static STATE: OnceLock<Mutex<DocControllerState>> = OnceLock::new();
+    STATE.get_or_init(|| Mutex::new(DocControllerState::default()))
+}
+
+extern "C" fn doc_ctrl_shared(cls: Id, _cmd: Sel) -> Id {
+    let base_cls = unsafe { unloved_objc::objc_get_class(c"NSDocumentController".as_ptr()) };
+    if let Ok(st) = doc_controller_state().lock() {
+        if st.shared != 0 {
+            let cur_cls = unloved_objc::object_get_class(st.shared as Id);
+            if cls.is_null() || cls.cast() == base_cls || cur_cls == cls.cast() {
+                return st.shared as Id;
+            }
+        }
+    }
+    let inst = unloved_objc::objc_alloc_instance(cls.cast());
+    let init_sel = unloved_objc::sel_register_name(c"init".as_ptr());
+    let send: extern "C" fn(Id, Sel) -> Id = unsafe {
+        std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+    };
+    let inited = send(inst, init_sel);
+    let obj = if inited.is_null() { inst } else { inited };
+    if let Ok(mut st) = doc_controller_state().lock() {
+        st.shared = obj as usize;
+        return st.shared as Id;
+    }
+    obj
+}
+
+extern "C" fn doc_ctrl_init(this: Id, _cmd: Sel) -> Id {
+    if let Ok(mut st) = doc_controller_state().lock() {
+        if st.shared == 0 {
+            st.shared = this as usize;
+        }
+    }
+    this
+}
+
+extern "C" fn doc_ctrl_documents(_this: Id, _cmd: Sel) -> Id {
+    let ptrs: Vec<*const std::ffi::c_void> = doc_controller_state()
+        .lock()
+        .ok()
+        .map(|s| s.documents.iter().map(|&p| p as *const _).collect())
+        .unwrap_or_default();
+    unsafe {
+        unloved_corefoundation::cf_array_create(
+            ptr::null(),
+            ptrs.as_ptr(),
+            ptrs.len() as isize,
+            ptr::null(),
+        )
+    }
+    .cast_mut()
+    .cast()
+}
+
+extern "C" fn doc_ctrl_add_document(_this: Id, _cmd: Sel, doc: Id) {
+    if doc.is_null() {
+        return;
+    }
+    let _ = unloved_objc::objc_retain(doc);
+    if let Ok(mut s) = doc_controller_state().lock() {
+        if !s.documents.contains(&(doc as usize)) {
+            s.documents.push(doc as usize);
+        }
+    }
+}
+
+extern "C" fn doc_ctrl_remove_document(_this: Id, _cmd: Sel, doc: Id) {
+    if let Ok(mut s) = doc_controller_state().lock() {
+        s.documents.retain(|&p| p != doc as usize);
+    }
+}
+
+extern "C" fn doc_ctrl_current_document(_this: Id, _cmd: Sel) -> Id {
+    doc_controller_state()
+        .lock()
+        .ok()
+        .and_then(|s| s.documents.last().map(|&p| p as Id))
+        .unwrap_or(ptr::null_mut())
+}
+
+extern "C" fn doc_ctrl_default_type(_this: Id, _cmd: Sel) -> Id {
+    cfstring_from_str("public.plain-text").cast_mut().cast()
+}
+
+extern "C" fn doc_ctrl_set_autosaving(_this: Id, _cmd: Sel, delay: f64) {
+    if let Ok(mut s) = doc_controller_state().lock() {
+        s.autosaving_delay = delay;
+    }
+}
+
+extern "C" fn doc_ctrl_autosaving(_this: Id, _cmd: Sel) -> f64 {
+    doc_controller_state()
+        .lock()
+        .map(|s| s.autosaving_delay)
+        .unwrap_or(0.0)
+}
+
+fn resolve_objc_class_name(raw_name: &str) -> *mut unloved_objc::ObjcClass {
+    if let Ok(c) = std::ffi::CString::new(raw_name) {
+        let p = unsafe { unloved_objc::objc_get_class(c.as_ptr()) };
+        if !p.is_null() {
+            return p;
+        }
+    }
+    if let Some((module, cls)) = raw_name.split_once('.') {
+        let mangled = format!("_TtC{}{}{}{}", module.len(), module, cls.len(), cls);
+        if let Ok(c) = std::ffi::CString::new(mangled) {
+            let p = unsafe { unloved_objc::objc_get_class(c.as_ptr()) };
+            if !p.is_null() {
+                return p;
+            }
+        }
+    }
+    ptr::null_mut()
+}
+
+fn resolve_primary_doc_class_from_bundle() -> *mut unloved_objc::ObjcClass {
+    let bundle_cls = unsafe { unloved_objc::objc_get_class(c"NSBundle".as_ptr()) };
+    if !bundle_cls.is_null() {
+        let send0: extern "C" fn(Id, Sel) -> Id = unsafe {
+            std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+        };
+        let main_bundle = send0(
+            bundle_cls.cast(),
+            unloved_objc::sel_register_name(c"mainBundle".as_ptr()),
+        );
+        if !main_bundle.is_null() {
+            let info = send0(
+                main_bundle,
+                unloved_objc::sel_register_name(c"infoDictionary".as_ptr()),
+            );
+            if !info.is_null() && unloved_corefoundation::is_cf_object(info.cast()) {
+                let key = cfstring_from_str("CFBundleDocumentTypes");
+                let doc_types =
+                    unloved_corefoundation::cf_dictionary_get_value(info.cast(), key.cast());
+                if !doc_types.is_null() && unloved_corefoundation::is_cf_object(doc_types) {
+                    let count = unloved_corefoundation::cf_array_get_count(doc_types);
+                    let cls_key = cfstring_from_str("NSDocumentClass");
+                    for i in 0..count {
+                        let entry =
+                            unloved_corefoundation::cf_array_get_value_at_index(doc_types, i);
+                        if !entry.is_null() && unloved_corefoundation::is_cf_object(entry) {
+                            let val = unloved_corefoundation::cf_dictionary_get_value(
+                                entry,
+                                cls_key.cast(),
+                            );
+                            if let Some(name) = cfstring_to_rust_local(val.cast_mut().cast()) {
+                                let resolved = resolve_objc_class_name(&name);
+                                if !resolved.is_null() {
+                                    return resolved;
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    ptr::null_mut()
+}
+
+extern "C" fn doc_ctrl_make_untitled(_this: Id, _cmd: Sel, type_name: Id, out_err: *mut Id) -> Id {
+    let resolved = resolve_primary_doc_class_from_bundle();
+    let doc_cls = if !resolved.is_null() {
+        resolved
+    } else {
+        unsafe { unloved_objc::objc_get_class(c"NSDocument".as_ptr()) }
+    };
+    if doc_cls.is_null() {
+        return ptr::null_mut();
+    }
+    let inst = unloved_objc::objc_alloc_instance(doc_cls.cast());
+    let sel = unloved_objc::sel_register_name(c"initWithType:error:".as_ptr());
+    let send: extern "C" fn(Id, Sel, Id, *mut Id) -> Id = unsafe {
+        std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+    };
+    send(inst, sel, type_name, out_err)
+}
+
+extern "C" fn doc_ctrl_open_untitled(this: Id, _cmd: Sel, display: bool, out_err: *mut Id) -> Id {
+    let send1: extern "C" fn(Id, Sel) -> Id = unsafe {
+        std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+    };
+    let send2: extern "C" fn(Id, Sel, Id, *mut Id) -> Id = unsafe {
+        std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+    };
+    let send_add: extern "C" fn(Id, Sel, Id) = unsafe {
+        std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+    };
+    let def_type = send1(
+        this,
+        unloved_objc::sel_register_name(c"defaultType".as_ptr()),
+    );
+    let doc = send2(
+        this,
+        unloved_objc::sel_register_name(c"makeUntitledDocumentOfType:error:".as_ptr()),
+        def_type,
+        out_err,
+    );
+    if doc.is_null() {
+        return ptr::null_mut();
+    }
+    send_add(
+        this,
+        unloved_objc::sel_register_name(c"addDocument:".as_ptr()),
+        doc,
+    );
+    let _ = send1(
+        doc,
+        unloved_objc::sel_register_name(c"makeWindowControllers".as_ptr()),
+    );
+    if display {
+        let _ = send1(
+            doc,
+            unloved_objc::sel_register_name(c"showWindows".as_ptr()),
+        );
+    }
+    doc
+}
+
+extern "C" fn doc_ctrl_new_document(this: Id, _cmd: Sel, _sender: Id) {
+    let send: extern "C" fn(Id, Sel, bool, *mut Id) -> Id = unsafe {
+        std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+    };
+    let mut err: Id = ptr::null_mut();
+    let _ = send(
+        this,
+        unloved_objc::sel_register_name(c"openUntitledDocumentAndDisplay:error:".as_ptr()),
+        true,
+        &raw mut err,
+    );
+}
+
+fn menu_items_map() -> &'static Mutex<HashMap<usize, Vec<usize>>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, Vec<usize>>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn menu_item_submenus() -> &'static Mutex<HashMap<usize, usize>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn menu_item_rep_objs() -> &'static Mutex<HashMap<usize, usize>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+extern "C" fn nsmenu_item_at_index(this: Id, _cmd: Sel, idx: isize) -> Id {
+    if idx < 0 {
+        return ptr::null_mut();
+    }
+    menu_items_map()
+        .lock()
+        .ok()
+        .and_then(|m| {
+            m.get(&(this as usize))
+                .and_then(|v| v.get(idx as usize).copied())
+        })
+        .unwrap_or(0) as Id
+}
+
+extern "C" fn nsmenu_items(this: Id, _cmd: Sel) -> Id {
+    let ptrs: Vec<*const std::ffi::c_void> = menu_items_map()
+        .lock()
+        .ok()
+        .and_then(|m| {
+            m.get(&(this as usize))
+                .map(|v| v.iter().map(|&p| p as *const _).collect())
+        })
+        .unwrap_or_default();
+    unsafe {
+        unloved_corefoundation::cf_array_create(
+            ptr::null(),
+            ptrs.as_ptr(),
+            ptrs.len() as isize,
+            ptr::null(),
+        )
+    }
+    .cast_mut()
+    .cast()
+}
+
+extern "C" fn nsmenu_set_items(this: Id, _cmd: Sel, arr: Id) {
+    let mut new_items = Vec::new();
+    if let Some(unloved_corefoundation::CfPayload::Array(items)) =
+        unsafe { unloved_corefoundation::cf_payload_ref(arr.cast()) }
+    {
+        for &it in items {
+            if it != 0 {
+                let _ = unloved_objc::objc_retain(it as Id);
+                new_items.push(it);
+            }
+        }
+    }
+    if let Ok(mut m) = menu_items_map().lock() {
+        m.insert(this as usize, new_items);
+    }
+}
+
+extern "C" fn nsmenu_add_item(this: Id, _cmd: Sel, item: Id) {
+    if item.is_null() {
+        return;
+    }
+    let _ = unloved_objc::objc_retain(item);
+    if let Ok(mut m) = menu_items_map().lock() {
+        m.entry(this as usize).or_default().push(item as usize);
+    }
+}
+
+extern "C" fn nsmenu_insert_item_at_index(this: Id, _cmd: Sel, item: Id, idx: isize) {
+    if item.is_null() || idx < 0 {
+        return;
+    }
+    let _ = unloved_objc::objc_retain(item);
+    if let Ok(mut m) = menu_items_map().lock() {
+        let v = m.entry(this as usize).or_default();
+        let pos = (idx as usize).min(v.len());
+        v.insert(pos, item as usize);
+    }
+}
+
+extern "C" fn nsmenu_remove_all_items(this: Id, _cmd: Sel) {
+    if let Ok(mut m) = menu_items_map().lock() {
+        m.entry(this as usize).or_default().clear();
+    }
+}
+
+extern "C" fn nsmenu_item_with_tag(this: Id, _cmd: Sel, tag: isize) -> Id {
+    let items: Vec<usize> = menu_items_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).cloned())
+        .unwrap_or_default();
+    for id in items {
+        if crate::view_renderer::get_props(id).tag == tag {
+            return id as Id;
+        }
+    }
+    ptr::null_mut()
+}
+
+extern "C" fn nsmenu_item_with_title(this: Id, _cmd: Sel, title: Id) -> Id {
+    let Some(target) = cf_str_arg(title) else {
+        return ptr::null_mut();
+    };
+    let items: Vec<usize> = menu_items_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).cloned())
+        .unwrap_or_default();
+    for id in items {
+        if crate::view_renderer::get_props(id).title.as_deref() == Some(target.as_str()) {
+            return id as Id;
+        }
+    }
+    ptr::null_mut()
+}
+
+extern "C" fn nsmenu_index_of_item_target_action(
+    this: Id,
+    _cmd: Sel,
+    target: Id,
+    action: Sel,
+) -> isize {
+    let items: Vec<usize> = menu_items_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).cloned())
+        .unwrap_or_default();
+    for (i, id) in items.into_iter().enumerate() {
+        let p = crate::view_renderer::get_props(id);
+        if (target.is_null() || p.target == target as usize)
+            && (action.is_null() || p.action == action as usize)
+        {
+            return i as isize;
+        }
+    }
+    -1
+}
+
+extern "C" fn nsmenu_item_init_with_title_action_ke(
+    this: Id,
+    _cmd: Sel,
+    title: Id,
+    action: Sel,
+    _ke: Id,
+) -> Id {
+    let t = cf_str_arg(title);
+    crate::view_renderer::update_props(this as usize, |p| {
+        p.title = t;
+        p.action = action as usize;
+    });
+    this
+}
+
+extern "C" fn nsmenu_item_separator(cls: Id, _cmd: Sel) -> Id {
+    unloved_objc::objc_alloc_instance(cls.cast())
+}
+
+extern "C" fn nsmenu_item_set_submenu(this: Id, _cmd: Sel, sub: Id) {
+    if !sub.is_null() {
+        let _ = unloved_objc::objc_retain(sub);
+    }
+    if let Ok(mut m) = menu_item_submenus().lock() {
+        m.insert(this as usize, sub as usize);
+    }
+}
+
+extern "C" fn nsmenu_item_submenu(this: Id, _cmd: Sel) -> Id {
+    menu_item_submenus()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).copied())
+        .unwrap_or(0) as Id
+}
+
+extern "C" fn nsmenu_item_set_rep_obj(this: Id, _cmd: Sel, obj: Id) {
+    if !obj.is_null() {
+        let _ = unloved_objc::objc_retain(obj);
+    }
+    if let Ok(mut m) = menu_item_rep_objs().lock() {
+        m.insert(this as usize, obj as usize);
+    }
+}
+
+extern "C" fn nsmenu_item_rep_obj(this: Id, _cmd: Sel) -> Id {
+    menu_item_rep_objs()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).copied())
+        .unwrap_or(0) as Id
+}
+
+extern "C" fn apple_event_mgr_shared(cls: Id, _cmd: Sel) -> Id {
+    static AEM: OnceLock<usize> = OnceLock::new();
+    let addr = cls as usize;
+    *AEM.get_or_init(|| unloved_objc::objc_alloc_instance(addr as _) as usize) as Id
 }
 
 extern "C" fn popover_set_content_vc(_this: Id, _cmd: Sel, _vc: Id) {}
@@ -840,7 +2671,12 @@ extern "C" fn nsvc_init_with_nib(this: Id, _cmd: Sel, _nib: Id, _bundle: Id) -> 
 
 extern "C" fn nsvc_load_view(this: Id, _cmd: Sel) {
     let key = this as usize;
-    if vc_views().lock().ok().map(|m| m.contains_key(&key)).unwrap_or(false) {
+    if vc_views()
+        .lock()
+        .ok()
+        .map(|m| m.contains_key(&key))
+        .unwrap_or(false)
+    {
         return;
     }
     let view_cls = unsafe { unloved_objc::objc_get_class(c"NSView".as_ptr()) };
@@ -864,6 +2700,15 @@ extern "C" fn nsvc_view(this: Id, _cmd: Sel) -> Id {
     };
     send0(this, load_sel);
     if let Some(v) = vc_views().lock().ok().and_then(|m| m.get(&key).copied()) {
+        let first_load = vc_view_did_load_called()
+            .lock()
+            .ok()
+            .map(|mut s| s.insert(key))
+            .unwrap_or(false);
+        if first_load {
+            let vdl_sel = unloved_objc::sel_register_name(c"viewDidLoad".as_ptr());
+            send0(this, vdl_sel);
+        }
         return v as Id;
     }
     let view_cls = unsafe { unloved_objc::objc_get_class(c"NSView".as_ptr()) };
@@ -873,6 +2718,15 @@ extern "C" fn nsvc_view(this: Id, _cmd: Sel) -> Id {
     let v = unloved_objc::objc_alloc_instance(view_cls);
     if let Ok(mut m) = vc_views().lock() {
         m.insert(key, v as usize);
+    }
+    let first_load = vc_view_did_load_called()
+        .lock()
+        .ok()
+        .map(|mut s| s.insert(key))
+        .unwrap_or(false);
+    if first_load {
+        let vdl_sel = unloved_objc::sel_register_name(c"viewDidLoad".as_ptr());
+        send0(this, vdl_sel);
     }
     v
 }
@@ -920,8 +2774,20 @@ pub extern "C" fn appkit_accessibility_unignored_ancestor(element: Id) -> Id {
     element
 }
 
+extern "C" fn nsvc_view_if_loaded(this: Id, _cmd: Sel) -> Id {
+    vc_views()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).copied())
+        .unwrap_or(0) as Id
+}
+
 extern "C" fn nsvc_is_view_loaded(this: Id, _cmd: Sel) -> bool {
-    vc_views().lock().ok().map(|m| m.contains_key(&(this as usize))).unwrap_or(false)
+    vc_views()
+        .lock()
+        .ok()
+        .map(|m| m.contains_key(&(this as usize)))
+        .unwrap_or(false)
 }
 
 #[derive(Clone, Debug)]
@@ -1382,6 +3248,358 @@ pub fn register_quartzcore_and_extended_appkit() {
         &[("sharedWiFiClient", objc_singleton as *const () as usize)],
     );
 
+    #[derive(Default)]
+    struct VcExtraState {
+        identifier: usize,
+        title: usize,
+        represented_object: usize,
+        parent: usize,
+        children: Vec<usize>,
+        preferred_size: unloved_coregraphics::CGSize,
+    }
+
+    fn vc_extra_map() -> &'static Mutex<HashMap<usize, VcExtraState>> {
+        static MAP: OnceLock<Mutex<HashMap<usize, VcExtraState>>> = OnceLock::new();
+        MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    extern "C" fn nsvc_set_identifier(this: Id, _cmd: Sel, ident: Id) {
+        if !ident.is_null() {
+            let _ = unloved_objc::objc_retain(ident);
+        }
+        if let Ok(mut m) = vc_extra_map().lock() {
+            m.entry(this as usize).or_default().identifier = ident as usize;
+        }
+    }
+
+    extern "C" fn nsvc_identifier(this: Id, _cmd: Sel) -> Id {
+        vc_extra_map()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&(this as usize)).map(|e| e.identifier))
+            .unwrap_or(0) as Id
+    }
+
+    extern "C" fn nsvc_set_title(this: Id, _cmd: Sel, title: Id) {
+        if !title.is_null() {
+            let _ = unloved_objc::objc_retain(title);
+        }
+        if let Ok(mut m) = vc_extra_map().lock() {
+            m.entry(this as usize).or_default().title = title as usize;
+        }
+    }
+
+    extern "C" fn nsvc_title(this: Id, _cmd: Sel) -> Id {
+        vc_extra_map()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&(this as usize)).map(|e| e.title))
+            .unwrap_or(0) as Id
+    }
+
+    extern "C" fn nsvc_set_represented(this: Id, _cmd: Sel, obj: Id) {
+        if !obj.is_null() {
+            let _ = unloved_objc::objc_retain(obj);
+        }
+        if let Ok(mut m) = vc_extra_map().lock() {
+            m.entry(this as usize).or_default().represented_object = obj as usize;
+        }
+    }
+
+    extern "C" fn nsvc_represented(this: Id, _cmd: Sel) -> Id {
+        vc_extra_map()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&(this as usize)).map(|e| e.represented_object))
+            .unwrap_or(0) as Id
+    }
+
+    extern "C" fn nsvc_parent(this: Id, _cmd: Sel) -> Id {
+        vc_extra_map()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&(this as usize)).map(|e| e.parent))
+            .unwrap_or(0) as Id
+    }
+
+    extern "C" fn nsvc_add_child(this: Id, _cmd: Sel, child: Id) {
+        if child.is_null() {
+            return;
+        }
+        let _ = unloved_objc::objc_retain(child);
+        if let Ok(mut m) = vc_extra_map().lock() {
+            let st = m.entry(this as usize).or_default();
+            if !st.children.contains(&(child as usize)) {
+                st.children.push(child as usize);
+            }
+            m.entry(child as usize).or_default().parent = this as usize;
+        }
+    }
+
+    extern "C" fn nsvc_insert_child(this: Id, _cmd: Sel, child: Id, idx: isize) {
+        if child.is_null() {
+            return;
+        }
+        let _ = unloved_objc::objc_retain(child);
+        if let Ok(mut m) = vc_extra_map().lock() {
+            let st = m.entry(this as usize).or_default();
+            st.children.retain(|&c| c != child as usize);
+            let at = (idx.max(0) as usize).min(st.children.len());
+            st.children.insert(at, child as usize);
+            m.entry(child as usize).or_default().parent = this as usize;
+        }
+    }
+
+    extern "C" fn nsvc_remove_from_parent(this: Id, _cmd: Sel) {
+        let parent = vc_extra_map()
+            .lock()
+            .ok()
+            .and_then(|mut m| {
+                let p = m.entry(this as usize).or_default().parent;
+                m.entry(this as usize).or_default().parent = 0;
+                if p != 0 {
+                    if let Some(ps) = m.get_mut(&p) {
+                        ps.children.retain(|&c| c != this as usize);
+                    }
+                }
+                Some(p)
+            })
+            .unwrap_or(0);
+        let _ = parent;
+    }
+
+    extern "C" fn nsvc_children(this: Id, _cmd: Sel) -> Id {
+        let list: Vec<*const std::ffi::c_void> = vc_extra_map()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&(this as usize)).map(|e| e.children.clone()))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p as *const std::ffi::c_void)
+            .collect();
+        unsafe {
+            unloved_corefoundation::cf_array_create(
+                ptr::null(),
+                list.as_ptr(),
+                list.len() as isize,
+                ptr::null(),
+            )
+            .cast_mut()
+            .cast()
+        }
+    }
+
+    extern "C" fn nsvc_set_preferred_size(this: Id, _cmd: Sel, sz: unloved_coregraphics::CGSize) {
+        if let Ok(mut m) = vc_extra_map().lock() {
+            m.entry(this as usize).or_default().preferred_size = sz;
+        }
+    }
+
+    extern "C" fn nsvc_preferred_size(this: Id, _cmd: Sel) -> unloved_coregraphics::CGSize {
+        vc_extra_map()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&(this as usize)).map(|e| e.preferred_size))
+            .unwrap_or(unloved_coregraphics::CGSize {
+                width: 0.0,
+                height: 0.0,
+            })
+    }
+
+    #[derive(Default)]
+    struct TabVcState {
+        tab_view: usize,
+        items: Vec<usize>,
+        selected_index: isize,
+        tab_style: isize,
+    }
+
+    fn tab_vc_map() -> &'static Mutex<HashMap<usize, TabVcState>> {
+        static MAP: OnceLock<Mutex<HashMap<usize, TabVcState>>> = OnceLock::new();
+        MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    fn tab_vc_ensure_tab_view(this: Id) -> Id {
+        let existing = tab_vc_map()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&(this as usize)).map(|s| s.tab_view))
+            .unwrap_or(0);
+        if existing != 0 {
+            return existing as Id;
+        }
+        let tv_cls = unsafe { unloved_objc::objc_get_class(c"NSTabView".as_ptr()) };
+        let tv = unloved_objc::objc_alloc_instance(tv_cls);
+        if !tv.is_null() {
+            if let Ok(mut m) = tab_vc_map().lock() {
+                m.entry(this as usize).or_default().tab_view = tv as usize;
+            }
+        }
+        tv
+    }
+
+    extern "C" fn tab_vc_tab_view(this: Id, _cmd: Sel) -> Id {
+        tab_vc_ensure_tab_view(this)
+    }
+
+    extern "C" fn tab_vc_set_tab_view(this: Id, _cmd: Sel, tv: Id) {
+        if !tv.is_null() {
+            let _ = unloved_objc::objc_retain(tv);
+        }
+        if let Ok(mut m) = tab_vc_map().lock() {
+            m.entry(this as usize).or_default().tab_view = tv as usize;
+        }
+    }
+
+    extern "C" fn tab_vc_items(this: Id, _cmd: Sel) -> Id {
+        let list: Vec<*const std::ffi::c_void> = tab_vc_map()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&(this as usize)).map(|s| s.items.clone()))
+            .unwrap_or_default()
+            .into_iter()
+            .map(|p| p as *const std::ffi::c_void)
+            .collect();
+        unsafe {
+            unloved_corefoundation::cf_array_create(
+                ptr::null(),
+                list.as_ptr(),
+                list.len() as isize,
+                ptr::null(),
+            )
+            .cast_mut()
+            .cast()
+        }
+    }
+
+    extern "C" fn tab_vc_set_items(this: Id, _cmd: Sel, arr: Id) {
+        let mut items = Vec::new();
+        if !arr.is_null() {
+            let n = unloved_corefoundation::cf_array_get_count(arr.cast());
+            for i in 0..n {
+                let item = unloved_corefoundation::cf_array_get_value_at_index(arr.cast(), i);
+                if !item.is_null() {
+                    let _ = unloved_objc::objc_retain(item.cast_mut().cast());
+                    items.push(item as usize);
+                }
+            }
+        }
+        if let Ok(mut m) = tab_vc_map().lock() {
+            m.entry(this as usize).or_default().items = items;
+        }
+    }
+
+    extern "C" fn tab_view_item_with_vc(cls: Id, _cmd: Sel, vc: Id) -> Id {
+        let cls_ptr = if cls.is_null() {
+            unsafe { unloved_objc::objc_get_class(c"NSTabViewItem".as_ptr()) }
+        } else {
+            cls.cast()
+        };
+        let item = unloved_objc::objc_alloc_instance(cls_ptr);
+        if !item.is_null() && !vc.is_null() {
+            let send0: extern "C" fn(Id, Sel) -> Id = unsafe {
+                std::mem::transmute(
+                    unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize,
+                )
+            };
+            let view = send0(vc, unloved_objc::sel_register_name(c"view".as_ptr()));
+            if !view.is_null() {
+                let _ = unloved_objc::objc_retain(view);
+            }
+            if let Ok(mut m) = tab_items_map().lock() {
+                m.insert(
+                    item as usize,
+                    TabViewItemState {
+                        label: None,
+                        view: view as usize,
+                    },
+                );
+            }
+        }
+        item
+    }
+
+    extern "C" fn tab_vc_add_item(this: Id, _cmd: Sel, item: Id) {
+        if item.is_null() {
+            return;
+        }
+        let _ = unloved_objc::objc_retain(item);
+        if let Ok(mut m) = tab_vc_map().lock() {
+            let st = m.entry(this as usize).or_default();
+            if !st.items.contains(&(item as usize)) {
+                st.items.push(item as usize);
+            }
+        }
+    }
+
+    extern "C" fn tab_vc_insert_item(this: Id, _cmd: Sel, item: Id, idx: isize) {
+        if item.is_null() {
+            return;
+        }
+        let _ = unloved_objc::objc_retain(item);
+        if let Ok(mut m) = tab_vc_map().lock() {
+            let st = m.entry(this as usize).or_default();
+            st.items.retain(|&x| x != item as usize);
+            let at = (idx.max(0) as usize).min(st.items.len());
+            st.items.insert(at, item as usize);
+        }
+    }
+
+    extern "C" fn tab_vc_remove_item(this: Id, _cmd: Sel, item: Id) {
+        if let Ok(mut m) = tab_vc_map().lock() {
+            if let Some(st) = m.get_mut(&(this as usize)) {
+                st.items.retain(|&x| x != item as usize);
+            }
+        }
+    }
+
+    extern "C" fn tab_vc_selected_index(this: Id, _cmd: Sel) -> isize {
+        tab_vc_map()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&(this as usize)).map(|s| s.selected_index))
+            .unwrap_or(0)
+    }
+
+    extern "C" fn tab_vc_set_selected_index(this: Id, _cmd: Sel, idx: isize) {
+        if let Ok(mut m) = tab_vc_map().lock() {
+            m.entry(this as usize).or_default().selected_index = idx;
+        }
+    }
+
+    extern "C" fn tab_vc_tab_style(this: Id, _cmd: Sel) -> isize {
+        tab_vc_map()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&(this as usize)).map(|s| s.tab_style))
+            .unwrap_or(0)
+    }
+
+    extern "C" fn tab_vc_set_tab_style(this: Id, _cmd: Sel, style: isize) {
+        if let Ok(mut m) = tab_vc_map().lock() {
+            m.entry(this as usize).or_default().tab_style = style;
+        }
+    }
+
+    fn accessory_hidden_map() -> &'static Mutex<HashMap<usize, bool>> {
+        static MAP: OnceLock<Mutex<HashMap<usize, bool>>> = OnceLock::new();
+        MAP.get_or_init(|| Mutex::new(HashMap::new()))
+    }
+
+    extern "C" fn accessory_set_hidden(this: Id, _cmd: Sel, hidden: bool) {
+        if let Ok(mut m) = accessory_hidden_map().lock() {
+            m.insert(this as usize, hidden);
+        }
+    }
+
+    extern "C" fn accessory_is_hidden(this: Id, _cmd: Sel) -> bool {
+        accessory_hidden_map()
+            .lock()
+            .ok()
+            .and_then(|m| m.get(&(this as usize)).copied())
+            .unwrap_or(false)
+    }
+
     register_native_class(
         "NSViewController",
         Some("NSObject"),
@@ -1396,9 +3614,43 @@ pub fn register_quartzcore_and_extended_appkit() {
             ("viewDidLoad", objc_noop_void as *const () as usize),
             ("viewWillAppear", objc_noop_void as *const () as usize),
             ("viewDidAppear", objc_noop_void as *const () as usize),
+            ("viewWillDisappear", objc_noop_void as *const () as usize),
+            ("viewDidDisappear", objc_noop_void as *const () as usize),
             ("view", nsvc_view as *const () as usize),
+            ("viewIfLoaded", nsvc_view_if_loaded as *const () as usize),
             ("isViewLoaded", nsvc_is_view_loaded as *const () as usize),
             ("setView:", nsvc_set_view as *const () as usize),
+            ("identifier", nsvc_identifier as *const () as usize),
+            ("setIdentifier:", nsvc_set_identifier as *const () as usize),
+            ("title", nsvc_title as *const () as usize),
+            ("setTitle:", nsvc_set_title as *const () as usize),
+            ("representedObject", nsvc_represented as *const () as usize),
+            (
+                "setRepresentedObject:",
+                nsvc_set_represented as *const () as usize,
+            ),
+            ("parentViewController", nsvc_parent as *const () as usize),
+            ("childViewControllers", nsvc_children as *const () as usize),
+            (
+                "addChildViewController:",
+                nsvc_add_child as *const () as usize,
+            ),
+            (
+                "insertChildViewController:atIndex:",
+                nsvc_insert_child as *const () as usize,
+            ),
+            (
+                "removeFromParentViewController",
+                nsvc_remove_from_parent as *const () as usize,
+            ),
+            (
+                "preferredContentSize",
+                nsvc_preferred_size as *const () as usize,
+            ),
+            (
+                "setPreferredContentSize:",
+                nsvc_set_preferred_size as *const () as usize,
+            ),
             ("description", objc_noop_id as *const () as usize),
         ],
         &[],
@@ -1589,6 +3841,32 @@ pub fn register_quartzcore_and_extended_appkit() {
             .cast()
     }
 
+    extern "C" fn nsfont_system_font_size(_cls: Id, _cmd: Sel) -> f64 {
+        13.0
+    }
+
+    extern "C" fn nsfont_small_system_font_size(_cls: Id, _cmd: Sel) -> f64 {
+        11.0
+    }
+
+    extern "C" fn nsfont_font_descriptor(_this: Id, _cmd: Sel) -> Id {
+        let cls = unsafe { unloved_objc::objc_get_class(c"NSFontDescriptor".as_ptr()) };
+        if cls.is_null() {
+            return ptr::null_mut();
+        }
+        unloved_objc::objc_alloc_instance(cls.cast())
+    }
+
+    extern "C" fn nsfont_descriptor_empty_dict(_this: Id, _cmd: Sel) -> Id {
+        unloved_corefoundation::cf_dictionary_create_mutable(
+            ptr::null(),
+            0,
+            ptr::null(),
+            ptr::null(),
+        )
+        .cast()
+    }
+
     extern "C" fn nsfont_point_size(this: Id, _cmd: Sel) -> f64 {
         font_sizes()
             .lock()
@@ -1637,6 +3915,10 @@ pub fn register_quartzcore_and_extended_appkit() {
             ("leading", nsfont_leading as *const () as usize),
             ("capHeight", nsfont_ascender as *const () as usize),
             ("xHeight", nsfont_ascender as *const () as usize),
+            (
+                "fontDescriptor",
+                nsfont_font_descriptor as *const () as usize,
+            ),
             ("description", nsfont_font_name as *const () as usize),
         ],
         &[
@@ -1649,10 +3931,28 @@ pub fn register_quartzcore_and_extended_appkit() {
                 nsfont_system_font_weight as *const () as usize,
             ),
             (
+                "monospacedSystemFontOfSize:weight:",
+                nsfont_system_font_weight as *const () as usize,
+            ),
+            (
+                "userFixedPitchFontOfSize:",
+                nsfont_system_font as *const () as usize,
+            ),
+            ("labelFontOfSize:", nsfont_system_font as *const () as usize),
+            ("menuFontOfSize:", nsfont_system_font as *const () as usize),
+            (
                 "boldSystemFontOfSize:",
                 nsfont_system_font as *const () as usize,
             ),
             ("userFontOfSize:", nsfont_system_font as *const () as usize),
+            (
+                "systemFontSize",
+                nsfont_system_font_size as *const () as usize,
+            ),
+            (
+                "smallSystemFontSize",
+                nsfont_small_system_font_size as *const () as usize,
+            ),
             (
                 "fontWithName:size:",
                 nsfont_with_name_size as *const () as usize,
@@ -1662,6 +3962,28 @@ pub fn register_quartzcore_and_extended_appkit() {
                 nsfont_with_name_size as *const () as usize,
             ),
         ],
+    );
+    register_native_class(
+        "NSFontDescriptor",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            (
+                "fontAttributes",
+                nsfont_descriptor_empty_dict as *const () as usize,
+            ),
+            ("objectForKey:", objc_noop_id as *const () as usize),
+            ("symbolicTraits", objc_noop_id as *const () as usize),
+            (
+                "fontDescriptorByAddingAttributes:",
+                objc_init_with_arg as *const () as usize,
+            ),
+            (
+                "fontDescriptorWithSymbolicTraits:",
+                objc_init_with_arg as *const () as usize,
+            ),
+        ],
+        &[],
     );
 
     extern "C" fn nsstatusbar_system(cls: Id, _cmd: Sel) -> Id {
@@ -1913,8 +4235,11 @@ pub fn register_quartzcore_and_extended_appkit() {
         "NSColorWell",
         "NSControl",
         "NSGridView",
+        "NSOutlineView",
         "NSPopUpButton",
         "NSScrollView",
+        "NSScroller",
+        "NSSearchField",
         "NSSegmentedControl",
         "NSSlider",
         "NSStackView",
@@ -1922,6 +4247,7 @@ pub fn register_quartzcore_and_extended_appkit() {
         "NSSwitch",
         "NSTabView",
         "NSTableCellView",
+        "NSTableRowView",
         "NSTableView",
         "NSVisualEffectView",
     ] {
@@ -1946,6 +4272,8 @@ pub fn register_quartzcore_and_extended_appkit() {
                     "arrangedSubviews",
                     stack_arranged_subviews as *const () as usize,
                 ),
+                ("autosaveName", objc_noop_id as *const () as usize),
+                ("setAutosaveName:", objc_noop_void as *const () as usize),
                 (
                     "setOrientation:",
                     stack_set_orientation as *const () as usize,
@@ -2124,6 +4452,49 @@ pub fn register_quartzcore_and_extended_appkit() {
                     "setDocumentView:",
                     scroll_set_document_view as *const () as usize,
                 ),
+                ("documentView", scroll_document_view as *const () as usize),
+                ("contentView", scroll_content_view as *const () as usize),
+                (
+                    "verticalRulerView",
+                    scroll_vertical_ruler as *const () as usize,
+                ),
+                (
+                    "setVerticalRulerView:",
+                    scroll_set_vertical_ruler as *const () as usize,
+                ),
+                ("horizontalRulerView", objc_noop_id as *const () as usize),
+                (
+                    "setHorizontalRulerView:",
+                    objc_noop_void as *const () as usize,
+                ),
+                ("hasVerticalRuler", objc_ret_true as *const () as usize),
+                (
+                    "setHasVerticalRuler:",
+                    ns_noop_bool_arg as *const () as usize,
+                ),
+                ("hasHorizontalRuler", objc_ret_false as *const () as usize),
+                (
+                    "setHasHorizontalRuler:",
+                    ns_noop_bool_arg as *const () as usize,
+                ),
+                ("rulersVisible", objc_ret_true as *const () as usize),
+                ("setRulersVisible:", ns_noop_bool_arg as *const () as usize),
+                ("maxMagnification", scroll_ret_one_f64 as *const () as usize),
+                (
+                    "setMaxMagnification:",
+                    scroll_noop_f64 as *const () as usize,
+                ),
+                ("minMagnification", scroll_ret_one_f64 as *const () as usize),
+                (
+                    "setMinMagnification:",
+                    scroll_noop_f64 as *const () as usize,
+                ),
+                ("magnification", scroll_ret_one_f64 as *const () as usize),
+                ("setMagnification:", scroll_noop_f64 as *const () as usize),
+                (
+                    "setAutomaticallyAdjustsContentInsets:",
+                    ns_noop_bool_arg as *const () as usize,
+                ),
                 ("leftAnchor", objc_noop_id as *const () as usize),
                 ("rightAnchor", objc_noop_id as *const () as usize),
                 ("widthAnchor", objc_noop_id as *const () as usize),
@@ -2160,9 +4531,7 @@ pub fn register_quartzcore_and_extended_appkit() {
         "NSLayoutConstraint",
         "NSMutableParagraphStyle",
         "NSShadow",
-        "NSTabViewItem",
         "NSTableColumn",
-        "NSWindowController",
         "NSWorkspaceOpenConfiguration",
     ] {
         register_native_class(
@@ -2213,6 +4582,126 @@ pub fn register_quartzcore_and_extended_appkit() {
         );
     }
 
+    register_native_class(
+        "NSWindowController",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            ("initWithWindow:", wc_init_with_window as *const () as usize),
+            ("setWindow:", wc_set_window as *const () as usize),
+            ("window", wc_window as *const () as usize),
+            ("setDocument:", wc_set_document as *const () as usize),
+            ("document", wc_document as *const () as usize),
+            ("isWindowLoaded", wc_is_window_loaded as *const () as usize),
+            ("contentViewController", wc_content_vc as *const () as usize),
+            (
+                "setContentViewController:",
+                wc_set_content_vc as *const () as usize,
+            ),
+            (
+                "synchronizeWindowTitleWithDocumentName",
+                wc_sync_title as *const () as usize,
+            ),
+            ("loadWindow", objc_noop_void as *const () as usize),
+            ("showWindow:", wc_show_window as *const () as usize),
+        ],
+        &[],
+    );
+    register_native_class(
+        "NSDocument",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            (
+                "initWithType:error:",
+                doc_init_with_type_error as *const () as usize,
+            ),
+            (
+                "addWindowController:",
+                doc_add_window_controller as *const () as usize,
+            ),
+            (
+                "removeWindowController:",
+                doc_remove_window_controller as *const () as usize,
+            ),
+            (
+                "windowControllers",
+                doc_window_controllers as *const () as usize,
+            ),
+            (
+                "makeWindowControllers",
+                objc_noop_void as *const () as usize,
+            ),
+            ("showWindows", doc_show_windows as *const () as usize),
+            ("displayName", doc_display_name as *const () as usize),
+            (
+                "setDisplayName:",
+                doc_set_display_name as *const () as usize,
+            ),
+            ("fileURL", doc_file_url as *const () as usize),
+            ("setFileURL:", doc_set_file_url as *const () as usize),
+            ("isInViewingMode", nsevent_zero_usize as *const () as usize),
+            ("fileType", doc_file_type as *const () as usize),
+            ("setFileType:", doc_set_file_type as *const () as usize),
+            ("isDocumentEdited", doc_is_edited as *const () as usize),
+            (
+                "updateChangeCount:",
+                doc_update_change_count as *const () as usize,
+            ),
+            ("undoManager", objc_noop_id as *const () as usize),
+            ("windowForSheet", doc_window_for_sheet as *const () as usize),
+            ("presentError:", doc_present_error as *const () as usize),
+        ],
+        &[],
+    );
+    register_native_class(
+        "NSDocumentController",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            ("init", doc_ctrl_init as *const () as usize),
+            ("documents", doc_ctrl_documents as *const () as usize),
+            ("addDocument:", doc_ctrl_add_document as *const () as usize),
+            (
+                "removeDocument:",
+                doc_ctrl_remove_document as *const () as usize,
+            ),
+            (
+                "currentDocument",
+                doc_ctrl_current_document as *const () as usize,
+            ),
+            ("defaultType", doc_ctrl_default_type as *const () as usize),
+            (
+                "setAutosavingDelay:",
+                doc_ctrl_set_autosaving as *const () as usize,
+            ),
+            ("autosavingDelay", doc_ctrl_autosaving as *const () as usize),
+            (
+                "makeUntitledDocumentOfType:error:",
+                doc_ctrl_make_untitled as *const () as usize,
+            ),
+            (
+                "openUntitledDocumentAndDisplay:error:",
+                doc_ctrl_open_untitled as *const () as usize,
+            ),
+            ("newDocument:", doc_ctrl_new_document as *const () as usize),
+        ],
+        &[(
+            "sharedDocumentController",
+            doc_ctrl_shared as *const () as usize,
+        )],
+    );
+    register_native_class(
+        "NSAppleEventManager",
+        Some("NSObject"),
+        obj_sz,
+        &[("currentAppleEvent", objc_noop_id as *const () as usize)],
+        &[(
+            "sharedAppleEventManager",
+            apple_event_mgr_shared as *const () as usize,
+        )],
+    );
+
     for cls in [
         "CAShapeLayer",
         "CATextLayer",
@@ -2227,7 +4716,6 @@ pub fn register_quartzcore_and_extended_appkit() {
         "NSTextField",
         "NSTextFieldCell",
         "NSTextInputContext",
-        "NSTextView",
     ] {
         register_native_class(
             cls,
@@ -2238,6 +4726,60 @@ pub fn register_quartzcore_and_extended_appkit() {
                     "initWithFrame:",
                     nstextview_init_with_frame as *const () as usize,
                 ),
+                ("initWithTitle:", objc_init_with_arg as *const () as usize),
+                (
+                    "initWithTitle:action:keyEquivalent:",
+                    nsmenu_item_init_with_title_action_ke as *const () as usize,
+                ),
+                ("items", nsmenu_items as *const () as usize),
+                ("itemArray", nsmenu_items as *const () as usize),
+                ("itemAtIndex:", nsmenu_item_at_index as *const () as usize),
+                ("supermenu", objc_noop_id as *const () as usize),
+                ("setItems:", nsmenu_set_items as *const () as usize),
+                ("setItemArray:", nsmenu_set_items as *const () as usize),
+                ("addItem:", nsmenu_add_item as *const () as usize),
+                (
+                    "insertItem:atIndex:",
+                    nsmenu_insert_item_at_index as *const () as usize,
+                ),
+                (
+                    "removeAllItems",
+                    nsmenu_remove_all_items as *const () as usize,
+                ),
+                ("itemWithTag:", nsmenu_item_with_tag as *const () as usize),
+                (
+                    "itemWithTitle:",
+                    nsmenu_item_with_title as *const () as usize,
+                ),
+                (
+                    "indexOfItemWithTarget:andAction:",
+                    nsmenu_index_of_item_target_action as *const () as usize,
+                ),
+                ("setSubmenu:", nsmenu_item_set_submenu as *const () as usize),
+                ("submenu", nsmenu_item_submenu as *const () as usize),
+                (
+                    "setRepresentedObject:",
+                    nsmenu_item_set_rep_obj as *const () as usize,
+                ),
+                (
+                    "representedObject",
+                    nsmenu_item_rep_obj as *const () as usize,
+                ),
+                (
+                    "setKeyEquivalentModifierMask:",
+                    objc_noop_void as *const () as usize,
+                ),
+                (
+                    "keyEquivalentModifierMask",
+                    objc_noop_id as *const () as usize,
+                ),
+                ("setKeyEquivalent:", objc_noop_void as *const () as usize),
+                ("setTitle:", ctrl_set_title as *const () as usize),
+                ("title", ctrl_title as *const () as usize),
+                ("setTarget:", ctrl_set_target as *const () as usize),
+                ("setAction:", ctrl_set_action as *const () as usize),
+                ("setTag:", ctrl_set_tag as *const () as usize),
+                ("tag", ctrl_tag as *const () as usize),
                 (
                     "initWithClient:",
                     nstextinput_init_with_client as *const () as usize,
@@ -2340,7 +4882,6 @@ pub fn register_quartzcore_and_extended_appkit() {
                 ),
                 ("centerXAnchor", objc_noop_id as *const () as usize),
                 ("centerYAnchor", objc_noop_id as *const () as usize),
-                ("addItem:", objc_noop_void as *const () as usize),
                 ("leftAnchor", objc_noop_id as *const () as usize),
                 ("rightAnchor", objc_noop_id as *const () as usize),
                 (
@@ -2361,6 +4902,7 @@ pub fn register_quartzcore_and_extended_appkit() {
                 ("description", objc_noop_id as *const () as usize),
             ],
             &[
+                ("separatorItem", nsmenu_item_separator as *const () as usize),
                 (
                     "labelWithString:",
                     text_field_label_with_string as *const () as usize,
@@ -2417,15 +4959,405 @@ pub fn register_quartzcore_and_extended_appkit() {
         );
     }
     register_native_class(
+        "NSAppearance",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            ("name", nsappearance_name as *const () as usize),
+            (
+                "bestMatchFromAppearancesWithNames:",
+                objc_noop_id as *const () as usize,
+            ),
+        ],
+        &[
+            ("appearanceNamed:", nsappearance_named as *const () as usize),
+            (
+                "currentDrawingAppearance",
+                objc_singleton as *const () as usize,
+            ),
+            ("currentAppearance", objc_singleton as *const () as usize),
+        ],
+    );
+    register_native_class(
+        "NSSplitView",
+        Some("NSView"),
+        obj_sz,
+        &[
+            (
+                "initWithFrame:",
+                split_view_init_with_frame as *const () as usize,
+            ),
+            ("isVertical", split_view_is_vertical as *const () as usize),
+            (
+                "setVertical:",
+                split_view_set_vertical as *const () as usize,
+            ),
+            ("dividerStyle", nsevent_zero_usize as *const () as usize),
+            ("setDividerStyle:", objc_noop_void as *const () as usize),
+            ("autosaveName", objc_noop_id as *const () as usize),
+            ("setAutosaveName:", objc_noop_void as *const () as usize),
+            ("delegate", objc_noop_id as *const () as usize),
+            ("setDelegate:", objc_noop_void as *const () as usize),
+            (
+                "arrangedSubviews",
+                split_view_arranged_subviews as *const () as usize,
+            ),
+            (
+                "addArrangedSubview:",
+                stack_add_arranged as *const () as usize,
+            ),
+            (
+                "setPosition:ofDividerAtIndex:",
+                objc_noop_void as *const () as usize,
+            ),
+        ],
+        &[],
+    );
+    register_native_class(
+        "NSTextStorage",
+        Some("NSAttributedString"),
+        obj_sz,
+        &[
+            ("init", text_storage_init as *const () as usize),
+            (
+                "initWithString:",
+                text_storage_init_with_string as *const () as usize,
+            ),
+            ("string", text_storage_string as *const () as usize),
+            ("mutableString", text_storage_string as *const () as usize),
+            ("length", text_storage_length as *const () as usize),
+            ("beginEditing", objc_noop_void as *const () as usize),
+            ("endEditing", objc_noop_void as *const () as usize),
+            (
+                "replaceCharactersInRange:withString:",
+                text_storage_replace_chars as *const () as usize,
+            ),
+            (
+                "addLayoutManager:",
+                text_storage_add_lm as *const () as usize,
+            ),
+            ("layoutManagers", text_storage_lms as *const () as usize),
+        ],
+        &[],
+    );
+    register_native_class(
+        "NSRulerView",
+        Some("NSView"),
+        obj_sz,
+        &[
+            (
+                "initWithScrollView:orientation:",
+                ruler_init_with_scroll as *const () as usize,
+            ),
+            ("scrollView", ruler_scroll_view as *const () as usize),
+            ("clientView", ruler_client_view as *const () as usize),
+            (
+                "setClientView:",
+                ruler_set_client_view as *const () as usize,
+            ),
+            ("ruleThickness", ruler_thickness as *const () as usize),
+            (
+                "setRuleThickness:",
+                ruler_set_thickness as *const () as usize,
+            ),
+            ("requiredThickness", ruler_thickness as *const () as usize),
+            (
+                "setReservedThicknessForMarkers:",
+                objc_noop_f64_arg as *const () as usize,
+            ),
+            ("setNeedsDisplay:", objc_noop_void as *const () as usize),
+            ("setOrientation:", objc_noop_void as *const () as usize),
+            ("orientation", nsevent_zero_usize as *const () as usize),
+        ],
+        &[],
+    );
+    register_native_class(
+        "NSLayoutManager",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            ("init", lm_init as *const () as usize),
+            ("delegate", lm_delegate as *const () as usize),
+            ("setDelegate:", lm_set_delegate as *const () as usize),
+            (
+                "allowsNonContiguousLayout",
+                lm_allows_non_contiguous as *const () as usize,
+            ),
+            (
+                "setAllowsNonContiguousLayout:",
+                lm_set_allows_non_contiguous as *const () as usize,
+            ),
+            ("textStorage", lm_text_storage as *const () as usize),
+            ("setTextStorage:", lm_set_text_storage as *const () as usize),
+            (
+                "addTextContainer:",
+                lm_add_text_container as *const () as usize,
+            ),
+            ("textContainers", lm_text_containers as *const () as usize),
+            ("firstTextView", lm_first_text_view as *const () as usize),
+            (
+                "attributedString",
+                lm_attributed_string as *const () as usize,
+            ),
+            (
+                "defaultLineHeightForFont:",
+                lm_default_line_height as *const () as usize,
+            ),
+            (
+                "defaultBaselineOffsetForFont:",
+                lm_default_baseline_offset as *const () as usize,
+            ),
+            (
+                "usedRectForTextContainer:",
+                lm_used_rect as *const () as usize,
+            ),
+            (
+                "invalidateDisplayForCharacterRange:",
+                objc_noop_void as *const () as usize,
+            ),
+            (
+                "invalidateLayoutForCharacterRange:actualCharacterRange:",
+                objc_noop_void as *const () as usize,
+            ),
+            (
+                "ensureLayoutForCharacterRange:",
+                objc_noop_void as *const () as usize,
+            ),
+            (
+                "ensureLayoutForTextContainer:",
+                objc_noop_void as *const () as usize,
+            ),
+        ],
+        &[],
+    );
+    register_native_class(
+        "NSTextContainer",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            ("initWithSize:", tc_init_with_size as *const () as usize),
+            ("size", tc_size as *const () as usize),
+            ("setSize:", tc_set_size as *const () as usize),
+            ("layoutManager", tc_layout_manager as *const () as usize),
+            (
+                "setLayoutManager:",
+                tc_set_layout_manager as *const () as usize,
+            ),
+            ("textView", tc_text_view as *const () as usize),
+            ("setTextView:", tc_set_text_view as *const () as usize),
+            (
+                "lineFragmentPadding",
+                tc_line_fragment_padding as *const () as usize,
+            ),
+            (
+                "setLineFragmentPadding:",
+                tc_set_line_fragment_padding as *const () as usize,
+            ),
+            ("widthTracksTextView", objc_ret_true as *const () as usize),
+            (
+                "setWidthTracksTextView:",
+                ns_noop_bool_arg as *const () as usize,
+            ),
+            (
+                "heightTracksTextView",
+                nsevent_zero_usize as *const () as usize,
+            ),
+            (
+                "setHeightTracksTextView:",
+                ns_noop_bool_arg as *const () as usize,
+            ),
+            (
+                "isSimpleRectangularTextContainer",
+                objc_ret_true as *const () as usize,
+            ),
+            (
+                "lineFragmentRectForProposedRect:atCharacterIndex:writingDirection:remainingRect:",
+                tc_line_fragment_rect as *const () as usize,
+            ),
+        ],
+        &[],
+    );
+    register_native_class(
+        "NSTextView",
+        Some("NSView"),
+        obj_sz,
+        &[
+            ("initWithFrame:", tv_init_with_frame as *const () as usize),
+            (
+                "initWithFrame:textContainer:",
+                tv_init_with_frame_tc as *const () as usize,
+            ),
+            ("textContainer", tv_text_container as *const () as usize),
+            ("layoutManager", tv_layout_manager as *const () as usize),
+            ("textStorage", tv_text_storage as *const () as usize),
+            ("string", tv_string as *const () as usize),
+            ("setString:", tv_set_string as *const () as usize),
+            ("textContainerInset", tv_inset as *const () as usize),
+            ("setTextContainerInset:", tv_set_inset as *const () as usize),
+            ("maxSize", tv_max_size as *const () as usize),
+            ("setMaxSize:", tv_set_max_size as *const () as usize),
+            ("minSize", tv_min_size as *const () as usize),
+            ("setMinSize:", tv_set_min_size as *const () as usize),
+            ("selectedRange", tv_selected_range as *const () as usize),
+            (
+                "setSelectedRange:",
+                tv_set_selected_range as *const () as usize,
+            ),
+            ("selectedRanges", tv_selected_ranges as *const () as usize),
+            ("setSelectedRanges:", objc_noop_void as *const () as usize),
+            (
+                "typingAttributes",
+                tv_typing_attributes as *const () as usize,
+            ),
+            (
+                "setTypingAttributes:",
+                tv_set_typing_attributes as *const () as usize,
+            ),
+            (
+                "linkTextAttributes",
+                tv_link_attributes as *const () as usize,
+            ),
+            (
+                "setLinkTextAttributes:",
+                tv_set_link_attributes as *const () as usize,
+            ),
+            ("font", tv_font as *const () as usize),
+            ("setFont:", tv_set_font as *const () as usize),
+            ("delegate", tv_delegate as *const () as usize),
+            ("setDelegate:", tv_set_delegate as *const () as usize),
+            ("isHorizontallyResizable", tv_get_bool as *const () as usize),
+            (
+                "setHorizontallyResizable:",
+                tv_set_bool as *const () as usize,
+            ),
+            ("isVerticallyResizable", tv_get_bool as *const () as usize),
+            ("setVerticallyResizable:", tv_set_bool as *const () as usize),
+            ("allowsUndo", tv_get_bool as *const () as usize),
+            ("setAllowsUndo:", tv_set_bool as *const () as usize),
+            ("isRichText", tv_get_bool as *const () as usize),
+            ("setRichText:", tv_set_bool as *const () as usize),
+            ("isEditable", tv_get_bool as *const () as usize),
+            ("setEditable:", tv_set_bool as *const () as usize),
+            ("isSelectable", tv_get_bool as *const () as usize),
+            ("setSelectable:", tv_set_bool as *const () as usize),
+            ("usesFindBar", tv_get_bool as *const () as usize),
+            ("setUsesFindBar:", tv_set_bool as *const () as usize),
+            ("drawsBackground", tv_get_bool as *const () as usize),
+            ("setDrawsBackground:", tv_set_bool as *const () as usize),
+            ("setTextColor:", objc_noop_void as *const () as usize),
+            ("setBackgroundColor:", objc_noop_void as *const () as usize),
+            (
+                "setInsertionPointColor:",
+                objc_noop_void as *const () as usize,
+            ),
+            (
+                "setAllowedWritingToolsResultOptions:",
+                objc_noop_void as *const () as usize,
+            ),
+            ("usesRuler", tv_get_bool as *const () as usize),
+            ("setUsesRuler:", tv_set_bool as *const () as usize),
+            (
+                "enclosingScrollView",
+                tv_enclosing_scroll_view as *const () as usize,
+            ),
+            (
+                "setSmartInsertDeleteEnabled:",
+                ns_noop_bool_arg as *const () as usize,
+            ),
+            (
+                "setAutomaticDashSubstitutionEnabled:",
+                ns_noop_bool_arg as *const () as usize,
+            ),
+            (
+                "setAutomaticQuoteSubstitutionEnabled:",
+                ns_noop_bool_arg as *const () as usize,
+            ),
+            (
+                "setAutomaticTextReplacementEnabled:",
+                ns_noop_bool_arg as *const () as usize,
+            ),
+            (
+                "setContinuousSpellCheckingEnabled:",
+                ns_noop_bool_arg as *const () as usize,
+            ),
+            (
+                "setGrammarCheckingEnabled:",
+                ns_noop_bool_arg as *const () as usize,
+            ),
+            (
+                "setAutomaticSpellingCorrectionEnabled:",
+                ns_noop_bool_arg as *const () as usize,
+            ),
+            ("layoutOrientation", objc_ret_false as *const () as usize),
+            (
+                "setLayoutOrientation:",
+                objc_noop_void as *const () as usize,
+            ),
+            (
+                "setNeedsDisplayInRect:avoidAdditionalLayout:",
+                objc_noop_void as *const () as usize,
+            ),
+            ("baseWritingDirection", objc_ret_false as *const () as usize),
+        ],
+        &[],
+    );
+    register_native_class(
+        "NSTabViewItem",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            ("description", objc_noop_id as *const () as usize),
+            ("view", objc_noop_id as *const () as usize),
+            ("setView:", objc_noop_void as *const () as usize),
+            ("label", objc_noop_id as *const () as usize),
+            ("setLabel:", objc_noop_void as *const () as usize),
+            ("identifier", objc_noop_id as *const () as usize),
+            ("setIdentifier:", objc_noop_void as *const () as usize),
+            ("toolTip", objc_noop_id as *const () as usize),
+            ("setToolTip:", objc_noop_void as *const () as usize),
+            ("image", objc_noop_id as *const () as usize),
+            ("setImage:", objc_noop_void as *const () as usize),
+        ],
+        &[(
+            "tabViewItemWithViewController:",
+            tab_view_item_with_vc as *const () as usize,
+        )],
+    );
+    register_native_class(
         "NSSplitViewItem",
         Some("NSObject"),
         obj_sz,
         &[
             ("viewController", split_item_vc as *const () as usize),
+            ("isCollapsed", split_item_is_collapsed as *const () as usize),
+            (
+                "setCollapsed:",
+                split_item_set_collapsed as *const () as usize,
+            ),
             ("setCanCollapse:", ns_noop_bool_arg as *const () as usize),
+            (
+                "setHoldingPriority:",
+                objc_noop_f64_arg as *const () as usize,
+            ),
             (
                 "setMinimumThickness:",
                 objc_noop_f64_arg as *const () as usize,
+            ),
+            (
+                "setMaximumThickness:",
+                objc_noop_f64_arg as *const () as usize,
+            ),
+            (
+                "setTitlebarSeparatorStyle:",
+                objc_noop_void as *const () as usize,
+            ),
+            (
+                "addTopAlignedAccessoryViewController:",
+                objc_noop_void as *const () as usize,
+            ),
+            (
+                "addBottomAlignedAccessoryViewController:",
+                objc_noop_void as *const () as usize,
             ),
         ],
         &[
@@ -2437,14 +5369,190 @@ pub fn register_quartzcore_and_extended_appkit() {
                 "splitViewItemWithViewController:",
                 split_item_with_vc as *const () as usize,
             ),
+            (
+                "inspectorWithViewController:",
+                split_item_with_vc as *const () as usize,
+            ),
         ],
     );
     register_native_class(
-        "NSSplitViewController",
-        Some("NSObject"),
+        "NSTabViewController",
+        Some("NSViewController"),
         obj_sz,
         &[
+            ("tabView", tab_vc_tab_view as *const () as usize),
+            ("setTabView:", tab_vc_set_tab_view as *const () as usize),
+            ("tabViewItems", tab_vc_items as *const () as usize),
+            ("setTabViewItems:", tab_vc_set_items as *const () as usize),
+            ("addTabViewItem:", tab_vc_add_item as *const () as usize),
+            (
+                "insertTabViewItem:atIndex:",
+                tab_vc_insert_item as *const () as usize,
+            ),
+            (
+                "removeTabViewItem:",
+                tab_vc_remove_item as *const () as usize,
+            ),
+            (
+                "selectedTabViewItemIndex",
+                tab_vc_selected_index as *const () as usize,
+            ),
+            (
+                "setSelectedTabViewItemIndex:",
+                tab_vc_set_selected_index as *const () as usize,
+            ),
+            ("tabStyle", tab_vc_tab_style as *const () as usize),
+            ("setTabStyle:", tab_vc_set_tab_style as *const () as usize),
+            (
+                "tabViewItemForViewController:",
+                objc_noop_id as *const () as usize,
+            ),
+            (
+                "canPropagateSelectedChildViewControllerTitle",
+                objc_ret_false as *const () as usize,
+            ),
+            (
+                "setCanPropagateSelectedChildViewControllerTitle:",
+                ns_noop_bool_arg as *const () as usize,
+            ),
+            (
+                "tabView:willSelectTabViewItem:",
+                objc_noop_void as *const () as usize,
+            ),
+            (
+                "tabView:didSelectTabViewItem:",
+                objc_noop_void as *const () as usize,
+            ),
+        ],
+        &[],
+    );
+    register_native_class(
+        "NSSplitViewItemAccessoryViewController",
+        Some("NSViewController"),
+        obj_sz,
+        &[
+            ("isHidden", accessory_is_hidden as *const () as usize),
+            ("setHidden:", accessory_set_hidden as *const () as usize),
+            (
+                "automaticallyAppliesContentInsets",
+                objc_ret_true as *const () as usize,
+            ),
+            (
+                "setAutomaticallyAppliesContentInsets:",
+                ns_noop_bool_arg as *const () as usize,
+            ),
+            ("layoutAttribute", nsevent_zero_usize as *const () as usize),
+            ("setLayoutAttribute:", objc_noop_void as *const () as usize),
+        ],
+        &[],
+    );
+    register_native_class(
+        "NSHostingController",
+        Some("NSViewController"),
+        obj_sz,
+        &[
+            (
+                "initWithRootView:",
+                objc_init_with_arg as *const () as usize,
+            ),
+            ("setSizingOptions:", objc_noop_void as *const () as usize),
+        ],
+        &[],
+    );
+    for cls in [
+        "NSButtonCell",
+        "NSCandidateListTouchBarItem",
+        "NSColorList",
+        "NSColorPanel",
+        "NSColorSpace",
+        "NSFontManager",
+        "NSFontPanel",
+        "NSMutableParagraphStyle",
+        "NSOrthography",
+        "NSPopUpButtonCell",
+        "NSPrintInfo",
+        "NSRuleEditor",
+        "NSSearchFieldCell",
+        "NSSharingServicePickerToolbarItem",
+        "NSSharingServicePickerTouchBarItem",
+        "NSSliderTouchBarItem",
+        "NSTableColumn",
+        "NSTextAttachment",
+        "NSTextContentStorage",
+        "NSTextElement",
+        "NSTextLayoutFragment",
+        "NSTextLayoutManager",
+        "NSTextRange",
+        "NSToolbarItem",
+        "NSToolbarItemGroup",
+        "NSTouchBarItem",
+    ] {
+        register_native_class(
+            cls,
+            Some("NSObject"),
+            obj_sz,
+            &[
+                (
+                    "initWithItemIdentifier:",
+                    objc_init_with_arg as *const () as usize,
+                ),
+                (
+                    "initWithIdentifier:",
+                    objc_init_with_arg as *const () as usize,
+                ),
+                ("setLabel:", objc_noop_void as *const () as usize),
+                ("setPaletteLabel:", objc_noop_void as *const () as usize),
+                ("setToolTip:", objc_noop_void as *const () as usize),
+                ("setView:", objc_noop_void as *const () as usize),
+                ("setImage:", objc_noop_void as *const () as usize),
+                ("setTarget:", objc_noop_void as *const () as usize),
+                ("setAction:", objc_noop_void as *const () as usize),
+                (
+                    "setMenuFormRepresentation:",
+                    objc_noop_void as *const () as usize,
+                ),
+                (
+                    "setVisibilityPriority:",
+                    objc_noop_void as *const () as usize,
+                ),
+                ("setDelegate:", objc_noop_void as *const () as usize),
+                ("setTitle:", objc_noop_void as *const () as usize),
+                ("setWidth:", objc_noop_f64_arg as *const () as usize),
+                ("setMinWidth:", objc_noop_f64_arg as *const () as usize),
+                ("setMaxWidth:", objc_noop_f64_arg as *const () as usize),
+                ("setResizingMask:", objc_noop_void as *const () as usize),
+            ],
+            &[
+                ("sharedFontManager", objc_singleton as *const () as usize),
+                ("sharedColorPanel", objc_singleton as *const () as usize),
+                ("sharedFontPanel", objc_singleton as *const () as usize),
+                ("sharedPrintInfo", objc_singleton as *const () as usize),
+                (
+                    "defaultParagraphStyle",
+                    objc_singleton as *const () as usize,
+                ),
+            ],
+        );
+    }
+    register_native_class(
+        "NSSplitViewController",
+        Some("NSViewController"),
+        obj_sz,
+        &[
+            ("splitView", split_vc_split_view as *const () as usize),
+            (
+                "setSplitView:",
+                split_vc_set_split_view as *const () as usize,
+            ),
+            (
+                "splitViewItems",
+                split_vc_items_getter as *const () as usize,
+            ),
             ("addSplitViewItem:", split_vc_add_item as *const () as usize),
+            (
+                "insertSplitViewItem:atIndex:",
+                split_vc_insert_item as *const () as usize,
+            ),
             ("view", split_vc_view as *const () as usize),
             ("viewDidLoad", objc_noop_void as *const () as usize),
             ("viewWillAppear", objc_noop_void as *const () as usize),
@@ -2491,6 +5599,16 @@ pub fn register_quartzcore_and_extended_appkit() {
             ),
         ],
         &[],
+    );
+    register_native_class(
+        "NSTouchBar",
+        Some("NSObject"),
+        obj_sz,
+        &[],
+        &[(
+            "setAutomaticCustomizeTouchBarMenuItemEnabled:",
+            ns_noop_bool_arg as *const () as usize,
+        )],
     );
     register_native_class(
         "SMAppService",
@@ -2592,7 +5710,9 @@ pub fn resolve_quartzcore_or_extended_appkit(normalized: &str) -> Option<usize> 
     ) {
         static EXTRA: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
         let map = EXTRA.get_or_init(|| Mutex::new(HashMap::new()));
-        let Ok(mut guard) = map.lock() else { return None; };
+        let Ok(mut guard) = map.lock() else {
+            return None;
+        };
         let slot = *guard.entry(normalized.to_string()).or_insert_with(|| {
             let p = cfstring_from_str(normalized);
             Box::into_raw(Box::new(p)) as usize
@@ -2603,6 +5723,18 @@ pub fn resolve_quartzcore_or_extended_appkit(normalized: &str) -> Option<usize> 
         "NSFontWeightRegular" => {
             static WEIGHT_REGULAR: f64 = 0.0;
             (&raw const WEIGHT_REGULAR) as usize
+        }
+        "NSFontWeightHeavy" => {
+            static WEIGHT_HEAVY: f64 = 0.56;
+            (&raw const WEIGHT_HEAVY) as usize
+        }
+        "NSFontWeightUltraLight" => {
+            static WEIGHT_ULTRALIGHT: f64 = -0.80;
+            (&raw const WEIGHT_ULTRALIGHT) as usize
+        }
+        "NSSplitViewItemUnspecifiedDimension" => {
+            static SPLIT_UNSPECIFIED: f64 = -1.0;
+            (&raw const SPLIT_UNSPECIFIED) as usize
         }
         "NSBeep" => appkit_nsbeep as *const () as usize,
         "NSAccessibilityPostNotification" => {

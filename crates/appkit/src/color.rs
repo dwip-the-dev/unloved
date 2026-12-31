@@ -268,6 +268,10 @@ pub(crate) fn register_nscolor() {
             ("labelColor", nscolor_black as *const () as usize),
             ("secondaryLabelColor", nscolor_black as *const () as usize),
             (
+                "disabledControlTextColor",
+                nscolor_light_gray as *const () as usize,
+            ),
+            (
                 "quaternaryLabelColor",
                 nscolor_light_gray as *const () as usize,
             ),
@@ -365,7 +369,10 @@ pub(crate) extern "C" fn nsscreen_frame(_this: Id, _cmd: Sel) -> CGRect {
     let h = if h > 1.0 { h } else { 1080.0 };
     CGRect {
         origin: CGPoint { x: 0.0, y: 0.0 },
-        size: CGSize { width: w, height: h },
+        size: CGSize {
+            width: w,
+            height: h,
+        },
     }
 }
 
@@ -433,4 +440,3 @@ pub(crate) fn register_nsscreen() {
         ],
     );
 }
-

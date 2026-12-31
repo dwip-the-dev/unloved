@@ -12,9 +12,13 @@ use unloved_objc::{objc_get_class, Id};
 
 use crate::abi::{
     intern_witness_table, swift_alloc_object, swift_slow_alloc, FullTypeMetadata, MetadataResponse,
-    ValueWitnessTable, METADATA_KIND_TUPLE, VWT_BI64, VWT_PAIR64,
+    METADATA_KIND_TUPLE, VWT_BI64, VWT_PAIR64,
 };
-use crate::overlays::{swift_string_from_bytes, swift_string_to_rust, SwiftString, MD_INT};
+use crate::overlays::{
+    swift_string_from_bytes, swift_string_to_rust, SwiftString, MD_BOOL, MD_DOUBLE, MD_INT,
+    MD_INT16, MD_INT32, MD_INT64, MD_INT8, MD_STRING, MD_UINT, MD_UINT16, MD_UINT32, MD_UINT64,
+    MD_UINT8,
+};
 
 #[repr(C)]
 pub struct PairUsize {
@@ -36,6 +40,10 @@ static NW_ENUM_TAG_3: u32 = 3;
 
 extern "C" fn stub_zero() -> usize {
     0
+}
+
+extern "C" fn stub_empty_array() -> usize {
+    (&raw const crate::overlays::SWIFT_EMPTY_ARRAY_STORAGE) as usize
 }
 
 extern "C" fn stub_true() -> bool {
@@ -67,12 +75,11 @@ extern "C" fn swift_array_destroy(begin: *mut c_void, count: usize, element_md: 
     if begin.is_null() || count == 0 || element_md.is_null() {
         return;
     }
-    let vwt = unsafe { *element_md.cast::<*const ValueWitnessTable>().offset(-1) };
-    if vwt.is_null() {
+    let Some(vwt) = (unsafe { crate::abi::metadata_vwt(element_md) }) else {
         return;
-    }
-    let stride = unsafe { (*vwt).stride.max(1) };
-    let destroy = unsafe { (*vwt).destroy };
+    };
+    let stride = vwt.stride.max(1);
+    let destroy = vwt.destroy;
     for i in 0..count {
         unsafe { destroy(begin.cast::<u8>().add(i * stride).cast(), element_md) };
     }
@@ -87,16 +94,7 @@ extern "C" fn swift_array_init_take(
     if dest.is_null() || src.is_null() || count == 0 {
         return;
     }
-    let stride = if element_md.is_null() {
-        8
-    } else {
-        let vwt = unsafe { *element_md.cast::<*const ValueWitnessTable>().offset(-1) };
-        if vwt.is_null() {
-            8
-        } else {
-            unsafe { (*vwt).stride.max(1) }
-        }
-    };
+    let stride = unsafe { crate::abi::metadata_vwt(element_md) }.map_or(8, |vwt| vwt.stride.max(1));
     unsafe {
         ptr::copy(
             src.cast::<u8>(),
@@ -416,12 +414,21 @@ extern "C" fn swift_url_appending_component(comp_a: u64, comp_b: u64, url: Id) -
 #[cfg(target_arch = "x86_64")]
 core::arch::global_asm!(
     r#"
+    .globl unloved_swift_url_from_objc_thunk
+    .type unloved_swift_url_from_objc_thunk, @function
+unloved_swift_url_from_objc_thunk:
+    test rax, rax
+    je 1f
+    mov [rax], rdi
+1:
+    mov rax, rdi
+    ret
+
     .globl unloved_swift_url_append_component_thunk
     .type unloved_swift_url_append_component_thunk, @function
 unloved_swift_url_append_component_thunk:
     push r12
     mov r12, rax
-    xor edx, edx
     test r13, r13
     je 1f
     mov rdx, [r13]
@@ -439,6 +446,7 @@ unloved_swift_url_append_component_thunk:
 
 #[cfg(target_arch = "x86_64")]
 extern "C" {
+    fn unloved_swift_url_from_objc_thunk();
     fn unloved_swift_url_append_component_thunk();
 }
 
@@ -459,16 +467,156 @@ extern "C" fn swift_url_appending_path(comp_a: u64, comp_b: u64, _is_dir: bool, 
         count_and_flags: comp_a,
         object: comp_b,
     });
-    let joined = if base.ends_with('/') {
+    let joined = if base.is_empty() {
+        comp
+    } else if base.ends_with('/') {
         format!("{base}{comp}")
     } else {
         format!("{base}/{comp}")
     };
-    cfstring_from_str(&joined).cast_mut().cast()
+    let out = swift_string_from_bytes(joined.as_bytes(), joined.is_ascii());
+    crate::overlays::swift_url_file_url_with_path(out.count_and_flags, out.object)
 }
 
 extern "C" fn swift_uuid_string(_uuid: *const c_void) -> SwiftString {
     swift_string_from_bytes(b"00000000-0000-0000-0000-000000000000", true)
+}
+
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    r#"
+    .globl unloved_swift_int_description_thunk
+    .type unloved_swift_int_description_thunk, @function
+unloved_swift_int_description_thunk:
+    sub rsp, 8
+    mov rdi, r13
+    call {inner}
+    add rsp, 8
+    ret
+
+    .globl unloved_swift_csc_description_thunk
+    .type unloved_swift_csc_description_thunk, @function
+unloved_swift_csc_description_thunk:
+    sub rsp, 8
+    mov rsi, rdi
+    mov rdi, r13
+    call {csc_inner}
+    add rsp, 8
+    ret
+    "#,
+    inner = sym swift_int_description_inner,
+    csc_inner = sym swift_csc_description_inner,
+);
+
+#[cfg(target_arch = "x86_64")]
+extern "C" {
+    fn unloved_swift_int_description_thunk();
+    fn unloved_swift_csc_description_thunk();
+}
+
+extern "C" fn swift_int_description_inner(val_ptr: *const isize) -> SwiftString {
+    let v = if !val_ptr.is_null() && crate::abi::is_addr_readable(val_ptr as usize, 8) {
+        unsafe { *val_ptr }
+    } else {
+        0
+    };
+    let s = v.to_string();
+    swift_string_from_bytes(s.as_bytes(), true)
+}
+
+extern "C" fn swift_csc_description_inner(
+    val_ptr: *const c_void,
+    type_md: *const c_void,
+) -> SwiftString {
+    let readable_8 = !val_ptr.is_null() && crate::abi::is_addr_readable(val_ptr as usize, 8);
+    let readable_1 = !val_ptr.is_null() && crate::abi::is_addr_readable(val_ptr as usize, 1);
+    let s = if type_md == MD_INT.metadata_ptr() || type_md == MD_INT64.metadata_ptr() {
+        let v = if readable_8 {
+            unsafe { *val_ptr.cast::<i64>() }
+        } else {
+            0
+        };
+        v.to_string()
+    } else if type_md == MD_UINT.metadata_ptr() || type_md == MD_UINT64.metadata_ptr() {
+        let v = if readable_8 {
+            unsafe { *val_ptr.cast::<u64>() }
+        } else {
+            0
+        };
+        v.to_string()
+    } else if type_md == MD_INT32.metadata_ptr() {
+        let v = if !val_ptr.is_null() && crate::abi::is_addr_readable(val_ptr as usize, 4) {
+            unsafe { *val_ptr.cast::<i32>() }
+        } else {
+            0
+        };
+        v.to_string()
+    } else if type_md == MD_UINT32.metadata_ptr() {
+        let v = if !val_ptr.is_null() && crate::abi::is_addr_readable(val_ptr as usize, 4) {
+            unsafe { *val_ptr.cast::<u32>() }
+        } else {
+            0
+        };
+        v.to_string()
+    } else if type_md == MD_INT16.metadata_ptr() {
+        let v = if !val_ptr.is_null() && crate::abi::is_addr_readable(val_ptr as usize, 2) {
+            unsafe { *val_ptr.cast::<i16>() }
+        } else {
+            0
+        };
+        v.to_string()
+    } else if type_md == MD_UINT16.metadata_ptr() {
+        let v = if !val_ptr.is_null() && crate::abi::is_addr_readable(val_ptr as usize, 2) {
+            unsafe { *val_ptr.cast::<u16>() }
+        } else {
+            0
+        };
+        v.to_string()
+    } else if type_md == MD_INT8.metadata_ptr() {
+        let v = if readable_1 {
+            unsafe { *val_ptr.cast::<i8>() }
+        } else {
+            0
+        };
+        v.to_string()
+    } else if type_md == MD_UINT8.metadata_ptr() {
+        let v = if readable_1 {
+            unsafe { *val_ptr.cast::<u8>() }
+        } else {
+            0
+        };
+        v.to_string()
+    } else if type_md == MD_BOOL.metadata_ptr() {
+        let v = if readable_1 {
+            unsafe { *val_ptr.cast::<u8>() != 0 }
+        } else {
+            false
+        };
+        if v {
+            "true".to_string()
+        } else {
+            "false".to_string()
+        }
+    } else if type_md == MD_DOUBLE.metadata_ptr() {
+        let v = if readable_8 {
+            unsafe { *val_ptr.cast::<f64>() }
+        } else {
+            0.0
+        };
+        format!("{v}")
+    } else if type_md == MD_STRING.metadata_ptr() {
+        if !val_ptr.is_null() && crate::abi::is_addr_readable(val_ptr as usize, 16) {
+            swift_string_to_rust(unsafe { *val_ptr.cast::<SwiftString>() })
+        } else {
+            String::new()
+        }
+    } else {
+        tracing::warn!(
+            "CustomStringConvertible.description fallback for unknown type_md={type_md:p}"
+        );
+        "0".to_string()
+    };
+    swift_string_from_bytes(s.as_bytes(), true)
 }
 
 extern "C" fn swift_nw_path_status(_path: *const c_void) -> u8 {
@@ -491,18 +639,9 @@ pub extern "C" fn swift_array_allocate_buffer_uninitialized(
     elem_md: *const c_void,
 ) -> *mut c_void {
     let cap = min_cap.max(0) as usize;
-    let (stride, align_mask) = if !elem_md.is_null() {
-        let vwt = unsafe { *elem_md.cast::<*const ValueWitnessTable>().offset(-1) };
-        if !vwt.is_null() {
-            let s = unsafe { (*vwt).stride.max(1) };
-            let a = unsafe { ((*vwt).flags & 0xff) as usize };
-            (s, a)
-        } else {
-            (8, 7)
-        }
-    } else {
-        (8, 7)
-    };
+    let (stride, align_mask) = unsafe { crate::abi::metadata_vwt(elem_md) }.map_or((8, 7), |vwt| {
+        (vwt.stride.max(1), (vwt.flags & 0xff) as usize)
+    });
     let header_size = (32 + align_mask) & !align_mask;
     let total_size = header_size.saturating_add(cap.saturating_mul(stride));
     let storage = swift_alloc_object(
@@ -561,6 +700,13 @@ extern "C" fn swift_data_bridge_from_objc(ns_data: Id) -> SwiftDataPair {
         word0: ns_data as u64,
         word1: 0,
     }
+}
+
+pub(crate) fn swift_data_to_objc_raw(d0: u64, d1: u64) -> Id {
+    swift_data_bridge_to_objc(SwiftDataPair {
+        word0: d0,
+        word1: d1,
+    })
 }
 
 extern "C" fn swift_data_bridge_to_objc(data: SwiftDataPair) -> Id {
@@ -764,11 +910,18 @@ pub extern "C" fn swift_array_bridge_to_objc(storage: *const c_void) -> Id {
             });
         } else {
             let val = unsafe { *words.add(4 + i) };
-            items.push(if val == 0 {
-                unloved_corefoundation::cf_null_singleton() as *const c_void
+            let is_ptr = unloved_corefoundation::is_cf_object(val as *const c_void)
+                || ((0x0000_4000_0000_0000..0x0000_8000_0000_0000).contains(&val)
+                    && (val & 7) == 0);
+            if is_ptr {
+                items.push(val as *const c_void);
             } else {
-                val as *const c_void
-            });
+                let n = val as i64;
+                let num = unsafe {
+                    unloved_corefoundation::cf_number_create(ptr::null(), 4, (&raw const n).cast())
+                };
+                items.push(num.cast());
+            }
         }
     }
     unsafe {
@@ -932,7 +1085,8 @@ pub(crate) fn alloc_set_storage(min_cap: usize, element_md: *const c_void) -> *m
         && (elem_md_addr & 7) == 0
     {
         let vwt_ptr = unsafe { *element_md.cast::<usize>().offset(-1) };
-        if (0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&vwt_ptr) && (vwt_ptr & 7) == 0
+        if (0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&vwt_ptr)
+            && (vwt_ptr & 7) == 0
             && crate::abi::is_addr_readable(vwt_ptr, 10 * std::mem::size_of::<usize>())
         {
             let stride = unsafe { *(vwt_ptr as *const usize).add(9) }; // ValueWitnessTable::stride
@@ -944,12 +1098,15 @@ pub(crate) fn alloc_set_storage(min_cap: usize, element_md: *const c_void) -> *m
         16
     };
     let bitset_words = bucket_count.div_ceil(64);
-    let header_bytes = match 0x38usize.checked_add(bitset_words.checked_mul(8).unwrap_or(usize::MAX)) {
-        Some(v) => v,
-        None => return (&raw const crate::overlays::SWIFT_EMPTY_SET_SINGLETON) as *mut c_void,
-    };
+    let header_bytes =
+        match 0x38usize.checked_add(bitset_words.checked_mul(8).unwrap_or(usize::MAX)) {
+            Some(v) => v,
+            None => return (&raw const crate::overlays::SWIFT_EMPTY_SET_SINGLETON) as *mut c_void,
+        };
     let elems_offset = (header_bytes + 15) & !15;
-    let total_bytes = match elems_offset.checked_add(bucket_count.checked_mul(elem_stride).unwrap_or(usize::MAX)) {
+    let total_bytes = match elems_offset
+        .checked_add(bucket_count.checked_mul(elem_stride).unwrap_or(usize::MAX))
+    {
         Some(v) if v <= (1 << 30) => v,
         _ => return (&raw const crate::overlays::SWIFT_EMPTY_SET_SINGLETON) as *mut c_void,
     };
@@ -1033,18 +1190,28 @@ pub(crate) fn alloc_dict_storage(min_cap: usize) -> *mut c_void {
     }
     let bucket_count = 1usize << scale;
     let bitset_words = bucket_count.div_ceil(64);
-    let header_bytes = match 0x40usize.checked_add(bitset_words.checked_mul(8).unwrap_or(usize::MAX)) {
+    let header_bytes = match 0x40usize
+        .checked_add(bitset_words.checked_mul(8).unwrap_or(usize::MAX))
+    {
         Some(v) => v,
-        None => return (&raw const crate::overlays::SWIFT_EMPTY_DICTIONARY_SINGLETON) as *mut c_void,
+        None => {
+            return (&raw const crate::overlays::SWIFT_EMPTY_DICTIONARY_SINGLETON) as *mut c_void
+        }
     };
     let keys_offset = (header_bytes + 15) & !15;
     // Reserve 40 bytes per key slot so `[AnyHashable: Any]` (40-byte keys)
     // never overlaps `rawValues` even when allocated without key metadata.
-    let vals_offset = match keys_offset.checked_add(bucket_count.checked_mul(40).unwrap_or(usize::MAX)) {
+    let vals_offset = match keys_offset
+        .checked_add(bucket_count.checked_mul(40).unwrap_or(usize::MAX))
+    {
         Some(v) => v,
-        None => return (&raw const crate::overlays::SWIFT_EMPTY_DICTIONARY_SINGLETON) as *mut c_void,
+        None => {
+            return (&raw const crate::overlays::SWIFT_EMPTY_DICTIONARY_SINGLETON) as *mut c_void
+        }
     };
-    let total_bytes = match vals_offset.checked_add(bucket_count.checked_mul(32).unwrap_or(usize::MAX)) {
+    let total_bytes = match vals_offset
+        .checked_add(bucket_count.checked_mul(32).unwrap_or(usize::MAX))
+    {
         Some(v) if v <= (1 << 30) => v,
         _ => return (&raw const crate::overlays::SWIFT_EMPTY_DICTIONARY_SINGLETON) as *mut c_void,
     };
@@ -1117,7 +1284,7 @@ extern "C" {
 }
 
 #[no_mangle]
-extern "C" fn unloved_swift_make_unsupported_error() -> *mut c_void {
+pub(crate) extern "C" fn unloved_swift_make_unsupported_error() -> *mut c_void {
     let md = crate::resolve_swift_symbol("_$sSiN").unwrap_or(0) as *const c_void;
     swift_alloc_object(md, 32, 7)
 }
@@ -1207,10 +1374,32 @@ pub fn resolve_network_and_ui_symbol(normalized: &str) -> Option<usize> {
             swift_array_allocate_buffer_uninitialized as *const () as usize
         }
         "$ss17_bridgeCocoaArrayySayxGyXllF" => swift_array_bridge_from_objc as *const () as usize,
+        "$sSzsE11descriptionSSvg" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_swift_int_description_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                stub_zero as *const () as usize
+            }
+        }
+        "$ss23CustomStringConvertibleP11descriptionSSvgTj" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_swift_csc_description_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                swift_csc_description_inner as *const () as usize
+            }
+        }
+        "$sSS10describingSSx_tclufC" => swift_csc_description_inner as *const () as usize,
+        "$ss15ContiguousArrayVyAByxGqd__c7ElementQyd__RszSTRd__lufC" => {
+            stub_empty_array as *const () as usize
+        }
         "$sSH13_rawHashValue4seedS2i_tFTj"
         | "$sSR5start5countSRyxGSPyxGSg_SitcfC"
-        | "$sSS10describingSSx_tclufC"
-        | "$sSzsE11descriptionSSvg"
         | "$ss10_HashTableV12previousHole6beforeAB6BucketVAF_tF"
         | "$ss10debugPrint_9separator10terminatoryypd_S2StF"
         | "$ss11_StringGutsV16_foreignCopyUTF84intoSiSgSrys5UInt8VG_tF"
@@ -1218,14 +1407,12 @@ pub fn resolve_network_and_ui_symbol(normalized: &str) -> Option<usize> {
         | "$ss12_ArrayBufferV19firstElementAddressSpyxGvg"
         | "$ss12_ArrayBufferV7_natives011_ContiguousaB0VyxGvg"
         | "$ss12_ArrayBufferV9_isNativeSbvg"
-        | "$ss15ContiguousArrayVyAByxGqd__c7ElementQyd__RszSTRd__lufC"
         | "$ss15_print_unlockedyyx_q_zts16TextOutputStreamR_r0_lF"
         | "$ss19_HasContiguousBytesP010withUnsafeC0yqd__qd__SWKXEKlFTj"
         | "$ss19_HasContiguousBytesP09_providesbC6NoCopySbvgTj"
         | "$ss22_ContiguousArrayBufferV19firstElementAddressSpyxGvg"
         | "$ss22_ContiguousArrayBufferV5countSivg"
         | "$ss22_ContiguousArrayBufferVyAByxGs02__aB11StorageBaseCcfC"
-        | "$ss23CustomStringConvertibleP11descriptionSSvgTj"
         | "$ss28__ContiguousArrayStorageBaseC17staticElementTypeypXpvgTj"
         | "$ss5ErrorPsE19_getEmbeddedNSErroryXlSgyF"
         | "$ss5ErrorPsE5_codeSivg"
@@ -1302,15 +1489,23 @@ pub fn resolve_network_and_ui_symbol(normalized: &str) -> Option<usize> {
         "$sSa10FoundationE36_unconditionallyBridgeFromObjectiveCySayxGSo7NSArrayCSgFZ" => {
             swift_array_bridge_from_objc as *const () as usize
         }
-        "$s10Foundation3URLV36_unconditionallyBridgeFromObjectiveCyACSo5NSURLCSgFZ"
-        | "$s10Foundation4DateV19_bridgeToObjectiveCSo6NSDateCyF"
+        "$s10Foundation3URLV36_unconditionallyBridgeFromObjectiveCyACSo5NSURLCSgFZ" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_swift_url_from_objc_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                crate::stdlib_extra::swift_bridge_to_objc_passthrough as *const () as usize
+            }
+        }
+        "$s10Foundation4DateV19_bridgeToObjectiveCSo6NSDateCyF"
         | "$s10Foundation6LocaleV19_bridgeToObjectiveCSo8NSLocaleCyF"
         | "$sSh10FoundationE19_bridgeToObjectiveCSo5NSSetCyF"
         | "$sSi10FoundationE19_bridgeToObjectiveCSo8NSNumberCyF" => {
             crate::stdlib_extra::swift_bridge_to_objc_passthrough as *const () as usize
         }
-        "$s10Foundation11JSONDecoderC6decode_4fromxxm_AA4DataVtKSeRzlFTj"
-        | "$s10Foundation11JSONEncoderC6encodeyAA4DataVxKSERzlFTj" => {
+        "$s10Foundation11JSONEncoderC6encodeyAA4DataVxKSERzlFTj" => {
             unloved_swift_throw_unsupported as *const () as usize
         }
         "$s10Foundation15AffineTransformV19_bridgeToObjectiveCSo08NSAffineC0CyF"

@@ -92,6 +92,225 @@ fn class_inherits_from(mut cls: *mut ObjcClass, target_name: &str) -> bool {
     false
 }
 
+fn read_nib_varint(bytes: &[u8], pos: &mut usize) -> Option<usize> {
+    let mut res = 0usize;
+    let mut shift = 0u32;
+    loop {
+        let &b = bytes.get(*pos)?;
+        *pos += 1;
+        res |= usize::from(b & 0x7F) << shift;
+        if (b & 0x80) != 0 {
+            return Some(res);
+        }
+        shift = shift.checked_add(7)?;
+        if shift > 35 {
+            return None;
+        }
+    }
+}
+
+fn wire_nib_outlets(bytes: &[u8], delegate: Id) {
+    if bytes.len() < 50 || !bytes.starts_with(b"NIBArchive") || delegate.is_null() {
+        return;
+    }
+    let u32_at = |off: usize| -> Option<usize> {
+        Some(u32::from_le_bytes(bytes.get(off..off + 4)?.try_into().ok()?) as usize)
+    };
+    let (
+        Some(obj_cnt),
+        Some(obj_off),
+        Some(key_cnt),
+        Some(key_off),
+        Some(val_cnt),
+        Some(val_off),
+        Some(cls_cnt),
+        Some(cls_off),
+    ) = (
+        u32_at(18),
+        u32_at(22),
+        u32_at(26),
+        u32_at(30),
+        u32_at(34),
+        u32_at(38),
+        u32_at(42),
+        u32_at(46),
+    )
+    else {
+        return;
+    };
+
+    // Parse class table
+    let mut p = cls_off;
+    let mut classes = Vec::with_capacity(cls_cnt.min(4096));
+    for _ in 0..cls_cnt {
+        let (Some(name_len), Some(extras)) = (
+            read_nib_varint(bytes, &mut p),
+            read_nib_varint(bytes, &mut p),
+        ) else {
+            return;
+        };
+        p = p.saturating_add(extras * 4);
+        let Some(slice) = bytes.get(p..p + name_len) else {
+            return;
+        };
+        p += name_len;
+        let name = String::from_utf8_lossy(slice)
+            .trim_end_matches('\0')
+            .to_string();
+        classes.push(name);
+    }
+
+    // Parse key table
+    p = key_off;
+    let mut keys = Vec::with_capacity(key_cnt.min(4096));
+    for _ in 0..key_cnt {
+        let Some(klen) = read_nib_varint(bytes, &mut p) else {
+            return;
+        };
+        let Some(slice) = bytes.get(p..p + klen) else {
+            return;
+        };
+        p += klen;
+        keys.push(String::from_utf8_lossy(slice).into_owned());
+    }
+
+    // Parse objects
+    p = obj_off;
+    let mut objs = Vec::with_capacity(obj_cnt.min(16384));
+    for _ in 0..obj_cnt {
+        let (Some(cidx), Some(vs), Some(vc)) = (
+            read_nib_varint(bytes, &mut p),
+            read_nib_varint(bytes, &mut p),
+            read_nib_varint(bytes, &mut p),
+        ) else {
+            return;
+        };
+        objs.push((cidx, vs, vc));
+    }
+
+    // Parse values (store object refs `type 10` and inline UTF-8 bytes `type 8`)
+    #[derive(Clone)]
+    enum Val {
+        ObjRef(usize),
+        Bytes(String),
+        Other,
+    }
+    p = val_off;
+    let mut vals = Vec::with_capacity(val_cnt.min(65536));
+    for _ in 0..val_cnt {
+        let Some(kidx) = read_nib_varint(bytes, &mut p) else {
+            return;
+        };
+        let Some(&vtype) = bytes.get(p) else { return };
+        p += 1;
+        let val = match vtype {
+            0 => {
+                p += 1;
+                Val::Other
+            }
+            1 => {
+                p += 2;
+                Val::Other
+            }
+            2 | 6 => {
+                p += 4;
+                Val::Other
+            }
+            3 | 7 => {
+                p += 8;
+                Val::Other
+            }
+            4 | 5 | 9 => Val::Other,
+            8 => {
+                let Some(blen) = read_nib_varint(bytes, &mut p) else {
+                    return;
+                };
+                let s = bytes
+                    .get(p..p + blen)
+                    .map(|b| {
+                        String::from_utf8_lossy(b)
+                            .trim_end_matches('\0')
+                            .to_string()
+                    })
+                    .unwrap_or_default();
+                p += blen;
+                Val::Bytes(s)
+            }
+            10 => {
+                let Some(idx) = u32_at(p) else { return };
+                p += 4;
+                Val::ObjRef(idx)
+            }
+            _ => return,
+        };
+        vals.push((keys.get(kidx).map(String::as_str).unwrap_or(""), val));
+    }
+
+    let send1: extern "C" fn(Id, Sel, Id) =
+        unsafe { std::mem::transmute(unloved_objc_msgSend as *const () as usize) };
+    let menu_cls = unsafe { objc_get_class(c"NSMenu".as_ptr()) };
+    if menu_cls.is_null() {
+        return;
+    }
+
+    // Wire `NSNibOutletConnector` outlets that match an existing ObjC setter on `delegate`.
+    for &(cidx, vs, vc) in &objs {
+        if classes.get(cidx).map(String::as_str) != Some("NSNibOutletConnector") {
+            continue;
+        }
+        let mut label_obj = None;
+        let mut dest_obj = None;
+        for (k, v) in vals.get(vs..vs + vc).unwrap_or(&[]) {
+            if *k == "NSLabel" {
+                if let Val::ObjRef(idx) = v {
+                    label_obj = Some(*idx);
+                }
+            } else if *k == "NSDestination" {
+                if let Val::ObjRef(idx) = v {
+                    dest_obj = Some(*idx);
+                }
+            }
+        }
+        let (Some(l_idx), Some(d_idx)) = (label_obj, dest_obj) else {
+            continue;
+        };
+        let Some((_, lvs, lvc)) = objs.get(l_idx) else {
+            continue;
+        };
+        let label = vals
+            .get(*lvs..*lvs + *lvc)
+            .unwrap_or(&[])
+            .iter()
+            .find_map(|(k, v)| match (*k, v) {
+                ("NS.bytes", Val::Bytes(s)) => Some(s.clone()),
+                _ => None,
+            });
+        let Some(label) = label else { continue };
+        let mut chars = label.chars();
+        let Some(first) = chars.next() else { continue };
+        let setter_name = format!("set{}{}:", first.to_ascii_uppercase(), chars.as_str());
+        let Ok(c_setter) = CString::new(setter_name.as_str()) else {
+            continue;
+        };
+        let sel = sel_register_name(c_setter.as_ptr());
+        if unloved_objc::objc_lookup_imp_quiet(delegate, sel) == 0 {
+            continue;
+        }
+        let dest_class_name = objs
+            .get(d_idx)
+            .and_then(|(dc, _, _)| classes.get(*dc))
+            .map(String::as_str)
+            .unwrap_or("NSMenu");
+        let target_cls = CString::new(dest_class_name)
+            .ok()
+            .map(|c| unsafe { objc_get_class(c.as_ptr()) })
+            .filter(|c| !c.is_null())
+            .unwrap_or(menu_cls);
+        let obj = objc_alloc_instance(target_cls);
+        send1(delegate, sel, obj);
+    }
+}
+
 /// Discovers bundle title, delegate, and main window from `Info.plist` / `MainMenu.nib`.
 pub fn load_main_nib_if_present(app: Id) -> Option<String> {
     let bundle = main_bundle_dir()?;
@@ -100,11 +319,19 @@ pub fn load_main_nib_if_present(app: Id) -> Option<String> {
         .or_else(|| extract_plist_string(&info_plist, "CFBundleName"));
     let nib_name =
         extract_plist_string(&info_plist, "NSMainNibFile").unwrap_or_else(|| "MainMenu".into());
+    let sb_name = extract_plist_string(&info_plist, "NSMainStoryboardFile");
 
-    let nib_candidates = [
+    let mut nib_candidates = vec![
         bundle.join(format!("Contents/Resources/Base.lproj/{nib_name}.nib")),
         bundle.join(format!("Contents/Resources/{nib_name}.nib")),
     ];
+    if let Some(sb) = sb_name {
+        nib_candidates.push(bundle.join(format!(
+            "Contents/Resources/Base.lproj/{sb}.storyboardc/MainMenu.nib"
+        )));
+        nib_candidates
+            .push(bundle.join(format!("Contents/Resources/{sb}.storyboardc/MainMenu.nib")));
+    }
     let Some(nib_path) = nib_candidates.into_iter().find(|p| p.is_file()) else {
         return title;
     };
@@ -173,6 +400,7 @@ pub fn load_main_nib_if_present(app: Id) -> Option<String> {
         let set_del = sel_register_name(c"setDelegate:".as_ptr());
         send1(app, set_del, delegate);
         instantiated_delegate = delegate;
+        wire_nib_outlets(&nib_bytes, delegate);
         info!("Delegate {sym} initialized and attached to NSApp");
     } else {
         warn!(

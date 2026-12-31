@@ -2,7 +2,12 @@ use super::*;
 
 // ---- NSData ----
 
-pub(crate) extern "C" fn nsdata_with_bytes(_cls: Id, _cmd: Sel, bytes: *const u8, len: usize) -> Id {
+pub(crate) extern "C" fn nsdata_with_bytes(
+    _cls: Id,
+    _cmd: Sel,
+    bytes: *const u8,
+    len: usize,
+) -> Id {
     unsafe { cf_data_create(ptr::null(), bytes, len as isize) }
         .cast_mut()
         .cast()
@@ -25,7 +30,12 @@ pub(crate) extern "C" fn nsdata_with_bytes_no_copy_free(
     data
 }
 
-pub(crate) extern "C" fn nsdata_with_bytes_no_copy(_cls: Id, _cmd: Sel, bytes: *mut u8, len: usize) -> Id {
+pub(crate) extern "C" fn nsdata_with_bytes_no_copy(
+    _cls: Id,
+    _cmd: Sel,
+    bytes: *mut u8,
+    len: usize,
+) -> Id {
     nsdata_with_bytes_no_copy_free(ptr::null_mut(), ptr::null(), bytes, len, true)
 }
 
@@ -60,11 +70,21 @@ pub(crate) extern "C" fn nsdata_init_with_length(_this: Id, _cmd: Sel, length: u
     nsdata_with_length(ptr::null_mut(), ptr::null(), length)
 }
 
-pub(crate) extern "C" fn nsdata_init_with_bytes(_this: Id, _cmd: Sel, bytes: *const u8, len: usize) -> Id {
+pub(crate) extern "C" fn nsdata_init_with_bytes(
+    _this: Id,
+    _cmd: Sel,
+    bytes: *const u8,
+    len: usize,
+) -> Id {
     nsdata_with_bytes(ptr::null_mut(), ptr::null(), bytes, len)
 }
 
-pub(crate) extern "C" fn nsdata_get_bytes_length(this: Id, _cmd: Sel, buffer: *mut u8, length: usize) {
+pub(crate) extern "C" fn nsdata_get_bytes_length(
+    this: Id,
+    _cmd: Sel,
+    buffer: *mut u8,
+    length: usize,
+) {
     if buffer.is_null() || length == 0 {
         return;
     }
@@ -135,7 +155,12 @@ pub(crate) extern "C" fn nsdata_increase_length_by(this: Id, _cmd: Sel, extra: u
     }
 }
 
-pub(crate) extern "C" fn nsdata_subdata_with_range(this: Id, _cmd: Sel, location: usize, length: usize) -> Id {
+pub(crate) extern "C" fn nsdata_subdata_with_range(
+    this: Id,
+    _cmd: Sel,
+    location: usize,
+    length: usize,
+) -> Id {
     let src = cf_data_get_byte_ptr(this.cast());
     let avail = cf_data_get_length(this.cast()).max(0) as usize;
     if src.is_null() || location >= avail || length == 0 {

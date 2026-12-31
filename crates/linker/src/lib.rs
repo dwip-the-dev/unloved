@@ -271,6 +271,15 @@ pub(crate) fn is_hle_framework(library: &str) -> bool {
         || library.contains("Network.framework")
         || library.contains("CoreWLAN.framework")
         || library.contains("OpenGL.framework")
+        || library.contains("Accessibility.framework")
+        || library.contains("AudioToolbox.framework")
+        || library.contains("CoreTransferable.framework")
+        || library.contains("DeveloperToolsSupport.framework")
+        || library.contains("OSAKit.framework")
+        || library.contains("QuickLookUI.framework")
+        || library.contains("Symbols.framework")
+        || library.contains("VisionKit.framework")
+        || library.contains("_StoreKit_SwiftUI.framework")
         || library.contains("libswift")
         || library.contains("/usr/lib/swift/")
 }
@@ -963,9 +972,9 @@ fn setup_tlv_for_unit(
             .checked_add((i as u64).saturating_mul(24))
             .ok_or_else(|| LinkerError::MalformedMetadata("TLV descriptor overflow".into()))?;
         mapped.write_u64_at_guest_va(desc_va, thunk_addr)?;
-        let desc_va2 = desc_va.checked_add(8).ok_or_else(|| {
-            LinkerError::MalformedMetadata("TLV descriptor overflow".into())
-        })?;
+        let desc_va2 = desc_va
+            .checked_add(8)
+            .ok_or_else(|| LinkerError::MalformedMetadata("TLV descriptor overflow".into()))?;
         mapped.write_u64_at_guest_va(desc_va2, tlv_key as u64)?;
     }
     debug!("Initialized {desc_count} Mach-O TLV descriptors (key={tlv_key})");
@@ -1007,7 +1016,9 @@ fn collect_initializers(
                     let va = sec
                         .addr
                         .checked_add((i as u64).saturating_mul(8))
-                        .ok_or_else(|| LinkerError::MalformedMetadata("section va overflow".into()))?;
+                        .ok_or_else(|| {
+                            LinkerError::MalformedMetadata("section va overflow".into())
+                        })?;
                     let fn_ptr = mapped.read_u64_at_guest_va(va)? as usize;
                     if fn_ptr != 0 {
                         out.push(fn_ptr);
@@ -1019,7 +1030,9 @@ fn collect_initializers(
                     let va = sec
                         .addr
                         .checked_add((i as u64).saturating_mul(4))
-                        .ok_or_else(|| LinkerError::MalformedMetadata("section va overflow".into()))?;
+                        .ok_or_else(|| {
+                            LinkerError::MalformedMetadata("section va overflow".into())
+                        })?;
                     let raw = mapped.read_u64_at_guest_va(va)?;
                     let offset = (raw & 0xffff_ffff) as usize;
                     if offset != 0 {
@@ -1212,7 +1225,9 @@ fn apply_chained_fixups_with_guest(
                 .checked_add(page_idx.checked_mul(2).ok_or_else(|| {
                     LinkerError::MalformedMetadata("chained page index overflow".into())
                 })?)
-                .ok_or_else(|| LinkerError::MalformedMetadata("chained page offset overflow".into()))?;
+                .ok_or_else(|| {
+                    LinkerError::MalformedMetadata("chained page offset overflow".into())
+                })?;
             let page_start_val = read_u16_le(seg_info, page_start_off).ok_or_else(|| {
                 LinkerError::MalformedMetadata("chained page_start out of bounds".into())
             })?;
@@ -1417,7 +1432,9 @@ fn apply_dyld_info_opcodes_with_guest(
         let start = info.rebase_off as usize;
         let end = start
             .checked_add(info.rebase_size as usize)
-            .ok_or_else(|| LinkerError::MalformedMetadata("dyld rebase opcodes out of bounds".into()))?;
+            .ok_or_else(|| {
+                LinkerError::MalformedMetadata("dyld rebase opcodes out of bounds".into())
+            })?;
         let stream = bytes.get(start..end).ok_or_else(|| {
             LinkerError::MalformedMetadata("dyld rebase opcodes out of bounds".into())
         })?;
@@ -1431,9 +1448,9 @@ fn apply_dyld_info_opcodes_with_guest(
     ] {
         if sz > 0 {
             let start = off as usize;
-            let end = start
-                .checked_add(sz as usize)
-                .ok_or_else(|| LinkerError::MalformedMetadata("dyld bind opcodes out of bounds".into()))?;
+            let end = start.checked_add(sz as usize).ok_or_else(|| {
+                LinkerError::MalformedMetadata("dyld bind opcodes out of bounds".into())
+            })?;
             let stream = bytes.get(start..end).ok_or_else(|| {
                 LinkerError::MalformedMetadata("dyld bind opcodes out of bounds".into())
             })?;

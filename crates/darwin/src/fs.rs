@@ -3,7 +3,9 @@
 use std::ffi::{c_char, c_int, c_uint, c_void};
 use std::ptr;
 
-use crate::errno::{linux_errno_to_darwin, set_darwin_errno, sync_darwin_errno_from_host, DARWIN_ENOSYS};
+use crate::errno::{
+    linux_errno_to_darwin, set_darwin_errno, sync_darwin_errno_from_host, DARWIN_ENOSYS,
+};
 
 // Darwin `open(2)` flags (`<sys/fcntl.h>`).
 const DARWIN_O_ACCMODE: c_int = 0x0003;

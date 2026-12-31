@@ -148,10 +148,22 @@ pub fn resolve_concurrency_symbol(sym: &str) -> Option<usize> {
         "swift_task_isCurrentExecutor" => conc_is_current_executor as *const () as usize,
         "swift_task_reportUnexpectedExecutor"
         | "swift_task_deinitOnExecutor"
+        | "swift_task_removeCancellationHandler"
         | "swift_defaultActor_initialize"
         | "swift_defaultActor_destroy"
-        | "swift_defaultActor_deallocate" => conc_noop as *const () as usize,
-        "swift_continuation_init" | "swift_continuation_await" => conc_zero as *const () as usize,
+        | "swift_defaultActor_deallocate"
+        | "swift_deletedAsyncMethodErrorTu"
+        | "swift_continuation_resume"
+        | "swift_continuation_throwingResume"
+        | "swift_continuation_throwingResumeWithError" => conc_noop as *const () as usize,
+        "swift_task_isCancelled" | "swift_task_isCancelledWithFlags" => {
+            conc_is_cancelled as *const () as usize
+        }
+        "swift_continuation_init"
+        | "swift_continuation_await"
+        | "swift_taskGroup_addPending"
+        | "swift_task_addCancellationHandler"
+        | "swift_task_future_wait_throwing" => conc_zero as *const () as usize,
         s if s.starts_with("$sSc")
             || s.starts_with("$ss19AsyncFilterSequence")
             || s.starts_with("$ss5Clock")

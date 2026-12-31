@@ -1,5 +1,6 @@
 //! Pure-Rust macOS `.dmg` (UDIF + HFS+/HFSX) inspection and `.app` extraction.
 
+pub mod apfs_vol;
 pub mod cache;
 pub mod hfsplus;
 pub mod udif;
@@ -90,14 +91,42 @@ pub fn is_dmg_path(path: &Path) -> bool {
     has_ext || has_koly_trailer(path)
 }
 
-fn open_hfs_volume(
+enum DmgVolume {
+    HfsPlus(HfsPlusVolume),
+    Apfs(apfs_vol::ApfsDmgVolume),
+}
+
+impl DmgVolume {
+    fn info(&self) -> HfsVolumeInfo {
+        match self {
+            Self::HfsPlus(v) => v.info.clone(),
+            Self::Apfs(v) => v.info.clone(),
+        }
+    }
+
+    fn list_app_bundles(&mut self) -> Vec<String> {
+        match self {
+            Self::HfsPlus(v) => v.list_app_bundles(),
+            Self::Apfs(v) => v.list_app_bundles(),
+        }
+    }
+
+    fn extract_app_bundle(&mut self, app_name: &str, dest_dir: &Path) -> Result<PathBuf, DmgError> {
+        match self {
+            Self::HfsPlus(v) => v.extract_app_bundle(app_name, dest_dir),
+            Self::Apfs(v) => v.extract_app_bundle(app_name, dest_dir),
+        }
+    }
+}
+
+fn open_dmg_volume(
     path: &Path,
 ) -> Result<
     (
         String,
         Option<KolyTrailer>,
         Vec<PartitionSummary>,
-        HfsPlusVolume,
+        DmgVolume,
     ),
     DmgError,
 > {
@@ -113,9 +142,11 @@ fn open_hfs_volume(
                 })
                 .collect();
 
-            // Try HFS+ / HFSX candidate partitions first, then any non-free partition.
-            let mut candidates: Vec<&UdifPartition> =
-                partitions.iter().filter(|p| p.is_hfs_candidate()).collect();
+            // Try HFS+ / HFSX / APFS candidate partitions first, then any non-free partition.
+            let mut candidates: Vec<&UdifPartition> = partitions
+                .iter()
+                .filter(|p| p.is_hfs_candidate() || p.is_apfs_candidate())
+                .collect();
             if candidates.is_empty() {
                 candidates = partitions
                     .iter()
@@ -127,11 +158,43 @@ fn open_hfs_volume(
             for part in candidates {
                 let file = File::open(path)?;
                 let img = DiskImage::from_partition(file, &trailer, part);
+                if part.is_apfs_candidate() {
+                    match apfs_vol::ApfsDmgVolume::open(img) {
+                        Ok(vol) => {
+                            return Ok((
+                                "UDIF".to_string(),
+                                Some(trailer),
+                                summaries,
+                                DmgVolume::Apfs(vol),
+                            ));
+                        }
+                        Err(err) => last_err = err,
+                    }
+                    continue;
+                }
                 match HfsPlusVolume::open(img) {
                     Ok(vol) => {
-                        return Ok(("UDIF".to_string(), Some(trailer), summaries, vol));
+                        return Ok((
+                            "UDIF".to_string(),
+                            Some(trailer),
+                            summaries,
+                            DmgVolume::HfsPlus(vol),
+                        ));
                     }
-                    Err(err) => last_err = err,
+                    Err(err) => {
+                        last_err = err;
+                        if let Ok(file2) = File::open(path) {
+                            let img2 = DiskImage::from_partition(file2, &trailer, part);
+                            if let Ok(vol) = apfs_vol::ApfsDmgVolume::open(img2) {
+                                return Ok((
+                                    "UDIF".to_string(),
+                                    Some(trailer),
+                                    summaries,
+                                    DmgVolume::Apfs(vol),
+                                ));
+                            }
+                        }
+                    }
                 }
             }
             Err(last_err)
@@ -140,23 +203,42 @@ fn open_hfs_volume(
             let file = File::open(path)?;
             let len = file.metadata()?.len();
             let img = DiskImage::from_raw(file, len);
-            let vol = HfsPlusVolume::open(img)?;
-            Ok(("Raw Disk Image".to_string(), None, Vec::new(), vol))
+            match HfsPlusVolume::open(img) {
+                Ok(vol) => Ok((
+                    "Raw Disk Image".to_string(),
+                    None,
+                    Vec::new(),
+                    DmgVolume::HfsPlus(vol),
+                )),
+                Err(hfs_err) => {
+                    let file2 = File::open(path)?;
+                    let img2 = DiskImage::from_raw(file2, len);
+                    match apfs_vol::ApfsDmgVolume::open(img2) {
+                        Ok(vol) => Ok((
+                            "Raw Disk Image".to_string(),
+                            None,
+                            Vec::new(),
+                            DmgVolume::Apfs(vol),
+                        )),
+                        Err(_) => Err(hfs_err),
+                    }
+                }
+            }
         }
         Err(e) => Err(e),
     }
 }
 
-/// Inspects a `.dmg` file and lists its partitions, codecs, HFS+ volume info, and `.app` bundles.
+/// Inspects a `.dmg` file and lists its partitions, codecs, volume info, and `.app` bundles.
 pub fn inspect_dmg(path: &Path) -> Result<DmgInfo, DmgError> {
-    let (format, trailer, partitions, vol) = open_hfs_volume(path)?;
+    let (format, trailer, partitions, mut vol) = open_dmg_volume(path)?;
     let app_bundles = vol.list_app_bundles();
     Ok(DmgInfo {
         path: path.to_path_buf(),
         format,
         trailer,
         partitions,
-        volume: vol.info,
+        volume: vol.info(),
         app_bundles,
     })
 }
@@ -212,7 +294,7 @@ pub fn extract_dmg_app(
         }
     }
 
-    let (_format, _trailer, _partitions, mut vol) = open_hfs_volume(path)?;
+    let (_format, _trailer, _partitions, mut vol) = open_dmg_volume(path)?;
     let apps = vol.list_app_bundles();
     if apps.is_empty() {
         return Err(DmgError::NoAppBundle);
@@ -247,7 +329,7 @@ pub fn extract_dmg_app(
         app_name: chosen,
         app_path,
         cache_hit: false,
-        volume: vol.info,
+        volume: vol.info(),
     })
 }
 

@@ -510,7 +510,11 @@ pub(crate) extern "C" fn nsview_accepts_first_responder(_this: Id, _cmd: Sel) ->
 pub(crate) extern "C" fn nsview_draw_rect(_this: Id, _cmd: Sel, _dirty: CGRect) {}
 pub(crate) extern "C" fn nsview_set_needs_display(_this: Id, _cmd: Sel, _flag: bool) {}
 pub(crate) extern "C" fn nsview_noop_arg(_this: Id, _cmd: Sel, _arg: usize) {}
-pub(crate) extern "C" fn nsview_convert_rect_to_backing(_this: Id, _cmd: Sel, rect: CGRect) -> CGRect {
+pub(crate) extern "C" fn nsview_convert_rect_to_backing(
+    _this: Id,
+    _cmd: Sel,
+    rect: CGRect,
+) -> CGRect {
     rect
 }
 pub(crate) extern "C" fn nsview_convert_point_backing(this: Id, _cmd: Sel, pt: CGPoint) -> CGPoint {
@@ -643,7 +647,13 @@ pub(crate) extern "C" fn nsview_remove_from_superview(this: Id, _cmd: Sel) {
     view_renderer::mark_dirty();
 }
 
-pub(crate) extern "C" fn nsview_add_subview_pos(this: Id, cmd: Sel, subview: Id, _place: isize, _rel: Id) {
+pub(crate) extern "C" fn nsview_add_subview_pos(
+    this: Id,
+    cmd: Sel,
+    subview: Id,
+    _place: isize,
+    _rel: Id,
+) {
     nsview_add_subview(this, cmd, subview);
 }
 
@@ -677,6 +687,14 @@ pub(crate) fn register_nsview() {
             (
                 "convertPoint:toView:",
                 nsview_convert_point_to_view as *const () as usize,
+            ),
+            (
+                "convertSize:toView:",
+                nsview_convert_point_to_view as *const () as usize,
+            ),
+            (
+                "convertSize:fromView:",
+                nsview_convert_point_from_view as *const () as usize,
             ),
             ("hitTest:", nsview_hit_test as *const () as usize),
             (
@@ -770,6 +788,14 @@ pub(crate) fn register_nsview() {
             ("removeTrackingArea:", nsview_noop_arg as *const () as usize),
             (
                 "setAccessibilityElement:",
+                nsview_noop_arg as *const () as usize,
+            ),
+            (
+                "setAccessibilityRole:",
+                nsview_noop_arg as *const () as usize,
+            ),
+            (
+                "setAccessibilityLabel:",
                 nsview_noop_arg as *const () as usize,
             ),
             (

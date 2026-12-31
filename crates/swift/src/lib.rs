@@ -4,6 +4,7 @@
 
 pub mod abi;
 pub mod appkit_dispatch;
+pub mod codable;
 pub mod concurrency;
 pub mod core_extra;
 pub mod foundation_extra;
@@ -12,6 +13,7 @@ pub mod overlays;
 pub mod stdlib_extra;
 pub mod symbolic;
 
+use std::ffi::c_void;
 use std::sync::Once;
 
 use crate::abi::{
@@ -46,8 +48,91 @@ pub fn ensure_swift_initialized() {
     });
 }
 
+extern "C" fn swift_runtime_true() -> bool {
+    true
+}
+
+extern "C" fn swift_unowned_init(dest: *mut usize, value: usize) -> *mut usize {
+    if !dest.is_null() {
+        if value != 0 {
+            let _ = crate::abi::swift_retain(value as *mut c_void);
+        }
+        unsafe { *dest = value };
+    }
+    dest
+}
+
+extern "C" fn swift_unowned_destroy(dest: *mut usize) {
+    if !dest.is_null() {
+        unsafe { *dest = 0 };
+    }
+}
+
+extern "C" fn swift_unowned_load_strong(src: *const usize) -> usize {
+    if src.is_null() {
+        return 0;
+    }
+    let val = unsafe { *src };
+    if val != 0 {
+        let _ = crate::abi::swift_retain(val as *mut c_void);
+    }
+    val
+}
+
+extern "C" fn swift_weak_copy_or_take(dest: *mut usize, src: *mut usize) -> *mut usize {
+    if !dest.is_null() && !src.is_null() {
+        unsafe { *dest = *src };
+    }
+    dest
+}
+
+extern "C" fn swift_weak_take_init(dest: *mut usize, src: *mut usize) -> *mut usize {
+    if !dest.is_null() && !src.is_null() {
+        unsafe {
+            *dest = *src;
+            *src = 0;
+        }
+    }
+    dest
+}
+
+extern "C" fn swift_stdlib_strtof_clocale(
+    nptr: *const std::ffi::c_char,
+    endptr: *mut *mut std::ffi::c_char,
+) -> f32 {
+    if nptr.is_null() {
+        return 0.0;
+    }
+    // SAFETY: Standard libc `strtof`.
+    unsafe { libc::strtof(nptr, endptr) }
+}
+
+extern "C" fn swift_noop_runtime() {}
+
+#[repr(C)]
+struct TupleLayout2 {
+    size: usize,
+    stride: usize,
+    flags: usize,
+}
+
+extern "C" fn swift_get_tuple_type_layout2(
+    _elt0: *const c_void,
+    _elt1: *const c_void,
+) -> TupleLayout2 {
+    TupleLayout2 {
+        size: 16,
+        stride: 16,
+        flags: 7,
+    }
+}
+
 #[must_use]
 pub fn resolve_swift_symbol(symbol: &str) -> Option<usize> {
+    static HOOK_INIT: std::sync::Once = std::sync::Once::new();
+    HOOK_INIT.call_once(|| {
+        unloved_objc::runtime::set_swift_class_init_hook(abi::ensure_swift_class_initialized);
+    });
     ensure_swift_initialized();
     let normalized = symbol.strip_prefix('_').unwrap_or(symbol);
 
@@ -98,6 +183,22 @@ pub fn resolve_swift_symbol(symbol: &str) -> Option<usize> {
         "swift_weakCopyInit" | "swift_unknownObjectWeakCopyInit" => {
             swift_weak_copy_init as *const () as usize
         }
+        "swift_unknownObjectWeakCopyAssign" | "swift_unknownObjectWeakTakeAssign" => {
+            swift_weak_copy_or_take as *const () as usize
+        }
+        "swift_unknownObjectWeakTakeInit" => swift_weak_take_init as *const () as usize,
+        "swift_unknownObjectUnownedInit" => swift_unowned_init as *const () as usize,
+        "swift_unknownObjectUnownedDestroy" => swift_unowned_destroy as *const () as usize,
+        "swift_unknownObjectUnownedLoadStrong" => swift_unowned_load_strong as *const () as usize,
+        "swift_deallocBox" => swift_dealloc_object as *const () as usize,
+        "swift_isUniquelyReferenced_nonNull" | "swift_runtimeSupportsNoncopyableTypes" => {
+            swift_runtime_true as *const () as usize
+        }
+        "swift_getTupleTypeLayout2" => swift_get_tuple_type_layout2 as *const () as usize,
+        "swift_initEnumMetadataMultiPayload"
+        | "swift_initEnumMetadataSingleCase"
+        | "swift_modifyAtWritableKeyPath"
+        | "swift_setAtWritableKeyPath" => swift_noop_runtime as *const () as usize,
         "swift_errorRetain" => swift_error_retain as *const () as usize,
         "swift_errorRelease" => swift_error_release as *const () as usize,
         "swift_beginAccess" => swift_begin_access as *const () as usize,
@@ -113,7 +214,9 @@ pub fn resolve_swift_symbol(symbol: &str) -> Option<usize> {
         "swift_getObjectType" => swift_get_object_type as *const () as usize,
         "swift_getForeignTypeMetadata" => swift_get_foreign_type_metadata as *const () as usize,
         "swift_getWitnessTable" => swift_get_witness_table as *const () as usize,
-        "swift_conformsToProtocol" => swift_conforms_to_protocol as *const () as usize,
+        "swift_conformsToProtocol" | "swift_conformsToProtocol2" => {
+            swift_conforms_to_protocol as *const () as usize
+        }
         "swift_getTypeByMangledNameInContext" => {
             swift_get_type_by_mangled_name_in_context as *const () as usize
         }
@@ -130,14 +233,24 @@ pub fn resolve_swift_symbol(symbol: &str) -> Option<usize> {
             swift_dynamic_cast_objc_class_unconditional as *const () as usize
         }
         "swift_deletedMethodError" => swift_deleted_method_error as *const () as usize,
+        "_swift_stdlib_bridgeErrorToNSError" => {
+            stdlib_extra::swift_bridge_to_objc_passthrough as *const () as usize
+        }
+        "_swift_stdlib_strtof_clocale" => swift_stdlib_strtof_clocale as *const () as usize,
         "_swift_stdlib_operatingSystemVersion" => {
             (&raw const SWIFT_STDLIB_OPERATING_SYSTEM_VERSION) as usize
         }
 
         // Core Value Witness Tables (`_$s...WV`)
         "$sBOWV" => (&raw const VWT_NATIVE_OBJECT) as usize,
+        "$sBomWV" => (&raw const VWT_NATIVE_OBJECT) as usize,
         "$sBoWV" => (&raw const VWT_BRIDGE_OBJECT) as usize,
+        "$sBpWV" => (&raw const VWT_BI64) as usize,
         "$sBi64_WV" => (&raw const VWT_BI64) as usize,
+        "_swiftImmortalRefCount" => {
+            static SWIFT_IMMORTAL_REF_COUNT: usize = usize::MAX;
+            (&raw const SWIFT_IMMORTAL_REF_COUNT) as usize
+        }
         "$sBi32_WV" => (&raw const VWT_BI32) as usize,
         "$sBi16_WV" => (&raw const VWT_BI16) as usize,
         "$sBi8_WV" => (&raw const VWT_BI8) as usize,
@@ -147,6 +260,7 @@ pub fn resolve_swift_symbol(symbol: &str) -> Option<usize> {
 
         _ => {
             return resolve_overlay_symbol(normalized)
+                .or_else(|| codable::resolve_codable_symbol(normalized))
                 .or_else(|| stdlib_extra::resolve_extra_symbol(normalized))
                 .or_else(|| network_and_ui::resolve_network_and_ui_symbol(normalized))
                 .or_else(|| appkit_dispatch::resolve_appkit_dispatch_symbol(normalized))

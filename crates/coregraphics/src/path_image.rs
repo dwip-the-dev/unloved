@@ -262,6 +262,54 @@ pub extern "C" fn cg_rect_contains_point(r: CGRect, p: CGPoint) -> bool {
         && p.y < r.origin.y + r.size.height
 }
 
+pub extern "C" fn cg_rect_is_empty(r: CGRect) -> bool {
+    cg_rect_is_null(r) || r.size.width <= 0.0 || r.size.height <= 0.0
+}
+
+pub extern "C" fn cg_rect_intersects_rect(a: CGRect, b: CGRect) -> bool {
+    !cg_rect_is_empty(cg_rect_intersection(a, b))
+}
+
+pub extern "C" fn cg_rect_offset(r: CGRect, dx: CGFloat, dy: CGFloat) -> CGRect {
+    if cg_rect_is_null(r) {
+        return r;
+    }
+    CGRect {
+        origin: CGPoint {
+            x: r.origin.x + dx,
+            y: r.origin.y + dy,
+        },
+        size: r.size,
+    }
+}
+
+pub extern "C" fn cg_rect_union(a: CGRect, b: CGRect) -> CGRect {
+    if cg_rect_is_null(a) {
+        return b;
+    }
+    if cg_rect_is_null(b) {
+        return a;
+    }
+    let x0 = a.origin.x.min(b.origin.x);
+    let y0 = a.origin.y.min(b.origin.y);
+    let x1 = (a.origin.x + a.size.width).max(b.origin.x + b.size.width);
+    let y1 = (a.origin.y + a.size.height).max(b.origin.y + b.size.height);
+    CGRect {
+        origin: CGPoint { x: x0, y: y0 },
+        size: CGSize {
+            width: x1 - x0,
+            height: y1 - y0,
+        },
+    }
+}
+
+pub extern "C" fn cg_path_create_with_ellipse_in_rect(
+    rect: CGRect,
+    transform: *const CGAffineTransform,
+) -> *const c_void {
+    cg_path_create_with_rect(rect, transform).cast()
+}
+
 pub extern "C" fn cg_rect_intersection(a: CGRect, b: CGRect) -> CGRect {
     let x0 = a.origin.x.max(b.origin.x);
     let y0 = a.origin.y.max(b.origin.y);
@@ -344,6 +392,12 @@ pub extern "C" fn cg_context_set_gray_fill_color(ctx: CGContextRef, gray: CGFloa
 }
 
 pub extern "C" fn cg_context_set_text_matrix(_ctx: CGContextRef, _t: CGAffineTransform) {}
+
+pub extern "C" fn cg_context_add_path(_ctx: CGContextRef, _path: *const c_void) {}
+
+pub extern "C" fn cg_context_is_path_empty(_ctx: CGContextRef) -> bool {
+    true
+}
 
 pub extern "C" fn cg_context_draw_image(
     _ctx: CGContextRef,

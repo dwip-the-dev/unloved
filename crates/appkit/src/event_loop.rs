@@ -7,18 +7,7 @@ pub extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
         .lock()
         .map(|st| st.delegate as Id)
         .unwrap_or(ptr::null_mut());
-    if !delegate_ptr.is_null() {
-        let send1: extern "C" fn(Id, Sel, Id) =
-            unsafe { std::mem::transmute(unloved_objc_msgSend as *const () as usize) };
-        let will_sel = sel_register_name(c"applicationWillFinishLaunching:".as_ptr());
-        let did_sel = sel_register_name(c"applicationDidFinishLaunching:".as_ptr());
-        if unloved_objc::objc_lookup_imp_quiet(delegate_ptr, will_sel) != 0 {
-            send1(delegate_ptr, will_sel, this);
-        }
-        if unloved_objc::objc_lookup_imp_quiet(delegate_ptr, did_sel) != 0 {
-            send1(delegate_ptr, did_sel, this);
-        }
-    }
+    crate::application::notify_app_delegate_launch(this, delegate_ptr);
 
     let (win_id, spec, content_view, auto_close) = if let Ok(st) = state().lock() {
         let win_id = st
@@ -771,4 +760,3 @@ pub extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
         warn!("Linux window event loop exited with error: {err}");
     }
 }
-

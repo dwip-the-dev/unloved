@@ -20,4 +20,3 @@ pub extern "C" fn foundation_nslog(format: Id) {
     let msg = cfstring_to_rust(format.cast()).unwrap_or_else(|| "<nil>".to_string());
     eprintln!("[NSLog] {msg}");
 }
-

@@ -437,6 +437,11 @@ pub fn resolve_libsystem_symbol(symbol_name: &str) -> Option<usize> {
         "sleep" => darwin_sleep as *const () as usize,
         "clock_gettime" => darwin_clock_gettime as *const () as usize,
         "clock_getres" => libc::clock_getres as *const () as usize,
+        "clock" => darwin_clock as *const () as usize,
+        "dispatch_io_set_low_water" => darwin_dispatch_io_set_low_water as *const () as usize,
+        "gethostuuid" => darwin_gethostuuid as *const () as usize,
+        "getpwuid" => darwin_getpwuid as *const () as usize,
+        "setxattr" => darwin_setxattr as *const () as usize,
         "gettimeofday" => libc::gettimeofday as *const () as usize,
         "confstr" => libc::confstr as *const () as usize,
         "alarm" => libc::alarm as *const () as usize,
@@ -464,6 +469,107 @@ pub fn resolve_libsystem_symbol(symbol_name: &str) -> Option<usize> {
     };
 
     Some(addr)
+}
+
+extern "C" fn darwin_clock() -> libc::clock_t {
+    let mut ts = libc::timespec {
+        tv_sec: 0,
+        tv_nsec: 0,
+    };
+    // SAFETY: Standard POSIX `clock_gettime`.
+    if unsafe { libc::clock_gettime(libc::CLOCK_PROCESS_CPUTIME_ID, &raw mut ts) } == 0 {
+        (ts.tv_sec as libc::clock_t) * 1_000_000 + (ts.tv_nsec as libc::clock_t) / 1_000
+    } else {
+        -1
+    }
+}
+
+extern "C" fn darwin_dispatch_io_set_low_water(_channel: *mut c_void, _low_water: usize) {}
+
+extern "C" fn darwin_gethostuuid(uuid: *mut u8, _timeout: *const libc::timespec) -> libc::c_int {
+    if uuid.is_null() {
+        return -1;
+    }
+    let mut bytes = [0u8; 16];
+    if let Ok(hex) = std::fs::read_to_string("/etc/machine-id") {
+        let h = hex.trim().as_bytes();
+        if h.len() >= 32 {
+            for (i, b) in bytes.iter_mut().enumerate() {
+                if let Ok(s) = std::str::from_utf8(&h[i * 2..i * 2 + 2]) {
+                    if let Ok(v) = u8::from_str_radix(s, 16) {
+                        *b = v;
+                    }
+                }
+            }
+        }
+    }
+    // SAFETY: Caller passed a 16-byte UUID buffer.
+    unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), uuid, 16) };
+    0
+}
+
+#[repr(C)]
+struct DarwinPasswd {
+    pw_name: *const libc::c_char,
+    pw_passwd: *const libc::c_char,
+    pw_uid: libc::uid_t,
+    pw_gid: libc::gid_t,
+    pw_change: libc::time_t,
+    pw_class: *const libc::c_char,
+    pw_gecos: *const libc::c_char,
+    pw_dir: *const libc::c_char,
+    pw_shell: *const libc::c_char,
+    pw_expire: libc::time_t,
+}
+
+extern "C" fn darwin_getpwuid(uid: libc::uid_t) -> *mut DarwinPasswd {
+    // SAFETY: Standard POSIX `getpwuid` lookup.
+    let pw = unsafe { libc::getpwuid(uid) };
+    if pw.is_null() {
+        return std::ptr::null_mut();
+    }
+    let p = unsafe { &*pw };
+    Box::into_raw(Box::new(DarwinPasswd {
+        pw_name: p.pw_name,
+        pw_passwd: p.pw_passwd,
+        pw_uid: p.pw_uid,
+        pw_gid: p.pw_gid,
+        pw_change: 0,
+        pw_class: c"".as_ptr(),
+        pw_gecos: p.pw_gecos,
+        pw_dir: p.pw_dir,
+        pw_shell: p.pw_shell,
+        pw_expire: 0,
+    }))
+}
+
+extern "C" fn darwin_setxattr(
+    path: *const libc::c_char,
+    name: *const libc::c_char,
+    value: *const c_void,
+    size: usize,
+    _position: u32,
+    options: libc::c_int,
+) -> libc::c_int {
+    let mut linux_flags = 0;
+    if (options & 0x0002) != 0 {
+        linux_flags |= libc::XATTR_CREATE;
+    }
+    if (options & 0x0004) != 0 {
+        linux_flags |= libc::XATTR_REPLACE;
+    }
+    // SAFETY: Forwards Darwin `setxattr` to Linux `lsetxattr`/`setxattr`.
+    let rc = unsafe {
+        if (options & 0x0001) != 0 {
+            libc::lsetxattr(path, name, value, size, linux_flags)
+        } else {
+            libc::setxattr(path, name, value, size, linux_flags)
+        }
+    };
+    if rc < 0 {
+        errno::sync_darwin_errno_from_host();
+    }
+    rc
 }
 
 fn host_stdio_ptr(sym: &'static [u8]) -> Option<usize> {

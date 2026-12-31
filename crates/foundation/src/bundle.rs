@@ -54,7 +54,13 @@ pub fn lookup_localized_string(
     result
 }
 
-pub(crate) extern "C" fn nsbundle_localized_string(this: Id, _cmd: Sel, key: Id, value: Id, table: Id) -> Id {
+pub(crate) extern "C" fn nsbundle_localized_string(
+    this: Id,
+    _cmd: Sel,
+    key: Id,
+    value: Id,
+    table: Id,
+) -> Id {
     let Some(k) = cfstring_to_rust(key.cast()) else {
         return value;
     };
@@ -76,7 +82,10 @@ pub(crate) fn register_nsbundle() {
         Some("NSObject"),
         64,
         &[
-            ("bundlePath", crate::url::nsbundle_bundle_path as *const () as usize),
+            (
+                "bundlePath",
+                crate::url::nsbundle_bundle_path as *const () as usize,
+            ),
             (
                 "bundleIdentifier",
                 crate::url::nsbundle_bundle_identifier as *const () as usize,
@@ -86,6 +95,19 @@ pub(crate) fn register_nsbundle() {
                 crate::url::nsbundle_path_for_resource_of_type as *const () as usize,
             ),
             (
+                "URLForResource:withExtension:",
+                crate::url::nsbundle_url_for_resource_of_type as *const () as usize,
+            ),
+            (
+                "URLForResource:withExtension:subdirectory:",
+                crate::url::nsbundle_url_for_resource_subpath as *const () as usize,
+            ),
+            (
+                "URLsForResourcesWithExtension:subdirectory:",
+                crate::url::nsbundle_urls_for_resources_with_extension_subdirectory as *const ()
+                    as usize,
+            ),
+            (
                 "imageForResource:",
                 crate::url::nsbundle_image_for_resource as *const () as usize,
             ),
@@ -93,13 +115,35 @@ pub(crate) fn register_nsbundle() {
                 "localizedStringForKey:value:table:",
                 nsbundle_localized_string as *const () as usize,
             ),
-            ("bundleURL", crate::url::nsbundle_bundle_url as *const () as usize),
+            (
+                "bundleURL",
+                crate::url::nsbundle_bundle_url as *const () as usize,
+            ),
+            (
+                "resourceURL",
+                crate::url::nsbundle_resource_url as *const () as usize,
+            ),
+            (
+                "resourcePath",
+                crate::url::nsbundle_resource_path as *const () as usize,
+            ),
+            (
+                "initWithURL:",
+                crate::url::nsbundle_with_url as *const () as usize,
+            ),
+            (
+                "initWithPath:",
+                crate::url::nsbundle_with_path as *const () as usize,
+            ),
             (
                 "privateFrameworksURL",
                 crate::url::nsbundle_private_frameworks_url as *const () as usize,
             ),
             ("load", crate::url::nsbundle_load as *const () as usize),
-            ("isLoaded", crate::url::nsbundle_is_loaded as *const () as usize),
+            (
+                "isLoaded",
+                crate::url::nsbundle_is_loaded as *const () as usize,
+            ),
             (
                 "infoDictionary",
                 crate::url::nsbundle_info_dictionary as *const () as usize,
@@ -110,13 +154,26 @@ pub(crate) fn register_nsbundle() {
             ),
         ],
         &[
-            ("mainBundle", crate::url::nsbundle_main as *const () as usize),
+            (
+                "mainBundle",
+                crate::url::nsbundle_main as *const () as usize,
+            ),
             (
                 "bundleWithIdentifier:",
                 crate::url::nsbundle_with_identifier as *const () as usize,
             ),
-            ("bundleWithURL:", crate::url::nsbundle_with_url as *const () as usize),
-            ("bundleForClass:", crate::url::nsbundle_for_class as *const () as usize),
+            (
+                "bundleWithURL:",
+                crate::url::nsbundle_with_url as *const () as usize,
+            ),
+            (
+                "bundleWithPath:",
+                crate::url::nsbundle_with_path as *const () as usize,
+            ),
+            (
+                "bundleForClass:",
+                crate::url::nsbundle_for_class as *const () as usize,
+            ),
         ],
     );
 }

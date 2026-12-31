@@ -111,68 +111,68 @@ pub(crate) extern "C" fn nsbundle_bundle_path(this: Id, _cmd: Sel) -> Id {
     }
 }
 
+fn plist_value_to_cf(val: &::plist::Value) -> unloved_corefoundation::CFTypeRef {
+    match val {
+        ::plist::Value::String(s) => cfstring_from_str(s).cast(),
+        ::plist::Value::Boolean(b) => unloved_corefoundation::bool_singleton(*b),
+        ::plist::Value::Integer(i) => {
+            let n = i.as_signed().unwrap_or(0);
+            unsafe {
+                unloved_corefoundation::cf_number_create(ptr::null(), 4, (&raw const n).cast())
+            }
+        }
+        ::plist::Value::Real(r) => {
+            let f = *r;
+            unsafe {
+                unloved_corefoundation::cf_number_create(ptr::null(), 6, (&raw const f).cast())
+            }
+        }
+        ::plist::Value::Data(d) => unsafe {
+            unloved_corefoundation::cf_data_create(ptr::null(), d.as_ptr(), d.len() as isize)
+        },
+        ::plist::Value::Array(arr) => {
+            let items: Vec<*const c_void> = arr.iter().map(plist_value_to_cf).collect();
+            unsafe {
+                unloved_corefoundation::cf_array_create(
+                    ptr::null(),
+                    items.as_ptr(),
+                    items.len() as isize,
+                    ptr::null(),
+                )
+            }
+        }
+        ::plist::Value::Dictionary(map) => {
+            let dict = cf_dictionary_create_mutable(ptr::null(), 0, ptr::null(), ptr::null());
+            for (k, v) in map {
+                cf_dictionary_set_value(dict, cfstring_from_str(k).cast(), plist_value_to_cf(v));
+            }
+            dict.cast()
+        }
+        _ => cfstring_from_str("").cast(),
+    }
+}
+
 pub(crate) extern "C" fn nsbundle_info_dictionary(this: Id, _cmd: Sel) -> Id {
     let dict = cf_dictionary_create_mutable(ptr::null(), 0, ptr::null(), ptr::null());
     let bundle_path = match unsafe { cf_payload_ref(this.cast()) } {
         Some(CfPayload::Bundle(p)) => p.clone(),
         _ => return dict.cast(),
     };
-    let xml = match std::fs::read_to_string(bundle_path.join("Contents/Info.plist")) {
-        Ok(s) => s,
-        Err(_) => return dict.cast(),
+    let plist_path = [
+        bundle_path.join("Contents/Info.plist"),
+        bundle_path.join("Resources/Info.plist"),
+        bundle_path.join("Info.plist"),
+    ]
+    .into_iter()
+    .find(|p| p.exists());
+    let Some(path) = plist_path else {
+        return dict.cast();
     };
-    let mut rest = xml.as_str();
-    while let Some(k_start) = rest.find("<key>") {
-        let after_k = &rest[k_start + "<key>".len()..];
-        let Some(k_end) = after_k.find("</key>") else {
-            break;
-        };
-        let key = after_k[..k_end].trim();
-        let after_key = after_k[k_end + "</key>".len()..].trim_start();
-        if let Some(s) = after_key.strip_prefix("<string>") {
-            if let Some(end) = s.find("</string>") {
-                let val = s[..end].trim();
-                cf_dictionary_set_value(
-                    dict,
-                    cfstring_from_str(key).cast(),
-                    cfstring_from_str(val).cast(),
-                );
-                rest = &s[end + "</string>".len()..];
-                continue;
-            }
-        } else if let Some(s) = after_key.strip_prefix("<integer>") {
-            if let Some(end) = s.find("</integer>") {
-                if let Ok(n) = s[..end].trim().parse::<i64>() {
-                    let num = unsafe {
-                        unloved_corefoundation::cf_number_create(
-                            ptr::null(),
-                            4,
-                            (&raw const n).cast(),
-                        )
-                    };
-                    cf_dictionary_set_value(dict, cfstring_from_str(key).cast(), num);
-                }
-                rest = &s[end + "</integer>".len()..];
-                continue;
-            }
-        } else if let Some(s) = after_key.strip_prefix("<true/>") {
-            cf_dictionary_set_value(
-                dict,
-                cfstring_from_str(key).cast(),
-                unloved_corefoundation::bool_singleton(true),
-            );
-            rest = s;
-            continue;
-        } else if let Some(s) = after_key.strip_prefix("<false/>") {
-            cf_dictionary_set_value(
-                dict,
-                cfstring_from_str(key).cast(),
-                unloved_corefoundation::bool_singleton(false),
-            );
-            rest = s;
-            continue;
-        }
-        rest = after_key;
+    let Ok(::plist::Value::Dictionary(map)) = ::plist::Value::from_file(path) else {
+        return dict.cast();
+    };
+    for (k, v) in &map {
+        cf_dictionary_set_value(dict, cfstring_from_str(k).cast(), plist_value_to_cf(v));
     }
     dict.cast()
 }
@@ -201,7 +201,12 @@ pub(crate) extern "C" fn nsbundle_object_for_info_key(this: Id, _cmd: Sel, key: 
     ptr::null_mut()
 }
 
-pub(crate) extern "C" fn nsbundle_path_for_resource_of_type(this: Id, _cmd: Sel, name: Id, ext: Id) -> Id {
+pub(crate) extern "C" fn nsbundle_path_for_resource_of_type(
+    this: Id,
+    _cmd: Sel,
+    name: Id,
+    ext: Id,
+) -> Id {
     let Some(name) = cfstring_to_rust(name.cast()) else {
         return ptr::null_mut();
     };
@@ -387,6 +392,28 @@ pub(crate) extern "C" fn nsbundle_with_url(_cls: Id, _cmd: Sel, url: Id) -> Id {
     }
 }
 
+pub(crate) extern "C" fn nsbundle_with_path(_cls: Id, _cmd: Sel, path: Id) -> Id {
+    let Some(s) = cfstring_to_rust(path.cast()) else {
+        return ptr::null_mut();
+    };
+    let p = std::path::PathBuf::from(&s);
+    if !p.exists() {
+        return ptr::null_mut();
+    }
+    let url = unloved_corefoundation::cf_url_create_with_file_system_path(
+        ptr::null(),
+        cfstring_from_str(&s),
+        0,
+        1,
+    );
+    if url.is_null() {
+        return ptr::null_mut();
+    }
+    unloved_corefoundation::cf_bundle_create(ptr::null(), url.cast())
+        .cast_mut()
+        .cast()
+}
+
 pub(crate) extern "C" fn nsbundle_bundle_url(this: Id, _cmd: Sel) -> Id {
     let path = nsbundle_bundle_path(this, ptr::null());
     let Some(s) = cfstring_to_rust(path.cast()) else {
@@ -397,6 +424,172 @@ pub(crate) extern "C" fn nsbundle_bundle_url(this: Id, _cmd: Sel) -> Id {
         cfstring_from_str(&s),
         0,
         0,
+    )
+    .cast_mut()
+    .cast()
+}
+
+pub(crate) extern "C" fn nsbundle_url_for_resource_of_type(
+    this: Id,
+    _cmd: Sel,
+    name: Id,
+    ext: Id,
+) -> Id {
+    let path = nsbundle_path_for_resource_of_type(this, ptr::null(), name, ext);
+    let Some(s) = cfstring_to_rust(path.cast()) else {
+        return ptr::null_mut();
+    };
+    unloved_corefoundation::cf_url_create_with_file_system_path(
+        ptr::null(),
+        cfstring_from_str(&s),
+        0,
+        0,
+    )
+    .cast_mut()
+    .cast()
+}
+
+pub(crate) extern "C" fn nsbundle_urls_for_resources_with_extension_subdirectory(
+    this: Id,
+    _cmd: Sel,
+    ext: Id,
+    subdir: Id,
+) -> Id {
+    let ext_s = cfstring_to_rust(ext.cast()).unwrap_or_default();
+    let sub_s = cfstring_to_rust(subdir.cast()).unwrap_or_default();
+    let bundle_path = match unsafe { cf_payload_ref(this.cast()) } {
+        Some(CfPayload::Bundle(p)) => p.clone(),
+        _ => std::path::PathBuf::from("."),
+    };
+    let dir = if sub_s.is_empty() {
+        let p1 = bundle_path.join("Contents/Resources");
+        if p1.is_dir() {
+            p1
+        } else {
+            bundle_path
+        }
+    } else {
+        let p1 = bundle_path.join("Contents/Resources").join(&sub_s);
+        if p1.is_dir() {
+            p1
+        } else {
+            bundle_path.join(&sub_s)
+        }
+    };
+    let arr = unloved_corefoundation::cf_array_create_mutable(ptr::null(), 0, ptr::null());
+    if let Ok(rd) = std::fs::read_dir(&dir) {
+        let mut entries: Vec<std::path::PathBuf> = rd
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| {
+                if ext_s.is_empty() {
+                    true
+                } else {
+                    p.extension()
+                        .and_then(|s| s.to_str())
+                        .is_some_and(|s| s.eq_ignore_ascii_case(&ext_s))
+                }
+            })
+            .collect();
+        entries.sort();
+        for p in entries {
+            let p_str = cfstring_from_str(&p.to_string_lossy());
+            let url = unloved_corefoundation::cf_url_create_with_file_system_path(
+                ptr::null(),
+                p_str,
+                0,
+                u8::from(p.is_dir()),
+            );
+            if !url.is_null() {
+                unloved_corefoundation::cf_array_append_value(arr, url.cast());
+            }
+        }
+    }
+    arr.cast()
+}
+
+pub(crate) extern "C" fn nsbundle_url_for_resource_subpath(
+    this: Id,
+    _cmd: Sel,
+    name: Id,
+    ext: Id,
+    subdir: Id,
+) -> Id {
+    let Some(sub) = cfstring_to_rust(subdir.cast()) else {
+        return nsbundle_url_for_resource_of_type(this, ptr::null(), name, ext);
+    };
+    let Some(name_s) = cfstring_to_rust(name.cast()) else {
+        return ptr::null_mut();
+    };
+    let ext_s = cfstring_to_rust(ext.cast()).unwrap_or_default();
+    let filename = if ext_s.is_empty() {
+        name_s
+    } else {
+        format!("{name_s}.{ext_s}")
+    };
+    let bundle_path = match unsafe { cf_payload_ref(this.cast()) } {
+        Some(CfPayload::Bundle(p)) => p.clone(),
+        _ => std::path::PathBuf::from("."),
+    };
+    let candidates = [
+        bundle_path.join(&sub).join(&filename),
+        bundle_path
+            .join("Contents/Resources")
+            .join(&sub)
+            .join(&filename),
+        bundle_path.join("Resources").join(&sub).join(&filename),
+        bundle_path.join("Contents/Resources").join(&filename),
+        bundle_path.join("Resources").join(&filename),
+    ];
+    for c in candidates {
+        if c.exists() {
+            return unloved_corefoundation::cf_url_create_with_file_system_path(
+                ptr::null(),
+                cfstring_from_str(&c.to_string_lossy()),
+                0,
+                0,
+            )
+            .cast_mut()
+            .cast();
+        }
+    }
+    ptr::null_mut()
+}
+
+pub(crate) extern "C" fn nsbundle_resource_path(this: Id, _cmd: Sel) -> Id {
+    let bundle_path = match unsafe { cf_payload_ref(this.cast()) } {
+        Some(CfPayload::Bundle(p)) => p.clone(),
+        _ => {
+            let path = nsbundle_bundle_path(this, ptr::null());
+            let Some(s) = cfstring_to_rust(path.cast()) else {
+                return ptr::null_mut();
+            };
+            std::path::PathBuf::from(s)
+        }
+    };
+    let contents_res = bundle_path.join("Contents/Resources");
+    let res = bundle_path.join("Resources");
+    let target = if contents_res.exists() {
+        contents_res
+    } else if res.exists() {
+        res
+    } else {
+        bundle_path
+    };
+    cfstring_from_str(&target.to_string_lossy())
+        .cast_mut()
+        .cast()
+}
+
+pub(crate) extern "C" fn nsbundle_resource_url(this: Id, _cmd: Sel) -> Id {
+    let path = nsbundle_resource_path(this, ptr::null());
+    let Some(s) = cfstring_to_rust(path.cast()) else {
+        return ptr::null_mut();
+    };
+    unloved_corefoundation::cf_url_create_with_file_system_path(
+        ptr::null(),
+        cfstring_from_str(&s),
+        0,
+        1,
     )
     .cast_mut()
     .cast()
@@ -552,4 +745,3 @@ pub(crate) fn parse_dot_strings(text: &str) -> HashMap<String, String> {
     }
     map
 }
-

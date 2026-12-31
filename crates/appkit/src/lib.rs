@@ -7,18 +7,18 @@
 
 #![allow(clippy::not_unsafe_ptr_arg_deref)]
 
+pub mod application;
+pub mod color;
+pub mod event_loop;
 pub mod file_panel;
 pub mod flutter_runloop;
 pub mod hosting;
 pub mod nib_loader;
 pub mod pasteboard;
 pub mod quartzcore;
-pub mod view_renderer;
-pub mod application;
-pub mod color;
-pub mod event_loop;
 pub mod state;
 pub mod view;
+pub mod view_renderer;
 pub mod window;
 
 pub use application::appkit_nsapplication_main;

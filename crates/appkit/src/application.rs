@@ -33,6 +33,71 @@ pub(crate) extern "C" fn nsapp_set_activation_policy(_this: Id, _cmd: Sel, _poli
 
 pub(crate) extern "C" fn nsapp_activate(_this: Id, _cmd: Sel, _flag: bool) {}
 
+pub(crate) fn notify_app_delegate_launch(this: Id, delegate_ptr: Id) {
+    if delegate_ptr.is_null() {
+        return;
+    }
+    let send1: extern "C" fn(Id, Sel, Id) =
+        unsafe { std::mem::transmute(unloved_objc_msgSend as *const () as usize) };
+    let send1_bool: extern "C" fn(Id, Sel, Id) -> bool =
+        unsafe { std::mem::transmute(unloved_objc_msgSend as *const () as usize) };
+    let will_sel = sel_register_name(c"applicationWillFinishLaunching:".as_ptr());
+    let did_sel = sel_register_name(c"applicationDidFinishLaunching:".as_ptr());
+    if unloved_objc::objc_lookup_imp_quiet(delegate_ptr, will_sel) != 0 {
+        send1(delegate_ptr, will_sel, this);
+    }
+    // Post didFinishRestoringWindowsNotification before applicationDidFinishLaunching:
+    // so controllers observing window restoration are ready for launch actions.
+    let nc_cls = unsafe { unloved_objc::objc_get_class(c"NSNotificationCenter".as_ptr()) };
+    if !nc_cls.is_null() {
+        let dc_sel = sel_register_name(c"defaultCenter".as_ptr());
+        let send0: extern "C" fn(Id, Sel) -> Id =
+            unsafe { std::mem::transmute(unloved_objc_msgSend as *const () as usize) };
+        let nc = send0(nc_cls.cast(), dc_sel);
+        if !nc.is_null() {
+            let post_sel = sel_register_name(c"postNotificationName:object:".as_ptr());
+            let send_post: extern "C" fn(Id, Sel, Id, Id) =
+                unsafe { std::mem::transmute(unloved_objc_msgSend as *const () as usize) };
+            let n = unloved_corefoundation::cfstring_from_str(
+                "NSApplicationDidFinishRestoringWindowsNotification",
+            );
+            send_post(nc, post_sel, n.cast_mut().cast(), this);
+        }
+    }
+    if unloved_objc::objc_lookup_imp_quiet(delegate_ptr, did_sel) != 0 {
+        send1(delegate_ptr, did_sel, this);
+    }
+    let should_untitled = sel_register_name(c"applicationShouldOpenUntitledFile:".as_ptr());
+    if unloved_objc::objc_lookup_imp_quiet(delegate_ptr, should_untitled) != 0 {
+        let ok = send1_bool(delegate_ptr, should_untitled, this);
+        if ok {
+            let open_untitled = sel_register_name(c"applicationOpenUntitledFile:".as_ptr());
+            if unloved_objc::objc_lookup_imp_quiet(delegate_ptr, open_untitled) != 0 {
+                let _ = send1_bool(delegate_ptr, open_untitled, this);
+            }
+        }
+    }
+    let did_active = sel_register_name(c"applicationDidBecomeActive:".as_ptr());
+    if unloved_objc::objc_lookup_imp_quiet(delegate_ptr, did_active) != 0 {
+        send1(delegate_ptr, did_active, this);
+    }
+    if !nc_cls.is_null() {
+        let dc_sel = sel_register_name(c"defaultCenter".as_ptr());
+        let send0: extern "C" fn(Id, Sel) -> Id =
+            unsafe { std::mem::transmute(unloved_objc_msgSend as *const () as usize) };
+        let nc = send0(nc_cls.cast(), dc_sel);
+        if !nc.is_null() {
+            let post_sel = sel_register_name(c"postNotificationName:object:".as_ptr());
+            let send_post: extern "C" fn(Id, Sel, Id, Id) =
+                unsafe { std::mem::transmute(unloved_objc_msgSend as *const () as usize) };
+            let n = unloved_corefoundation::cfstring_from_str(
+                "NSApplicationDidBecomeActiveNotification",
+            );
+            send_post(nc, post_sel, n.cast_mut().cast(), this);
+        }
+    }
+}
+
 pub(crate) extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
     // Notify delegate `applicationWillFinishLaunching:` & `applicationDidFinishLaunching:`
     // before snapshotting the active window and content view.
@@ -40,18 +105,7 @@ pub(crate) extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
         .lock()
         .map(|st| st.delegate as Id)
         .unwrap_or(ptr::null_mut());
-    if !delegate_ptr.is_null() {
-        let send1: extern "C" fn(Id, Sel, Id) =
-            unsafe { std::mem::transmute(unloved_objc_msgSend as *const () as usize) };
-        let will_sel = sel_register_name(c"applicationWillFinishLaunching:".as_ptr());
-        let did_sel = sel_register_name(c"applicationDidFinishLaunching:".as_ptr());
-        if unloved_objc::objc_lookup_imp_quiet(delegate_ptr, will_sel) != 0 {
-            send1(delegate_ptr, will_sel, this);
-        }
-        if unloved_objc::objc_lookup_imp_quiet(delegate_ptr, did_sel) != 0 {
-            send1(delegate_ptr, did_sel, this);
-        }
-    }
+    notify_app_delegate_launch(this, delegate_ptr);
 
     let (win_id, spec, content_view, auto_close) = if let Ok(st) = state().lock() {
         let win_id = st
@@ -798,8 +852,32 @@ pub(crate) extern "C" fn nsapp_dock_tile(_this: Id, _cmd: Sel) -> Id {
     unloved_objc::objc_alloc_instance(cls)
 }
 
+static MAIN_MENU: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 pub(crate) extern "C" fn nsapp_main_menu(_this: Id, _cmd: Sel) -> Id {
-    ptr::null_mut()
+    let existing = MAIN_MENU.load(std::sync::atomic::Ordering::Acquire);
+    if existing != 0 {
+        return existing as Id;
+    }
+    let cls = unsafe { unloved_objc::objc_get_class(c"NSMenu".as_ptr()) };
+    if cls.is_null() {
+        return ptr::null_mut();
+    }
+    let menu = objc_alloc_instance(cls);
+    let _ = MAIN_MENU.compare_exchange(
+        0,
+        menu as usize,
+        std::sync::atomic::Ordering::AcqRel,
+        std::sync::atomic::Ordering::Acquire,
+    );
+    MAIN_MENU.load(std::sync::atomic::Ordering::Acquire) as Id
+}
+
+pub(crate) extern "C" fn nsapp_set_main_menu(_this: Id, _cmd: Sel, menu: Id) {
+    if !menu.is_null() {
+        let _ = unloved_objc::objc_retain(menu);
+    }
+    MAIN_MENU.store(menu as usize, std::sync::atomic::Ordering::Release);
 }
 
 pub(crate) extern "C" fn nsapp_main_or_key_window(_this: Id, _cmd: Sel) -> Id {
@@ -848,6 +926,56 @@ pub(crate) extern "C" fn nsapp_layout_direction(_this: Id, _cmd: Sel) -> isize {
     0 // NSUserInterfaceLayoutDirectionLeftToRight
 }
 
+extern "C" fn nsapp_effective_appearance(_this: Id, _cmd: Sel) -> Id {
+    let cls = unsafe { unloved_objc::objc_get_class(c"NSAppearance".as_ptr()) };
+    if cls.is_null() {
+        return ptr::null_mut();
+    }
+    let name = unloved_corefoundation::cfstring_from_str("NSAppearanceNameAqua");
+    let send1: extern "C" fn(Id, Sel, Id) -> Id = unsafe {
+        std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+    };
+    send1(
+        cls.cast(),
+        unloved_objc::sel_register_name(c"appearanceNamed:".as_ptr()),
+        name.cast_mut().cast(),
+    )
+}
+
+extern "C" fn nsapp_is_active(_this: Id, _cmd: Sel) -> bool {
+    true
+}
+
+extern "C" fn nsapp_noop_2(_this: Id, _cmd: Sel, _a: Id, _b: Id) {}
+
+extern "C" fn nsapp_ordered_documents(_this: Id, _cmd: Sel) -> Id {
+    let empty_arr = || unsafe {
+        unloved_corefoundation::cf_array_create(
+            std::ptr::null(),
+            std::ptr::null(),
+            0,
+            std::ptr::null(),
+        )
+        .cast_mut()
+        .cast()
+    };
+    let dc_cls = unsafe { unloved_objc::objc_get_class(c"NSDocumentController".as_ptr()) };
+    if dc_cls.is_null() {
+        return empty_arr();
+    }
+    let send0: extern "C" fn(Id, Sel) -> Id = unsafe {
+        std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+    };
+    let dc = send0(
+        dc_cls.cast(),
+        unloved_objc::sel_register_name(c"sharedDocumentController".as_ptr()),
+    );
+    if dc.is_null() {
+        return empty_arr();
+    }
+    send0(dc, unloved_objc::sel_register_name(c"documents".as_ptr()))
+}
+
 pub(crate) fn register_nsapplication() {
     register_native_class(
         "NSDockTile",
@@ -869,18 +997,33 @@ pub(crate) fn register_nsapplication() {
             ("setDelegate:", nsapp_set_delegate as *const () as usize),
             ("delegate", nsapp_delegate as *const () as usize),
             ("mainMenu", nsapp_main_menu as *const () as usize),
+            ("setMainMenu:", nsapp_set_main_menu as *const () as usize),
             (
                 "userInterfaceLayoutDirection",
                 nsapp_layout_direction as *const () as usize,
+            ),
+            (
+                "effectiveAppearance",
+                nsapp_effective_appearance as *const () as usize,
             ),
             ("mainWindow", nsapp_main_or_key_window as *const () as usize),
             ("keyWindow", nsapp_main_or_key_window as *const () as usize),
             ("windows", nsapp_windows as *const () as usize),
             (
+                "orderedDocuments",
+                nsapp_ordered_documents as *const () as usize,
+            ),
+            ("orderedWindows", nsapp_windows as *const () as usize),
+            (
                 "setActivationPolicy:",
                 nsapp_set_activation_policy as *const () as usize,
             ),
             ("activationPolicy", nswindow_false as *const () as usize),
+            ("isActive", nsapp_is_active as *const () as usize),
+            (
+                "registerServicesMenuSendTypes:returnTypes:",
+                nsapp_noop_2 as *const () as usize,
+            ),
             (
                 "activateIgnoringOtherApps:",
                 nsapp_activate as *const () as usize,

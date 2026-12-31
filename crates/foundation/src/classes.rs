@@ -819,6 +819,26 @@ extern "C" fn ns_user_defaults_set_bool_for_key(this: Id, cmd: Sel, val: bool, k
     ns_user_defaults_set_object(this, cmd, obj.cast_mut().cast(), key);
 }
 
+extern "C" fn ns_user_defaults_set_integer_for_key(this: Id, cmd: Sel, val: isize, key: Id) {
+    let v = val as i64;
+    let obj =
+        unsafe { unloved_corefoundation::cf_number_create(ptr::null(), 4, (&raw const v).cast()) };
+    ns_user_defaults_set_object(this, cmd, obj.cast_mut().cast(), key);
+    if !obj.is_null() {
+        unloved_corefoundation::cf_release(obj.cast());
+    }
+}
+
+extern "C" fn ns_user_defaults_set_double_for_key(this: Id, cmd: Sel, val: f64, key: Id) {
+    let obj = unsafe {
+        unloved_corefoundation::cf_number_create(ptr::null(), 13, (&raw const val).cast())
+    };
+    ns_user_defaults_set_object(this, cmd, obj.cast_mut().cast(), key);
+    if !obj.is_null() {
+        unloved_corefoundation::cf_release(obj.cast());
+    }
+}
+
 extern "C" fn ns_user_defaults_remove_object_for_key(this: Id, cmd: Sel, key: Id) {
     ns_user_defaults_set_object(this, cmd, ptr::null_mut(), key);
 }
@@ -1023,7 +1043,9 @@ fn ns_locale_ids() -> &'static Mutex<HashMap<usize, String>> {
 }
 
 fn lock_locale_ids() -> std::sync::MutexGuard<'static, std::collections::HashMap<usize, String>> {
-    ns_locale_ids().lock().unwrap_or_else(|poisoned| poisoned.into_inner())
+    ns_locale_ids()
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn locale_id_for(obj: Id) -> String {
@@ -1785,6 +1807,10 @@ pub fn register_extended_foundation_classes() {
                 ns_user_defaults_object_for_key as *const () as usize,
             ),
             (
+                "dictionaryForKey:",
+                ns_user_defaults_object_for_key as *const () as usize,
+            ),
+            (
                 "boolForKey:",
                 ns_user_defaults_bool_for_key as *const () as usize,
             ),
@@ -1809,6 +1835,14 @@ pub fn register_extended_foundation_classes() {
                 ns_user_defaults_set_bool_for_key as *const () as usize,
             ),
             (
+                "setInteger:forKey:",
+                ns_user_defaults_set_integer_for_key as *const () as usize,
+            ),
+            (
+                "setDouble:forKey:",
+                ns_user_defaults_set_double_for_key as *const () as usize,
+            ),
+            (
                 "removeObjectForKey:",
                 ns_user_defaults_remove_object_for_key as *const () as usize,
             ),
@@ -1822,6 +1856,10 @@ pub fn register_extended_foundation_classes() {
             ),
             (
                 "persistentDomainForName:",
+                ns_user_defaults_persistent_domain as *const () as usize,
+            ),
+            (
+                "volatileDomainForName:",
                 ns_user_defaults_persistent_domain as *const () as usize,
             ),
             (
@@ -1851,8 +1889,19 @@ pub fn register_extended_foundation_classes() {
                 ns_noop_void as *const () as usize,
             ),
             ("setUnderlyingQueue:", ns_noop_void as *const () as usize),
+            ("setQualityOfService:", ns_noop_void as *const () as usize),
         ],
         &[("mainQueue", ns_main_queue as *const () as usize)],
+    );
+    register_native_class(
+        "NSFileCoordinator",
+        Some("NSObject"),
+        obj_sz,
+        &[],
+        &[
+            ("addFilePresenter:", ns_noop_void as *const () as usize),
+            ("removeFilePresenter:", ns_noop_void as *const () as usize),
+        ],
     );
     register_native_class(
         "NSURLSessionConfiguration",
@@ -2403,8 +2452,24 @@ pub fn register_extended_foundation_classes() {
             Some("NSObject"),
             obj_sz,
             &[("description", ns_noop_id as *const () as usize)],
-            &[],
+            &[(
+                "archivedDataWithRootObject:requiringSecureCoding:error:",
+                keyed_archiver_archived_data as *const () as usize,
+            )],
         );
+    }
+
+    extern "C" fn keyed_archiver_archived_data(
+        _cls: Id,
+        _cmd: Sel,
+        _obj: Id,
+        _secure: bool,
+        _err: *mut Id,
+    ) -> Id {
+        // SAFETY: Valid 0-byte empty CFData allocation.
+        unsafe { unloved_corefoundation::cf_data_create(ptr::null(), ptr::null(), 0) }
+            .cast_mut()
+            .cast()
     }
 
     register_native_class(

@@ -368,8 +368,8 @@ impl HostingViewAdapter for SwiftUiHostingAdapter {
             }
         }
 
-        let app_name =
-            unloved_appkit::state::bundle_title().unwrap_or_else(|| "SwiftUI Application".to_string());
+        let app_name = unloved_appkit::state::bundle_title()
+            .unwrap_or_else(|| "SwiftUI Application".to_string());
         let root_name = self.root_view_name.as_deref().unwrap_or("RootView");
         let query = self
             .search_query

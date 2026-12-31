@@ -119,6 +119,19 @@ def_ma!(ma_notification, MD_NOTIFICATION);
 def_ma!(swift_generic_metadata_accessor, MD_INT);
 def_ma!(ma_pointer, MD_INT);
 
+extern "C" fn ma_optional(_request: usize, inner_md: *const c_void) -> MetadataResponse {
+    let inner = inner_md as usize;
+    let opt = if inner >= 0x10000 {
+        crate::symbolic::wrap_optional_metadata(inner)
+    } else {
+        MD_INT.metadata_ptr() as usize
+    };
+    MetadataResponse {
+        value: opt as *const c_void,
+        state: 0,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Swift `String` & `Array` ABI Implementations (x86_64 SysV two-register ABI)
 // ---------------------------------------------------------------------------
@@ -803,6 +816,7 @@ pub fn resolve_overlay_symbol(normalized: &str) -> Option<usize> {
 
         // Generic / type metadata accessors (`Ma`)
         "$sSaMa" => ma_array as *const () as usize,
+        "$sSqMa" => ma_optional as *const () as usize,
         "$sSDMa" => ma_dictionary as *const () as usize,
         "$sShMa" => ma_set as *const () as usize,
         "$sSPMa" | "$sSpMa" | "$sSVMa" | "$sSvMa" | "$sSRMa" | "$sSrMa" => {

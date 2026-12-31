@@ -541,6 +541,19 @@ fn is_tagged_pointer(ptr_val: usize) -> bool {
 }
 
 /// Allocates a zero-initialized instance of `cls`.
+static SWIFT_CLASS_INIT_HOOK: std::sync::atomic::AtomicUsize =
+    std::sync::atomic::AtomicUsize::new(0);
+
+/// Registers a callback invoked before allocating a guest (non-host) ObjC/Swift
+/// class so lazy Swift `SingletonMetadataInitialization` completes before
+/// `instanceSize` is read or `-init` touches any ivar offset global.
+pub fn set_swift_class_init_hook(hook: extern "C" fn(*mut ObjcClass)) {
+    SWIFT_CLASS_INIT_HOOK.store(
+        hook as *const () as usize,
+        std::sync::atomic::Ordering::Release,
+    );
+}
+
 pub extern "C" fn objc_alloc_instance(cls: *mut ObjcClass) -> Id {
     if cls.is_null() {
         return ptr::null_mut();
@@ -554,6 +567,13 @@ pub extern "C" fn objc_alloc_instance(cls: *mut ObjcClass) -> Id {
                 .map(|c| (c.instance_size, c.image_path.is_none()))
         })
         .unwrap_or((0, false));
+    if !is_host_class {
+        let hook = SWIFT_CLASS_INIT_HOOK.load(std::sync::atomic::Ordering::Acquire);
+        if hook != 0 {
+            let f: extern "C" fn(*mut ObjcClass) = unsafe { std::mem::transmute(hook) };
+            f(cls);
+        }
+    }
     size = size.max(std::mem::size_of::<ObjcObject>());
     // Swift classes allocated through `objc_allocWithZone` pass their Swift
     // class metadata as `cls`, which may have an underestimated +0x30

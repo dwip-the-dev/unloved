@@ -11,6 +11,68 @@ use crate::abi::{
     VWF_ALIGNMENT_MASK, VWF_IS_NON_INLINE, VWF_IS_NON_POD, VWT_BI64,
 };
 
+#[repr(C)]
+struct StdlibGenericDesc {
+    flags: u32,
+    parent: i32,
+    name_rel: i32,
+    name_bytes: [u8; 16],
+}
+
+static DESC_ARRAY: StdlibGenericDesc = StdlibGenericDesc {
+    flags: 17 | 0x80,
+    parent: 0,
+    name_rel: 4,
+    name_bytes: *b"Array\0\0\0\0\0\0\0\0\0\0\0",
+};
+
+static DESC_DICTIONARY: StdlibGenericDesc = StdlibGenericDesc {
+    flags: 17 | 0x80,
+    parent: 0,
+    name_rel: 4,
+    name_bytes: *b"Dictionary\0\0\0\0\0\0",
+};
+
+static DESC_SET: StdlibGenericDesc = StdlibGenericDesc {
+    flags: 17 | 0x80,
+    parent: 0,
+    name_rel: 4,
+    name_bytes: *b"Set\0\0\0\0\0\0\0\0\0\0\0\0\0",
+};
+
+fn stdlib_generic_cache() -> &'static Mutex<HashMap<(u8, usize, usize), usize>> {
+    static MAP: OnceLock<Mutex<HashMap<(u8, usize, usize), usize>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn make_stdlib_generic_md(
+    tag: u8,
+    desc: *const StdlibGenericDesc,
+    arg0: usize,
+    arg1: usize,
+) -> usize {
+    if let Some(cached) = stdlib_generic_cache()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(tag, arg0, arg1)).copied())
+    {
+        return cached;
+    }
+    let md = Box::leak(Box::new(FullTypeMetadata {
+        vwt: &raw const crate::abi::VWT_BRIDGE_OBJECT,
+        kind: crate::abi::METADATA_KIND_STRUCT,
+        descriptor: desc.cast(),
+        extra0: arg0,
+        extra1: arg1,
+        tail: SAFE_MD_TAIL,
+    }));
+    let ptr_val = md.metadata_ptr() as usize;
+    if let Ok(mut m) = stdlib_generic_cache().lock() {
+        m.insert((tag, arg0, arg1), ptr_val);
+    }
+    ptr_val
+}
+
 fn optional_cache() -> &'static Mutex<HashMap<usize, usize>> {
     static MAP: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
@@ -182,11 +244,30 @@ fn invoke_descriptor_accessor(desc: usize, args: &[usize]) -> Option<*const c_vo
     }
 }
 
-fn parse_one_type(bytes: &[u8], mut pos: usize, depth: usize) -> Option<(usize, usize)> {
+fn parse_one_type(
+    bytes: &[u8],
+    mut pos: usize,
+    depth: usize,
+    outer_args: &[usize],
+) -> Option<(usize, usize)> {
     if depth > 6 || pos >= bytes.len() {
         return None;
     }
     let b = bytes[pos];
+    if b == b'x' && !outer_args.is_empty() {
+        return Some((outer_args[0], pos + 1));
+    }
+    if b == b'q' {
+        if pos + 1 < bytes.len() && bytes[pos + 1] == b'_' && !outer_args.is_empty() {
+            return Some((outer_args[0], pos + 2));
+        }
+        if pos + 2 < bytes.len() && bytes[pos + 1].is_ascii_digit() && bytes[pos + 2] == b'_' {
+            let idx = (bytes[pos + 1] - b'0') as usize + 1;
+            if let Some(&arg) = outer_args.get(idx) {
+                return Some((arg, pos + 3));
+            }
+        }
+    }
     if b == 1 || b == 2 {
         let (desc, next) = resolve_symbolic_desc(bytes, pos)?;
         // External HLE types (e.g. `CGFloat`, `String`, `Int`) resolve via GOT directly
@@ -229,7 +310,7 @@ fn parse_one_type(bytes: &[u8], mut pos: usize, depth: usize) -> Option<(usize, 
                     cur += 1;
                     continue;
                 }
-                if let Some((arg_md, npos)) = parse_one_type(bytes, cur, depth + 1) {
+                if let Some((arg_md, npos)) = parse_one_type(bytes, cur, depth + 1, outer_args) {
                     args.push(arg_md);
                     cur = npos;
                 } else {
@@ -266,18 +347,53 @@ fn parse_one_type(bytes: &[u8], mut pos: usize, depth: usize) -> Option<(usize, 
         return Some((md as usize, cur));
     }
     if bytes[pos..].starts_with(b"Say") {
+        let mut cur = pos + 3;
+        if let Some((elem_md, npos)) = parse_one_type(bytes, cur, depth + 1, outer_args) {
+            cur = npos;
+            if cur < bytes.len() && bytes[cur] == b'G' {
+                cur += 1;
+            }
+            return Some((
+                make_stdlib_generic_md(b'A', &raw const DESC_ARRAY, elem_md, 0),
+                cur,
+            ));
+        }
         return Some((
             crate::overlays::MD_ARRAY.metadata_ptr() as usize,
             bytes.len(),
         ));
     }
     if bytes[pos..].starts_with(b"SDy") {
+        let mut cur = pos + 3;
+        if let Some((key_md, npos1)) = parse_one_type(bytes, cur, depth + 1, outer_args) {
+            if let Some((val_md, npos2)) = parse_one_type(bytes, npos1, depth + 1, outer_args) {
+                cur = npos2;
+                if cur < bytes.len() && bytes[cur] == b'G' {
+                    cur += 1;
+                }
+                return Some((
+                    make_stdlib_generic_md(b'D', &raw const DESC_DICTIONARY, key_md, val_md),
+                    cur,
+                ));
+            }
+        }
         return Some((
             crate::overlays::MD_DICTIONARY.metadata_ptr() as usize,
             bytes.len(),
         ));
     }
     if bytes[pos..].starts_with(b"Shy") {
+        let mut cur = pos + 3;
+        if let Some((elem_md, npos)) = parse_one_type(bytes, cur, depth + 1, outer_args) {
+            cur = npos;
+            if cur < bytes.len() && bytes[cur] == b'G' {
+                cur += 1;
+            }
+            return Some((
+                make_stdlib_generic_md(b'S', &raw const DESC_SET, elem_md, 0),
+                cur,
+            ));
+        }
         return Some((crate::overlays::MD_SET.metadata_ptr() as usize, bytes.len()));
     }
     if bytes[pos..].starts_with(b"So") {
@@ -340,11 +456,23 @@ pub(crate) fn resolve_objc_mangled_class(bytes: &[u8]) -> Option<usize> {
 /// Attempts to resolve a Swift symbolic mangled type name by invoking the
 /// referenced `ContextDescriptor`'s own real metadata accessor.
 pub fn resolve_symbolic_type_name(bytes: &[u8]) -> Option<*const c_void> {
+    resolve_symbolic_type_name_with_args(bytes, &[])
+}
+
+pub fn resolve_symbolic_type_name_with_args(
+    bytes: &[u8],
+    outer_args: &[usize],
+) -> Option<*const c_void> {
     if bytes.len() < 5 {
         return None;
     }
     let first = bytes[0];
-    if first != 1 && first != 2 {
+    if first != 1
+        && first != 2
+        && !bytes.starts_with(b"Say")
+        && !bytes.starts_with(b"SDy")
+        && !bytes.starts_with(b"Shy")
+    {
         return None;
     }
     // Leave Swift stdlib existential/opaque fast-paths to caller.
@@ -354,7 +482,7 @@ pub fn resolve_symbolic_type_name(bytes: &[u8]) -> Option<*const c_void> {
     {
         return None;
     }
-    parse_one_type(bytes, 0, 0).map(|(md, cur)| {
+    parse_one_type(bytes, 0, 0, outer_args).map(|(md, cur)| {
         let (wrapped, _) = apply_optional_suffix(bytes, md, cur);
         wrapped as *const c_void
     })

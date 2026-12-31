@@ -6,34 +6,34 @@
 //! `NSAutoreleasePool`, `NSRunLoop`) backed by toll-free CoreFoundation storage
 //! and Linux host APIs, plus `NSLog`.
 
-pub mod classes;
-pub mod string;
 pub mod array;
-pub mod dictionary;
-pub mod data;
-pub mod number;
-pub mod url;
-pub mod bundle;
-pub mod process;
-pub mod filemanager;
 pub mod autoreleasepool;
+pub mod bundle;
+pub mod classes;
+pub mod data;
+pub mod dictionary;
+pub mod filemanager;
+pub mod number;
 pub mod plist;
+pub mod process;
+pub mod string;
+pub mod url;
 
-use string::*;
 use array::*;
-use dictionary::*;
-use data::*;
-use number::*;
-use url::*;
-use bundle::*;
-use process::*;
-use filemanager::*;
 use autoreleasepool::*;
+use bundle::*;
+use data::*;
+use dictionary::*;
+use filemanager::*;
+use number::*;
+use process::*;
+use std::collections::HashMap;
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::ptr;
 use std::sync::Once;
-use std::collections::HashMap;
 use std::sync::{Mutex, OnceLock};
+use string::*;
+use url::*;
 
 use thiserror::Error;
 use unloved_corefoundation::{
@@ -88,6 +88,30 @@ pub fn ensure_foundation_initialized() {
         unloved_objc::foundation_runloop::register_runloop_classes();
         classes::register_extended_foundation_classes();
     });
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct NSRange {
+    location: usize,
+    length: usize,
+}
+
+extern "C" fn foundation_string_from_range(range: NSRange) -> Id {
+    cfstring_from_str(&format!("{{{}, {}}}", range.location, range.length))
+        .cast_mut()
+        .cast()
+}
+
+extern "C" fn foundation_range_from_string(s: Id) -> NSRange {
+    let text = cfstring_to_rust(s.cast()).unwrap_or_default();
+    let trimmed = text.trim().trim_start_matches('{').trim_end_matches('}');
+    let mut parts = trimmed
+        .split(',')
+        .map(|p| p.trim().parse::<usize>().unwrap_or(0));
+    let location = parts.next().unwrap_or(0);
+    let length = parts.next().unwrap_or(0);
+    NSRange { location, length }
 }
 
 pub fn resolve_foundation_symbol(symbol_name: &str) -> Option<usize> {
@@ -170,6 +194,8 @@ pub fn resolve_foundation_symbol(symbol_name: &str) -> Option<usize> {
         "NSSelectorFromString" => classes::foundation_selector_from_string as *const () as usize,
         "NSStringFromSelector" => classes::foundation_string_from_selector as *const () as usize,
         "NSStringFromClass" => classes::foundation_string_from_class as *const () as usize,
+        "NSStringFromRange" => foundation_string_from_range as *const () as usize,
+        "NSRangeFromString" => foundation_range_from_string as *const () as usize,
         "NSTemporaryDirectory" => classes::foundation_temporary_directory as *const () as usize,
         "NSHomeDirectory" => foundation_home_directory as *const () as usize,
         "NSSearchPathForDirectoriesInDomains" => {

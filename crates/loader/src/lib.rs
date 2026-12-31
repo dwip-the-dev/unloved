@@ -311,9 +311,9 @@ impl MappedImage {
                 let Some(src) = bytes.get(file_start..file_end) else {
                     // SAFETY: `base_ptr` was just mapped with `mapped_len` bytes.
                     if arena.is_none() {
-                    // SAFETY: standalone mapping owned by this load attempt.
-                    unsafe { libc::munmap(base_ptr.cast(), mapped_len) };
-                }
+                        // SAFETY: standalone mapping owned by this load attempt.
+                        unsafe { libc::munmap(base_ptr.cast(), mapped_len) };
+                    }
                     return Err(LoaderError::InvalidImage(format!(
                         "segment {} file data out of bounds",
                         seg.name
@@ -378,7 +378,7 @@ impl MappedImage {
             slide,
             entry_va: base_addr
                 .checked_add(entry_offset_usize)
-                .ok_or(LoaderError::AddressOutOfBounds(preferred_entry))? ,
+                .ok_or(LoaderError::AddressOutOfBounds(preferred_entry))?,
             uses_main_entry: image.uses_main_entry,
             segments,
             executable_ranges,

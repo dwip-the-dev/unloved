@@ -1161,7 +1161,23 @@ pub extern "C" fn swift_get_objc_class_metadata(the_class: *const c_void) -> *co
     ensure_safe_objc_any_metadata(the_class) as *const c_void
 }
 
+pub(crate) extern "C" fn ensure_swift_class_initialized(
+    the_class: *mut unloved_objc::abi::ObjcClass,
+) {
+    let _ = swift_get_initialized_objc_class(the_class.cast());
+}
+
 pub extern "C" fn swift_get_initialized_objc_class(the_class: *mut c_void) -> *mut c_void {
+    let addr = the_class as usize;
+    if addr >= 0x10000 && (addr & 7) == 0 && is_addr_readable(addr + 0x40, 8) {
+        let desc = unsafe { *((addr + 0x40) as *const usize) };
+        if desc >= 0x10000 && (desc & 3) == 0 && is_addr_readable(desc, 0x38) {
+            let flags = unsafe { ptr::read_unaligned(desc as *const u32) };
+            if (flags & 0x1F) == 16 && ((flags >> 16) & 0x3) == 1 {
+                let _ = crate::stdlib_extra::swift_get_singleton_metadata(0, desc as *const c_void);
+            }
+        }
+    }
     the_class
 }
 
@@ -1199,18 +1215,52 @@ pub extern "C" fn swift_get_witness_table(
 ) -> *const c_void {
     let conf_addr = conformance as usize;
     if conf_addr >= 0x10000 && (conf_addr & 3) == 0 {
+        if let Some(key) = lookup_interned_descriptor_name(conf_addr) {
+            return intern_witness_table(&key) as *const c_void;
+        }
         let pattern_field = conf_addr + 8;
         // SAFETY: Caller passes a valid `ProtocolConformanceDescriptor*`.
         let rel = unsafe { ptr::read_unaligned(pattern_field as *const i32) };
         if rel != 0 {
             let pattern = pattern_field.wrapping_add(rel as isize as usize);
-            if pattern >= 0x10000 && (pattern & 7) == 0 {
+            if (0x10000..0x0000_8000_0000_0000).contains(&pattern)
+                && (pattern & 7) == 0
+                && is_addr_readable(pattern, 8)
+            {
                 // Static/direct witness tables have `wt[0] == conformance`.
                 let back_ptr = unsafe { ptr::read_unaligned(pattern as *const usize) };
                 if back_ptr == conf_addr {
                     return pattern as *const c_void;
                 }
-                return pattern as *const c_void;
+            }
+        }
+        // Handle Swift 5 `HasResilientWitnesses` (`flags & 0x0002_0000 != 0`):
+        // populate `wt[0] = conf_addr`, `wt[1 + i] = witness_impl` from the trailing
+        // `ResilientWitnessesHeader` so protocol dispatch thunks (e.g. `RawRepresentable`)
+        // invoke the real guest witness implementations.
+        let flags = unsafe { ptr::read_unaligned((conf_addr + 0x0c) as *const u32) };
+        if (flags & 0x0002_0000) != 0 {
+            let has_retroactive = (flags & 0x40) != 0;
+            let num_cond_reqs = ((flags >> 8) & 0xff) as usize;
+            let hdr_off =
+                0x10usize + if has_retroactive { 4 } else { 0 } + num_cond_reqs.saturating_mul(4);
+            let hdr_addr = conf_addr + hdr_off;
+            if is_addr_readable(hdr_addr, 4) {
+                let num_witnesses = unsafe { ptr::read_unaligned(hdr_addr as *const u32) } as usize;
+                if (1..=64).contains(&num_witnesses)
+                    && is_addr_readable(hdr_addr + 4, num_witnesses * 8)
+                {
+                    let wt = Box::leak(vec![0usize; num_witnesses + 2].into_boxed_slice());
+                    wt[0] = conf_addr;
+                    for i in 0..num_witnesses {
+                        let wit_field = hdr_addr + 4 + i * 8 + 4;
+                        let wit_rel = unsafe { ptr::read_unaligned(wit_field as *const i32) };
+                        if wit_rel != 0 {
+                            wt[1 + i] = wit_field.wrapping_add(wit_rel as isize as usize);
+                        }
+                    }
+                    return wt.as_ptr().cast::<c_void>();
+                }
             }
         }
         return intern_witness_table(&format!("conf_{conf_addr:#x}")) as *const c_void;
@@ -1218,10 +1268,141 @@ pub extern "C" fn swift_get_witness_table(
     conformance
 }
 
+fn find_macho_header_near(addr: usize) -> Option<usize> {
+    let mut page = addr & !0xFFF;
+    for _ in 0..16384 {
+        if is_addr_readable(page, 32) {
+            let magic = unsafe { ptr::read_unaligned(page as *const u32) };
+            if magic == 0xfeed_facf {
+                return Some(page);
+            }
+        }
+        page = page.checked_sub(0x1000)?;
+    }
+    None
+}
+
+fn find_swift5_proto(header: usize) -> Option<(usize, usize)> {
+    let ncmds = unsafe { ptr::read_unaligned((header + 16) as *const u32) } as usize;
+    let mut cmd_ptr = header + 32;
+    let mut slide: isize = 0;
+    let mut first_seg = true;
+    for _ in 0..ncmds.min(256) {
+        if !is_addr_readable(cmd_ptr, 8) {
+            break;
+        }
+        let cmd = unsafe { ptr::read_unaligned(cmd_ptr as *const u32) };
+        let cmdsize = unsafe { ptr::read_unaligned((cmd_ptr + 4) as *const u32) } as usize;
+        if cmdsize < 8 {
+            break;
+        }
+        if cmd == 0x19 && cmdsize >= 72 && is_addr_readable(cmd_ptr, 72) {
+            let segname = unsafe { std::slice::from_raw_parts((cmd_ptr + 8) as *const u8, 16) };
+            let vmaddr = unsafe { ptr::read_unaligned((cmd_ptr + 24) as *const u64) } as usize;
+            let nsects = unsafe { ptr::read_unaligned((cmd_ptr + 64) as *const u32) } as usize;
+            if first_seg && segname.starts_with(b"__TEXT") {
+                slide = header as isize - vmaddr as isize;
+                first_seg = false;
+            }
+            let mut sect_ptr = cmd_ptr + 72;
+            for _ in 0..nsects.min(256) {
+                if !is_addr_readable(sect_ptr, 80) {
+                    break;
+                }
+                let sname = unsafe { std::slice::from_raw_parts(sect_ptr as *const u8, 16) };
+                if sname.starts_with(b"__swift5_proto\0") {
+                    let va = unsafe { ptr::read_unaligned((sect_ptr + 32) as *const u64) } as usize;
+                    let sz = unsafe { ptr::read_unaligned((sect_ptr + 40) as *const u64) } as usize;
+                    let runtime_addr = (va as isize).checked_add(slide)? as usize;
+                    if runtime_addr >= 0x10000 && sz >= 4 {
+                        return Some((runtime_addr, sz));
+                    }
+                }
+                sect_ptr += 80;
+            }
+        }
+        cmd_ptr += cmdsize;
+    }
+    None
+}
+
 pub extern "C" fn swift_conforms_to_protocol(
-    _type_md: *const c_void,
-    _protocol: *const c_void,
+    type_md: *const c_void,
+    protocol: *const c_void,
 ) -> *const c_void {
+    let md_addr = type_md as usize;
+    let proto_addr = protocol as usize;
+    if !(0x10000..0x0000_8000_0000_0000).contains(&md_addr)
+        || (md_addr & 7) != 0
+        || proto_addr < 0x10000
+        || !is_addr_readable(md_addr, 16)
+    {
+        return ptr::null();
+    }
+    let kind = unsafe { *(type_md.cast::<usize>()) };
+    let desc = match kind {
+        0 => {
+            if !is_addr_readable(md_addr + 0x40, 8) {
+                return ptr::null();
+            }
+            unsafe { *(type_md.cast::<usize>().add(8)) }
+        }
+        0x200 | 0x201 | 0x202 => unsafe { *(type_md.cast::<usize>().add(1)) },
+        _ => return ptr::null(),
+    };
+    if !(0x10000..0x0000_8000_0000_0000).contains(&desc) || (desc & 3) != 0 {
+        return ptr::null();
+    }
+    let Some(header) = find_macho_header_near(desc) else {
+        return ptr::null();
+    };
+    let Some((proto_sect, proto_size)) = find_swift5_proto(header) else {
+        return ptr::null();
+    };
+    let mut off = 0usize;
+    while off + 4 <= proto_size {
+        let field = proto_sect + off;
+        off += 4;
+        if !is_addr_readable(field, 4) {
+            break;
+        }
+        let rel = unsafe { ptr::read_unaligned(field as *const i32) };
+        if rel == 0 {
+            continue;
+        }
+        let conf = field.wrapping_add(rel as isize as usize);
+        if !(0x10000..0x0000_8000_0000_0000).contains(&conf)
+            || (conf & 3) != 0
+            || !is_addr_readable(conf, 16)
+        {
+            continue;
+        }
+        let p_rel = unsafe { ptr::read_unaligned(conf as *const i32) };
+        let t_rel = unsafe { ptr::read_unaligned((conf + 4) as *const i32) };
+        if p_rel == 0 || t_rel == 0 {
+            continue;
+        }
+        let mut p_target = conf.wrapping_add(p_rel as isize as usize);
+        if (p_target & 1) != 0 {
+            let slot = p_target & !1;
+            if is_addr_readable(slot, 8) {
+                p_target = unsafe { ptr::read_unaligned(slot as *const usize) };
+            }
+        }
+        if p_target != proto_addr {
+            continue;
+        }
+        let mut t_target = (conf + 4).wrapping_add(t_rel as isize as usize);
+        if (t_target & 1) != 0 {
+            let slot = t_target & !1;
+            if is_addr_readable(slot, 8) {
+                t_target = unsafe { ptr::read_unaligned(slot as *const usize) };
+            }
+        }
+        if t_target == desc {
+            return swift_get_witness_table(conf as *const c_void, type_md, ptr::null());
+        }
+    }
     ptr::null()
 }
 
@@ -1642,15 +1823,21 @@ pub extern "C" fn swift_init_struct_metadata(
     }
 }
 
-pub(crate) fn is_addr_readable(addr: usize, len: usize) -> bool {
+fn proc_maps_cache() -> &'static std::sync::RwLock<Vec<(usize, usize, bool)>> {
+    static CACHE: OnceLock<std::sync::RwLock<Vec<(usize, usize, bool)>>> = OnceLock::new();
+    CACHE.get_or_init(|| std::sync::RwLock::new(read_proc_maps()))
+}
+
+fn read_proc_maps() -> Vec<(usize, usize, bool)> {
     let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
-        return false;
+        return Vec::new();
     };
-    let end = addr.saturating_add(len);
+    let mut out = Vec::new();
     for line in maps.lines() {
         let mut parts = line.split_whitespace();
-        let Some(range) = parts.next() else { continue };
-        let Some(perms) = parts.next() else { continue };
+        let (Some(range), Some(perms)) = (parts.next(), parts.next()) else {
+            continue;
+        };
         if !perms.starts_with('r') {
             continue;
         }
@@ -1661,39 +1848,62 @@ pub(crate) fn is_addr_readable(addr: usize, len: usize) -> bool {
             usize::from_str_radix(lo_s, 16),
             usize::from_str_radix(hi_s, 16),
         ) {
-            if addr >= lo && end <= hi {
-                return true;
-            }
+            out.push((lo, hi, perms.starts_with("rw")));
         }
     }
-    false
+    out.sort_unstable_by_key(|r| r.0);
+    out
 }
 
-fn is_addr_writable(addr: usize) -> bool {
-    let Ok(maps) = std::fs::read_to_string("/proc/self/maps") else {
+fn check_proc_maps_range(
+    maps: &[(usize, usize, bool)],
+    addr: usize,
+    len: usize,
+    need_write: bool,
+) -> bool {
+    let end = addr.saturating_add(len);
+    let idx = maps.partition_point(|r| r.1 <= addr);
+    if idx >= maps.len() {
         return false;
-    };
-    for line in maps.lines() {
-        let mut parts = line.split_whitespace();
-        let (Some(range), Some(perms)) = (parts.next(), parts.next()) else {
-            continue;
-        };
-        if !perms.starts_with("rw") {
-            continue;
-        }
-        let Some((lo_s, hi_s)) = range.split_once('-') else {
-            continue;
-        };
-        if let (Ok(lo), Ok(hi)) = (
-            usize::from_str_radix(lo_s, 16),
-            usize::from_str_radix(hi_s, 16),
-        ) {
-            if addr >= lo && addr.saturating_add(8) <= hi {
-                return true;
-            }
+    }
+    let (lo, hi, writable) = maps[idx];
+    addr >= lo && end <= hi && (!need_write || writable)
+}
+
+pub(crate) fn is_addr_readable(addr: usize, len: usize) -> bool {
+    if len == 0 || addr == 0 {
+        return false;
+    }
+    let cache = proc_maps_cache();
+    if let Ok(guard) = cache.read() {
+        if check_proc_maps_range(&guard, addr, len, false) {
+            return true;
         }
     }
-    false
+    let fresh = read_proc_maps();
+    let ok = check_proc_maps_range(&fresh, addr, len, false);
+    if let Ok(mut guard) = cache.write() {
+        *guard = fresh;
+    }
+    ok
+}
+
+pub(crate) fn is_addr_writable(addr: usize) -> bool {
+    if addr == 0 {
+        return false;
+    }
+    let cache = proc_maps_cache();
+    if let Ok(guard) = cache.read() {
+        if check_proc_maps_range(&guard, addr, 8, true) {
+            return true;
+        }
+    }
+    let fresh = read_proc_maps();
+    let ok = check_proc_maps_range(&fresh, addr, 8, true);
+    if let Ok(mut guard) = cache.write() {
+        *guard = fresh;
+    }
+    ok
 }
 
 /// Returns the field-offset vector address recorded for a Swift class
@@ -1739,8 +1949,41 @@ pub extern "C" fn swift_init_class_metadata2(
     let mut offset: usize = 16; // Swift heap header: isa (8) + refcounts (8)
     let mut max_align: usize = 7;
     if !super_md.is_null() && (super_md as usize) >= 0x10000 && ((super_md as usize) & 7) == 0 {
-        let super_sz =
-            unsafe { ptr::read_unaligned(super_md.cast::<u8>().add(0x30).cast::<u32>()) } as usize;
+        // Ensure a Swift superclass with SingletonMetadataInitialization is
+        // completed BEFORE reading its instanceSize (otherwise a subclass
+        // initialized first sees stale 0/16 and overlaps superclass ivars!).
+        if super_md != self_md && is_addr_readable(super_md as usize + 0x40, 8) {
+            let super_desc = unsafe { *super_md.cast::<usize>().add(8) };
+            if super_desc >= 0x10000 && (super_desc & 3) == 0 && is_addr_readable(super_desc, 0x38)
+            {
+                let sflags = unsafe { ptr::read_unaligned(super_desc as *const u32) };
+                if (sflags & 0x1F) == 16 && ((sflags >> 16) & 0x3) == 1 {
+                    let _ = crate::stdlib_extra::swift_get_singleton_metadata(
+                        0,
+                        super_desc as *const c_void,
+                    );
+                }
+            }
+        }
+        let mut super_sz = 0usize;
+        if is_addr_readable(super_md as usize + 0x30, 6) {
+            super_sz = unsafe { ptr::read_unaligned(super_md.cast::<u8>().add(0x30).cast::<u32>()) }
+                as usize;
+        }
+        // Also inspect the superclass's ObjC `class_ro_t->instanceSize` (`ro + 8`),
+        // in case it is larger than `super_md + 0x30`.
+        let super_ro_raw = if is_addr_readable(super_md as usize + 0x20, 8) {
+            (unsafe { *super_md.cast::<usize>().add(4) }) & !7usize
+        } else {
+            0
+        };
+        if super_ro_raw >= 0x10000 && is_addr_readable(super_ro_raw + 8, 4) {
+            let super_ro_sz =
+                unsafe { ptr::read_unaligned((super_ro_raw + 8) as *const u32) } as usize;
+            if (16..=4096).contains(&super_ro_sz) && super_ro_sz > super_sz {
+                super_sz = super_ro_sz;
+            }
+        }
         if (16..=4096).contains(&super_sz) {
             offset = super_sz;
         }
@@ -1749,11 +1992,82 @@ pub extern "C" fn swift_init_class_metadata2(
         if super_align <= 63 && (super_align + 1).is_power_of_two() {
             max_align = max_align.max(super_align);
         }
+        // Inherit superclass Swift metadata slots (vtable entries and superclass generic
+        // arguments such as `DefaultKey<T>`'s `T` at +0x68) into any empty slots of `self_md`.
+        if is_addr_readable(super_md as usize, 0x50) && unsafe { *super_md.cast::<usize>() } == 0 {
+            let super_class_sz =
+                unsafe { ptr::read_unaligned(super_md.cast::<u8>().add(0x38).cast::<u32>()) }
+                    as usize;
+            let super_addr_pt =
+                unsafe { ptr::read_unaligned(super_md.cast::<u8>().add(0x3c).cast::<u32>()) }
+                    as usize;
+            let self_class_sz =
+                unsafe { ptr::read_unaligned(self_md.cast::<u8>().add(0x38).cast::<u32>()) }
+                    as usize;
+            let self_addr_pt =
+                unsafe { ptr::read_unaligned(self_md.cast::<u8>().add(0x3c).cast::<u32>()) }
+                    as usize;
+            let super_tail = super_class_sz.saturating_sub(super_addr_pt).min(2048);
+            let self_tail = self_class_sz.saturating_sub(self_addr_pt).min(2048);
+            let copy_end_words = super_tail.min(self_tail) / std::mem::size_of::<usize>();
+            let self_words = self_md.cast::<usize>();
+            let super_words = super_md.cast::<usize>();
+            for w in (0x50 / std::mem::size_of::<usize>())..copy_end_words {
+                unsafe {
+                    if *self_words.add(w) == 0 {
+                        let v = *super_words.add(w);
+                        if v != 0 {
+                            *self_words.add(w) = v;
+                        }
+                    }
+                }
+            }
+        }
     }
+    // Inspect ObjC `class_ro_t->ivars` up front so we can take the max of
+    // `TypeLayout` and compile-time `ivar_t` size/alignment (preventing any
+    // stored-property overlap when a guest passes a smaller fallback VWT) and
+    // propagate computed Swift offsets back into the `__DATA` offset globals.
+    let ro_raw = unsafe { *self_md.cast::<usize>().add(4) } & !7usize;
+    let ivar_table: Option<(*mut u8, *const u8, usize, usize)> = if ro_raw >= 0x10000 {
+        let ro = ro_raw as *mut u8;
+        let ivars_ptr = unsafe { *ro.add(0x30).cast::<*const u8>() };
+        if (ivars_ptr as usize) >= 0x10000 && ((ivars_ptr as usize) & 7) == 0 {
+            let entsize = unsafe { *ivars_ptr.cast::<u32>() } as usize;
+            let count = unsafe { *ivars_ptr.add(4).cast::<u32>() } as usize;
+            if entsize >= 32 && count > 0 && count <= 256 {
+                Some((ro, ivars_ptr, entsize, count))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     if !field_types.is_null() && !field_offsets.is_null() {
         for i in 0..num_fields.min(256) {
             let ft = unsafe { *field_types.add(i) };
-            let (sz, align_mask) = read_safe_type_layout(ft);
+            let (mut sz, mut align_mask) = read_safe_type_layout(ft);
+            if let Some((_, ivars_ptr, entsize, count)) = ivar_table {
+                if i < count {
+                    let ivar_entry = unsafe { ivars_ptr.add(8 + i * entsize) };
+                    let ivar_align_log2 =
+                        unsafe { ptr::read_unaligned(ivar_entry.add(24).cast::<u32>()) } as usize;
+                    let ivar_sz =
+                        unsafe { ptr::read_unaligned(ivar_entry.add(28).cast::<u32>()) } as usize;
+                    if ivar_sz > sz && ivar_sz <= 4096 {
+                        sz = ivar_sz;
+                    }
+                    if ivar_align_log2 <= 6 {
+                        let ivar_mask = (1usize << ivar_align_log2) - 1;
+                        if ivar_mask > align_mask {
+                            align_mask = ivar_mask;
+                        }
+                    }
+                }
+            }
             offset = (offset + align_mask) & !align_mask;
             unsafe { *field_offsets.add(i) = offset };
             offset += sz;
@@ -1771,32 +2085,21 @@ pub extern "C" fn swift_init_class_metadata2(
             max_align as u16,
         );
     }
-    // Propagate computed Swift field offsets into ObjC `class_ro_t->ivars` offset globals
-    // (macOS Swift classes read direct field offsets from those `__DATA` globals).
     if !field_offsets.is_null() {
-        let ro_raw = unsafe { *self_md.cast::<usize>().add(4) } & !7usize;
-        if ro_raw >= 0x10000 {
-            let ro = ro_raw as *mut u8;
-            let ivars_ptr = unsafe { *ro.add(0x30).cast::<*const u8>() };
-            if (ivars_ptr as usize) >= 0x10000 && ((ivars_ptr as usize) & 7) == 0 {
-                let entsize = unsafe { *ivars_ptr.cast::<u32>() } as usize;
-                let count = unsafe { *ivars_ptr.add(4).cast::<u32>() } as usize;
-                if entsize >= 32 && count > 0 && count <= 256 {
-                    let n = count.min(num_fields);
-                    for i in 0..n {
-                        let ivar_entry = unsafe { ivars_ptr.add(8 + i * entsize) };
-                        let offset_var = unsafe { *ivar_entry.cast::<*mut usize>() };
-                        let ov_addr = offset_var as usize;
-                        if ov_addr >= 0x10000 && (ov_addr & 7) == 0 && is_addr_writable(ov_addr) {
-                            let val = unsafe { *field_offsets.add(i) };
-                            unsafe { *offset_var = val };
-                        }
-                    }
-                    if is_addr_writable(ro as usize + 0x08) {
-                        unsafe {
-                            ptr::write_unaligned(ro.add(0x08).cast::<u32>(), final_size as u32);
-                        }
-                    }
+        if let Some((ro, ivars_ptr, entsize, count)) = ivar_table {
+            let n = count.min(num_fields);
+            for i in 0..n {
+                let ivar_entry = unsafe { ivars_ptr.add(8 + i * entsize) };
+                let offset_var = unsafe { *ivar_entry.cast::<*mut usize>() };
+                let ov_addr = offset_var as usize;
+                if ov_addr >= 0x10000 && (ov_addr & 7) == 0 && is_addr_writable(ov_addr) {
+                    let val = unsafe { *field_offsets.add(i) };
+                    unsafe { *offset_var = val };
+                }
+            }
+            if is_addr_writable(ro as usize + 0x08) {
+                unsafe {
+                    ptr::write_unaligned(ro.add(0x08).cast::<u32>(), final_size as u32);
                 }
             }
         }
