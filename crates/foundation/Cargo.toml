@@ -16,5 +16,5 @@ tracing.workspace = true
 unloved-corefoundation.workspace = true
 unloved-darwin.workspace = true
 unloved-objc.workspace = true
-quick-xml = "0.41"
+quick-xml = "0.43"
 plist = "1"
