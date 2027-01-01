@@ -2541,7 +2541,7 @@ dependencies = [
  "apfs",
  "flate2",
  "lzfse_rust",
- "quick-xml 0.41.0",
+ "quick-xml 0.43.0",
  "serde",
  "thiserror 2.0.21",
  "tracing",
@@ -2577,7 +2577,7 @@ version = "0.3.0"
 dependencies = [
  "libc",
  "plist",
- "quick-xml 0.41.0",
+ "quick-xml 0.43.0",
  "thiserror 2.0.21",
  "tracing",
  "unloved-corefoundation",
