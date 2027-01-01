@@ -441,7 +441,7 @@ pub(crate) extern "C" fn nswindow_set_content_view_controller(this: Id, _cmd: Se
         if !view.is_null() {
             nswindow_set_content_view(this, ptr::null(), view);
         }
-        send0(vc, sel_register_name(c"viewDidLoad".as_ptr()));
+        crate::quartzcore::call_view_did_load_once(vc);
         send0(vc, sel_register_name(c"viewWillAppear".as_ptr()));
         send0(vc, sel_register_name(c"viewDidAppear".as_ptr()));
     }
@@ -815,9 +815,15 @@ pub(crate) fn register_nswindow() {
                 nswindow_scale_factor as *const () as usize,
             ),
         ],
-        &[(
-            "windowWithContentViewController:",
-            nswindow_with_content_view_controller as *const () as usize,
-        )],
+        &[
+            (
+                "windowWithContentViewController:",
+                nswindow_with_content_view_controller as *const () as usize,
+            ),
+            (
+                "userTabbingPreference",
+                nswindow_false as *const () as usize,
+            ),
+        ],
     );
 }

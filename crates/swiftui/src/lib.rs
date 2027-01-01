@@ -497,6 +497,48 @@ extern "C" fn obs_registrar_did_set(obj: usize, key_path: usize) {
     let _ = observation_notify_change(obj, key_path);
 }
 
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+extern "C" fn obs_registrar_with_mutation() {
+    // Swift `swiftcc` x86_64 ABI for:
+    //   ObservationRegistrar.withMutation<T, Member, MutationResult>(
+    //       of subject: T, keyPath: KeyPath<T, Member>, _ mutation: () throws -> MutationResult
+    //   ) rethrows -> MutationResult
+    // Entry registers: rax = sret (if indirect), rdi = &subject, rsi = keyPath,
+    //   rdx = mutation fn ptr, rcx = mutation closure context, r12 = swifterror, r13 = registrar.
+    core::arch::naked_asm!(
+        "push r13",
+        "push rdi",
+        "push rsi",
+        "mov r13, rcx",
+        "call rdx",
+        "test r12, r12",
+        "jnz 2f",
+        "push rax",
+        "push rdx",
+        "mov rdi, [rsp + 24]",
+        "mov rsi, [rsp + 16]",
+        "call {did_set}",
+        "pop rdx",
+        "pop rax",
+        "2:",
+        "pop rsi",
+        "pop rdi",
+        "pop r13",
+        "ret",
+        did_set = sym obs_registrar_did_set,
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+extern "C" fn obs_with_observation_tracking() {
+    // Swift `swiftcc` x86_64 ABI for:
+    //   withObservationTracking<T>(_ apply: () -> T, onChange: @autoclosure () -> @Sendable () -> Void) -> T
+    // Entry registers: rax = sret (if indirect), rdi = apply fn ptr, rsi = apply closure context.
+    core::arch::naked_asm!("push r13", "mov r13, rsi", "call rdi", "pop r13", "ret",);
+}
+
 /// Resolves `SwiftUI.framework` and `libswiftObservation.dylib` symbols.
 #[must_use]
 pub fn resolve_swiftui_symbol(symbol_name: &str) -> Option<usize> {
@@ -507,10 +549,28 @@ pub fn resolve_swiftui_symbol(symbol_name: &str) -> Option<usize> {
         let addr = match normalized {
             "$s11Observation0A9RegistrarVACycfC" => obs_registrar_init as *const () as usize,
             "$s11Observation0A9RegistrarV6access_7keyPathyx_s03KeyE0Cyxq_GtAA10ObservableRzr0_lF"
-            | "$s11Observation0A9RegistrarV7willSet_7keyPathyx_s03KeyF0Cyxq_GtAA10ObservableRzr0_lF"
-            | "$s11Observation0A9RegistrarV12withMutation2of7keyPath_q0_x_s03KeyG0Cyxq_Gq0_yKXEtKAA10ObservableRzr1_lF"
-            | "$s11Observation04withA8Tracking_8onChangexxyXE_yyYbcyXKtlF" => {
+            | "$s11Observation0A9RegistrarV7willSet_7keyPathyx_s03KeyF0Cyxq_GtAA10ObservableRzr0_lF" => {
                 obs_registrar_noop as *const () as usize
+            }
+            "$s11Observation0A9RegistrarV12withMutation2of7keyPath_q0_x_s03KeyG0Cyxq_Gq0_yKXEtKAA10ObservableRzr1_lF" => {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    obs_registrar_with_mutation as *const () as usize
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    obs_registrar_noop as *const () as usize
+                }
+            }
+            "$s11Observation04withA8Tracking_8onChangexxyXE_yyYbcyXKtlF" => {
+                #[cfg(target_arch = "x86_64")]
+                {
+                    obs_with_observation_tracking as *const () as usize
+                }
+                #[cfg(not(target_arch = "x86_64"))]
+                {
+                    obs_registrar_noop as *const () as usize
+                }
             }
             "$s11Observation0A9RegistrarV6didSet_7keyPathyx_s03KeyF0Cyxq_GtAA10ObservableRzr0_lF" => {
                 obs_registrar_did_set as *const () as usize

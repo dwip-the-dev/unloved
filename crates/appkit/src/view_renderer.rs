@@ -95,10 +95,21 @@ struct ClickHit {
     segment_idx: Option<isize>,
 }
 
+#[derive(Clone, Debug, Default)]
+struct TextEditorState {
+    cursor_byte: usize,
+    sel_anchor: Option<usize>,
+    scroll_y: f64,
+    // Last painted viewport metrics: (x, y, w, h, gutter_w, line_h, font_size)
+    viewport: Option<(f64, f64, f64, f64, f64, f64, f32)>,
+}
+
 struct PropsStore {
     props: HashMap<usize, ViewProps>,
     hits: Vec<ClickHit>,
     layer_to_view: HashMap<usize, usize>,
+    editor_states: HashMap<usize, TextEditorState>,
+    active_text_view: usize,
 }
 
 fn store() -> &'static Mutex<PropsStore> {
@@ -108,8 +119,38 @@ fn store() -> &'static Mutex<PropsStore> {
             props: HashMap::new(),
             hits: Vec::new(),
             layer_to_view: HashMap::new(),
+            editor_states: HashMap::new(),
+            active_text_view: 0,
         })
     })
+}
+
+/// Sets text directly on descendant `NSTextView` nodes under `root_view`.
+pub fn set_text_on_descendant_text_views(root_view: usize, text: &str) {
+    if root_view == 0 {
+        return;
+    }
+    fn walk(view_id: usize, text: &str, depth: usize) {
+        if depth > 12 || view_id == 0 {
+            return;
+        }
+        if is_kind_of(view_id, "NSTextView") {
+            update_props(view_id, |p| {
+                p.string_value = Some(text.to_string());
+            });
+            return;
+        }
+        let subviews = crate::state::state()
+            .lock()
+            .ok()
+            .and_then(|st| st.view_data.get(&view_id).map(|v| v.subviews.clone()))
+            .unwrap_or_default();
+        let props = get_props(view_id);
+        for c in effective_children(view_id, &props, &subviews) {
+            walk(c, text, depth + 1);
+        }
+    }
+    walk(root_view, text, 0);
 }
 
 pub fn update_props(view_id: usize, f: impl FnOnce(&mut ViewProps)) {
@@ -119,6 +160,42 @@ pub fn update_props(view_id: usize, f: impl FnOnce(&mut ViewProps)) {
     if let Ok(mut st) = store().lock() {
         let entry = st.props.entry(view_id).or_default();
         f(entry);
+        DIRTY.store(true, Ordering::Release);
+    }
+}
+
+fn find_scroll_or_text(
+    view_id: usize,
+    depth: usize,
+    view_lookup: &impl Fn(usize) -> Option<(CGRect, Vec<usize>)>,
+) -> bool {
+    if depth > 10 || view_id == 0 {
+        return false;
+    }
+    if is_kind_of(view_id, "NSScrollView") || is_kind_of(view_id, "NSTextView") {
+        return true;
+    }
+    let props = get_props(view_id);
+    let subs = view_lookup(view_id).map(|(_, s)| s).unwrap_or_default();
+    let children = effective_children(view_id, &props, &subs);
+    children
+        .into_iter()
+        .any(|c| find_scroll_or_text(c, depth + 1, view_lookup))
+}
+
+/// Replaces `old_id` with `new_id` in every view's `arranged_subviews` list.
+pub fn replace_child_everywhere(old_id: usize, new_id: usize) {
+    if old_id == 0 || old_id == new_id {
+        return;
+    }
+    if let Ok(mut st) = store().lock() {
+        for p in st.props.values_mut() {
+            for slot in &mut p.arranged_subviews {
+                if *slot == old_id {
+                    *slot = new_id;
+                }
+            }
+        }
         DIRTY.store(true, Ordering::Release);
     }
 }
@@ -221,9 +298,178 @@ pub fn handle_click_by_title(title: &str) -> bool {
     false
 }
 
+fn clamp_char_boundary(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn prev_char_boundary(s: &str, idx: usize) -> usize {
+    let idx = clamp_char_boundary(s, idx);
+    if idx == 0 {
+        return 0;
+    }
+    s[..idx]
+        .char_indices()
+        .next_back()
+        .map(|(i, _)| i)
+        .unwrap_or(0)
+}
+
+fn next_char_boundary(s: &str, idx: usize) -> usize {
+    let idx = clamp_char_boundary(s, idx);
+    if idx >= s.len() {
+        return s.len();
+    }
+    s[idx..]
+        .char_indices()
+        .nth(1)
+        .map(|(i, _)| idx + i)
+        .unwrap_or(s.len())
+}
+
+fn editor_lines(text: &str) -> Vec<(usize, usize, &str)> {
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    for (idx, ch) in text.char_indices() {
+        if ch == '\n' {
+            out.push((start, idx, &text[start..idx]));
+            start = idx + 1;
+        }
+    }
+    out.push((start, text.len(), &text[start..]));
+    out
+}
+
+fn byte_to_line_col(text: &str, byte_idx: usize) -> (usize, usize) {
+    let b = clamp_char_boundary(text, byte_idx);
+    let lines = editor_lines(text);
+    for (li, &(start, end, _)) in lines.iter().enumerate() {
+        if b <= end || li + 1 == lines.len() {
+            return (li, b.saturating_sub(start));
+        }
+    }
+    (0, 0)
+}
+
+fn selected_range(st: &TextEditorState, text_len: usize) -> Option<(usize, usize)> {
+    let a = st.sel_anchor?;
+    let c = st.cursor_byte.min(text_len);
+    let a = a.min(text_len);
+    if a == c {
+        None
+    } else {
+        Some((a.min(c), a.max(c)))
+    }
+}
+
+fn byte_at_point(
+    text: &str,
+    vp: (f64, f64, f64, f64, f64, f64, f32),
+    scroll_y: f64,
+    x: f64,
+    y: f64,
+) -> usize {
+    let (vx, vy, _vw, _vh, gutter_w, line_h, font_size) = vp;
+    let lines = editor_lines(text);
+    let rel_y = (y - (vy + 8.0) + scroll_y).max(0.0);
+    let li = ((rel_y / line_h).floor() as usize).min(lines.len().saturating_sub(1));
+    let (start, end, line_str) = lines[li];
+    let text_x = vx + gutter_w + 10.0;
+    let rel_x = (x - text_x).max(0.0);
+    if rel_x <= 0.0 || line_str.is_empty() {
+        return start;
+    }
+    let mut best_byte = start;
+    let mut prev_w = 0.0;
+    for (off, ch) in line_str.char_indices() {
+        let next_off = off + ch.len_utf8();
+        let w = measure_text(&line_str[..next_off], font_size);
+        let mid = (prev_w + w) * 0.5;
+        if rel_x < mid {
+            return start + off;
+        }
+        best_byte = start + next_off;
+        prev_w = w;
+    }
+    best_byte.min(end)
+}
+
+fn word_bounds(text: &str, pos: usize) -> (usize, usize) {
+    let p = clamp_char_boundary(text, pos);
+    let is_word = |c: char| c.is_alphanumeric() || c == '_';
+    let mut start = p;
+    for (i, ch) in text[..p].char_indices().rev() {
+        if is_word(ch) {
+            start = i;
+        } else {
+            break;
+        }
+    }
+    let mut end = p;
+    for (i, ch) in text[p..].char_indices() {
+        if is_word(ch) {
+            end = p + i + ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    (start, end)
+}
+
+fn hit_text_view(x: f64, y: f64) -> Option<(usize, (f64, f64, f64, f64, f64, f64, f32))> {
+    let st = store().lock().ok()?;
+    for (&tv_id, es) in &st.editor_states {
+        if let Some(vp) = es.viewport {
+            let (vx, vy, vw, vh, _, _, _) = vp;
+            if x >= vx && x <= vx + vw && y >= vy && y <= vy + vh {
+                return Some((tv_id, vp));
+            }
+        }
+    }
+    None
+}
+
+fn ensure_caret_visible(es: &mut TextEditorState, text: &str) {
+    let Some((_vx, _vy, _vw, vh, _gw, line_h, _fs)) = es.viewport else {
+        return;
+    };
+    let (li, _) = byte_to_line_col(text, es.cursor_byte);
+    let top = li as f64 * line_h;
+    let bot = top + line_h;
+    let visible_h = (vh - 16.0).max(line_h);
+    if top < es.scroll_y {
+        es.scroll_y = top;
+    } else if bot > es.scroll_y + visible_h {
+        es.scroll_y = (bot - visible_h).max(0.0);
+    }
+}
+
+fn apply_text_edit(tv_id: usize, text: &str, new_cursor: usize) {
+    let owned = text.to_string();
+    crate::quartzcore::update_text_view_storage(tv_id, &owned);
+    if let Ok(mut st) = store().lock() {
+        st.props.entry(tv_id).or_default().string_value = Some(owned.clone());
+        let es = st.editor_states.entry(tv_id).or_default();
+        es.cursor_byte = clamp_char_boundary(&owned, new_cursor);
+        es.sel_anchor = None;
+        ensure_caret_visible(es, &owned);
+        DIRTY.store(true, Ordering::Release);
+    }
+}
+
 /// Dispatches a real click into the guest `NSButton` / `NSControl`'s
-/// `target`/`action` handler if `(x, y)` hits a rendered control.
+/// `target`/`action` handler if `(x, y)` hits a rendered control, or focuses
+/// and positions the caret inside an `NSTextView`.
 pub fn handle_click(x: f64, y: f64) -> bool {
+    handle_click_ext(x, y, 1)
+}
+
+/// Extended click handler supporting single-click caret placement, double-click
+/// word selection, and triple-click line selection in `NSTextView`.
+pub fn handle_click_ext(x: f64, y: f64, click_count: u32) -> bool {
     let hit = store().lock().ok().and_then(|st| {
         st.hits
             .iter()
@@ -231,37 +477,417 @@ pub fn handle_click(x: f64, y: f64) -> bool {
             .find(|h| x >= h.x && x <= h.x + h.w && y >= h.y && y <= h.y + h.h)
             .cloned()
     });
-    let Some(h) = hit else {
-        return false;
-    };
-    if let Some(seg) = h.segment_idx {
-        update_props(h.view_id, |p| p.state = seg);
-    }
-    // Also dispatch `mouseDown:` for custom clickable rows (e.g. sidebar MenuItem).
-    if h.target != 0 && h.action != 0 {
-        tracing::info!(
-            "Dispatching AppKit control click view={:#x} target={:#x} action={:#x}",
-            h.view_id,
-            h.target,
-            h.action
-        );
-        let send: extern "C" fn(Id, Sel, Id) = unsafe {
-            std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
-        };
-        send(h.target as Id, h.action as Sel, h.view_id as Id);
-        mark_dirty();
-        return true;
-    }
-    if h.view_id != 0 {
-        let sel = unloved_objc::sel_register_name(c"mouseDown:".as_ptr());
-        if unloved_objc::objc_lookup_imp_quiet(h.view_id as Id, sel) != 0 {
+    if let Some(h) = hit {
+        if let Some(seg) = h.segment_idx {
+            update_props(h.view_id, |p| p.state = seg);
+        }
+        // Also dispatch `mouseDown:` for custom clickable rows (e.g. sidebar MenuItem).
+        if h.target != 0 && h.action != 0 {
+            tracing::info!(
+                "Dispatching AppKit control click view={:#x} target={:#x} action={:#x}",
+                h.view_id,
+                h.target,
+                h.action
+            );
             let send: extern "C" fn(Id, Sel, Id) = unsafe {
                 std::mem::transmute(
                     unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize,
                 )
             };
-            send(h.view_id as Id, sel, std::ptr::null_mut());
+            send(h.target as Id, h.action as Sel, h.view_id as Id);
             mark_dirty();
+            return true;
+        }
+        if h.view_id != 0 {
+            let sel = unloved_objc::sel_register_name(c"mouseDown:".as_ptr());
+            if unloved_objc::objc_lookup_imp_quiet(h.view_id as Id, sel) != 0 {
+                let send: extern "C" fn(Id, Sel, Id) = unsafe {
+                    std::mem::transmute(
+                        unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize,
+                    )
+                };
+                send(h.view_id as Id, sel, std::ptr::null_mut());
+                mark_dirty();
+                return true;
+            }
+        }
+        return false;
+    }
+    if let Some((tv_id, vp)) = hit_text_view(x, y) {
+        if let Ok(mut st) = store().lock() {
+            let text = st
+                .props
+                .get(&tv_id)
+                .and_then(|p| p.string_value.clone())
+                .unwrap_or_default();
+            st.active_text_view = tv_id;
+            let es = st.editor_states.entry(tv_id).or_default();
+            let pos = byte_at_point(&text, vp, es.scroll_y, x, y);
+            match click_count {
+                2 => {
+                    let (a, b) = word_bounds(&text, pos);
+                    es.sel_anchor = Some(a);
+                    es.cursor_byte = b;
+                }
+                3.. => {
+                    let (li, _) = byte_to_line_col(&text, pos);
+                    let lines = editor_lines(&text);
+                    let (ls, le, _) = lines[li];
+                    es.sel_anchor = Some(ls);
+                    es.cursor_byte = (le + 1).min(text.len());
+                }
+                _ => {
+                    es.cursor_byte = pos;
+                    es.sel_anchor = None;
+                }
+            }
+            DIRTY.store(true, Ordering::Release);
+            return true;
+        }
+    }
+    false
+}
+
+/// Extends the active `NSTextView` selection while dragging the mouse.
+pub fn handle_drag(x: f64, y: f64) -> bool {
+    let Ok(mut st) = store().lock() else {
+        return false;
+    };
+    let tv_id = st.active_text_view;
+    if tv_id == 0 {
+        return false;
+    }
+    let Some(vp) = st.editor_states.get(&tv_id).and_then(|e| e.viewport) else {
+        return false;
+    };
+    let text = st
+        .props
+        .get(&tv_id)
+        .and_then(|p| p.string_value.clone())
+        .unwrap_or_default();
+    let es = st.editor_states.entry(tv_id).or_default();
+    let pos = byte_at_point(&text, vp, es.scroll_y, x, y);
+    if es.sel_anchor.is_none() {
+        es.sel_anchor = Some(es.cursor_byte);
+    }
+    if es.cursor_byte != pos {
+        es.cursor_byte = pos;
+        ensure_caret_visible(es, &text);
+        DIRTY.store(true, Ordering::Release);
+        return true;
+    }
+    false
+}
+
+/// Scrolls the hovered or active `NSTextView` vertically by `dy` pixels/lines.
+pub fn handle_scroll(x: f64, y: f64, dy: f64) -> bool {
+    let target = hit_text_view(x, y).map(|(id, _)| id).or_else(|| {
+        store().lock().ok().and_then(|st| {
+            if st.active_text_view != 0 {
+                Some(st.active_text_view)
+            } else {
+                st.editor_states.keys().next().copied()
+            }
+        })
+    });
+    let Some(tv_id) = target else {
+        return false;
+    };
+    let Ok(mut st) = store().lock() else {
+        return false;
+    };
+    let text = st
+        .props
+        .get(&tv_id)
+        .and_then(|p| p.string_value.clone())
+        .unwrap_or_default();
+    let es = st.editor_states.entry(tv_id).or_default();
+    let Some((_vx, _vy, _vw, vh, _gw, line_h, _fs)) = es.viewport else {
+        return false;
+    };
+    let total_lines = editor_lines(&text).len();
+    let content_h = total_lines as f64 * line_h + 16.0;
+    let max_scroll = (content_h - vh).max(0.0);
+    let delta = if dy.abs() <= 5.0 {
+        dy * line_h * 3.0
+    } else {
+        dy
+    };
+    let next = (es.scroll_y - delta).clamp(0.0, max_scroll);
+    if (next - es.scroll_y).abs() > 0.01 {
+        es.scroll_y = next;
+        DIRTY.store(true, Ordering::Release);
+        return true;
+    }
+    false
+}
+
+/// Handles keyboard input for the active `NSTextView` (typing, deletion,
+/// navigation, selection, clipboard shortcuts, and Cmd/Ctrl+S save).
+pub fn handle_key_down(
+    key_code: u16,
+    chars: &str,
+    chars_no_mods: &str,
+    modifier_flags: u64,
+) -> bool {
+    let (tv_id, mut text, cur, anchor, vp) = {
+        let Ok(st) = store().lock() else {
+            return false;
+        };
+        let id = if st.active_text_view != 0 {
+            st.active_text_view
+        } else if let Some(&first) = st.editor_states.keys().next() {
+            first
+        } else {
+            return false;
+        };
+        let txt = st
+            .props
+            .get(&id)
+            .and_then(|p| p.string_value.clone())
+            .unwrap_or_default();
+        let es = st.editor_states.get(&id).cloned().unwrap_or_default();
+        (id, txt, es.cursor_byte, es.sel_anchor, es.viewport)
+    };
+    let cur = clamp_char_boundary(&text, cur);
+    let sel = anchor.and_then(|a| {
+        let a = clamp_char_boundary(&text, a);
+        if a == cur {
+            None
+        } else {
+            Some((a.min(cur), a.max(cur)))
+        }
+    });
+    let shift = (modifier_flags & (1 << 17)) != 0;
+    let ctrl_or_cmd = (modifier_flags & (1 << 18)) != 0 || (modifier_flags & (1 << 20)) != 0;
+
+    let set_caret = |pos: usize, keep_anchor: bool| {
+        if let Ok(mut st) = store().lock() {
+            st.active_text_view = tv_id;
+            let es = st.editor_states.entry(tv_id).or_default();
+            let clamped = clamp_char_boundary(&text, pos);
+            if keep_anchor {
+                if es.sel_anchor.is_none() {
+                    es.sel_anchor = Some(cur);
+                }
+            } else {
+                es.sel_anchor = None;
+            }
+            es.cursor_byte = clamped;
+            ensure_caret_visible(es, &text);
+            DIRTY.store(true, Ordering::Release);
+        }
+    };
+
+    if ctrl_or_cmd {
+        let lower = chars_no_mods.to_ascii_lowercase();
+        match lower.as_str() {
+            "a" => {
+                if let Ok(mut st) = store().lock() {
+                    st.active_text_view = tv_id;
+                    let es = st.editor_states.entry(tv_id).or_default();
+                    es.sel_anchor = Some(0);
+                    es.cursor_byte = text.len();
+                    DIRTY.store(true, Ordering::Release);
+                }
+                return true;
+            }
+            "c" => {
+                if let Some((a, b)) = sel {
+                    crate::pasteboard::set_text_internal(
+                        "public.utf8-plain-text",
+                        &text[a..b],
+                        true,
+                    );
+                }
+                return true;
+            }
+            "x" => {
+                if let Some((a, b)) = sel {
+                    crate::pasteboard::set_text_internal(
+                        "public.utf8-plain-text",
+                        &text[a..b],
+                        true,
+                    );
+                    text.replace_range(a..b, "");
+                    apply_text_edit(tv_id, &text, a);
+                }
+                return true;
+            }
+            "v" => {
+                crate::pasteboard::poll_host_clipboard();
+                if let Some(clip) = crate::pasteboard::get_text_internal("public.utf8-plain-text") {
+                    let (a, b) = sel.unwrap_or((cur, cur));
+                    let normalized = clip.replace("\r\n", "\n").replace('\r', "\n");
+                    text.replace_range(a..b, &normalized);
+                    apply_text_edit(tv_id, &text, a + normalized.len());
+                }
+                return true;
+            }
+            "s" => {
+                if let Some(path) = crate::quartzcore::current_document_file_path() {
+                    if let Err(err) = std::fs::write(&path, text.as_bytes()) {
+                        tracing::warn!("Failed saving {path}: {err}");
+                    } else {
+                        tracing::info!("Saved document to {path}");
+                    }
+                }
+                return true;
+            }
+            _ => {}
+        }
+        // Cmd+Left/Right = line start/end, Cmd+Up/Down = document start/end.
+        match key_code {
+            123 => {
+                let (li, _) = byte_to_line_col(&text, cur);
+                let ls = editor_lines(&text)[li].0;
+                set_caret(ls, shift);
+                return true;
+            }
+            124 => {
+                let (li, _) = byte_to_line_col(&text, cur);
+                let le = editor_lines(&text)[li].1;
+                set_caret(le, shift);
+                return true;
+            }
+            126 => {
+                set_caret(0, shift);
+                return true;
+            }
+            125 => {
+                set_caret(text.len(), shift);
+                return true;
+            }
+            _ => return false,
+        }
+    }
+
+    match key_code {
+        51 => {
+            // Backspace
+            if let Some((a, b)) = sel {
+                text.replace_range(a..b, "");
+                apply_text_edit(tv_id, &text, a);
+            } else if cur > 0 {
+                let prev = prev_char_boundary(&text, cur);
+                text.replace_range(prev..cur, "");
+                apply_text_edit(tv_id, &text, prev);
+            }
+            return true;
+        }
+        117 => {
+            // Forward delete
+            if let Some((a, b)) = sel {
+                text.replace_range(a..b, "");
+                apply_text_edit(tv_id, &text, a);
+            } else if cur < text.len() {
+                let next = next_char_boundary(&text, cur);
+                text.replace_range(cur..next, "");
+                apply_text_edit(tv_id, &text, cur);
+            }
+            return true;
+        }
+        36 | 76 => {
+            let (a, b) = sel.unwrap_or((cur, cur));
+            text.replace_range(a..b, "\n");
+            apply_text_edit(tv_id, &text, a + 1);
+            return true;
+        }
+        48 => {
+            let (a, b) = sel.unwrap_or((cur, cur));
+            text.replace_range(a..b, "\t");
+            apply_text_edit(tv_id, &text, a + 1);
+            return true;
+        }
+        123 => {
+            // Left arrow
+            let target = if !shift {
+                sel.map(|(a, _)| a)
+                    .unwrap_or_else(|| prev_char_boundary(&text, cur))
+            } else {
+                prev_char_boundary(&text, cur)
+            };
+            set_caret(target, shift);
+            return true;
+        }
+        124 => {
+            // Right arrow
+            let target = if !shift {
+                sel.map(|(_, b)| b)
+                    .unwrap_or_else(|| next_char_boundary(&text, cur))
+            } else {
+                next_char_boundary(&text, cur)
+            };
+            set_caret(target, shift);
+            return true;
+        }
+        126 | 125 => {
+            // Up / Down arrow
+            let lines = editor_lines(&text);
+            let (li, col_bytes) = byte_to_line_col(&text, cur);
+            let target_li = if key_code == 126 {
+                li.saturating_sub(1)
+            } else {
+                (li + 1).min(lines.len().saturating_sub(1))
+            };
+            let char_col = text[lines[li].0..lines[li].0 + col_bytes].chars().count();
+            let (ts, te, tline) = lines[target_li];
+            let new_off = tline
+                .char_indices()
+                .nth(char_col)
+                .map(|(i, _)| i)
+                .unwrap_or(tline.len());
+            set_caret((ts + new_off).min(te), shift);
+            return true;
+        }
+        115 => {
+            // Home
+            let (li, _) = byte_to_line_col(&text, cur);
+            let ls = editor_lines(&text)[li].0;
+            set_caret(ls, shift);
+            return true;
+        }
+        119 => {
+            // End
+            let (li, _) = byte_to_line_col(&text, cur);
+            let le = editor_lines(&text)[li].1;
+            set_caret(le, shift);
+            return true;
+        }
+        116 | 121 => {
+            // PageUp / PageDown
+            let lines = editor_lines(&text);
+            let (li, col_bytes) = byte_to_line_col(&text, cur);
+            let page_lines = vp
+                .map(|(_, _, _, vh, _, lh, _)| ((vh - 16.0) / lh).max(1.0) as usize)
+                .unwrap_or(20);
+            let target_li = if key_code == 116 {
+                li.saturating_sub(page_lines)
+            } else {
+                (li + page_lines).min(lines.len().saturating_sub(1))
+            };
+            let char_col = text[lines[li].0..lines[li].0 + col_bytes].chars().count();
+            let (ts, te, tline) = lines[target_li];
+            let new_off = tline
+                .char_indices()
+                .nth(char_col)
+                .map(|(i, _)| i)
+                .unwrap_or(tline.len());
+            set_caret((ts + new_off).min(te), shift);
+            return true;
+        }
+        _ => {}
+    }
+
+    if !chars.is_empty() && !chars.chars().all(|c| c.is_control()) {
+        let filtered: String = chars
+            .chars()
+            .filter(|c| !c.is_control() || *c == '\t' || *c == '\n')
+            .collect();
+        if !filtered.is_empty() {
+            let (a, b) = sel.unwrap_or((cur, cur));
+            text.replace_range(a..b, &filtered);
+            apply_text_edit(tv_id, &text, a + filtered.len());
             return true;
         }
     }
@@ -404,7 +1030,17 @@ fn fill_rounded_bordered(
 }
 
 fn stroke_rounded(fb: &mut Framebuffer, x: f64, y: f64, w: f64, h: f64, r: f64, c: Rgba) {
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
     let r = r.min(w * 0.5).min(h * 0.5).max(0.0);
+    if r <= 0.0 {
+        fill_rect(fb, x, y, w, 1.0, c);
+        fill_rect(fb, x, y + (h - 1.0).max(0.0), w, 1.0, c);
+        fill_rect(fb, x, y, 1.0, h, c);
+        fill_rect(fb, x + (w - 1.0).max(0.0), y, 1.0, h, c);
+        return;
+    }
     let fw = fb.width() as i32;
     let fh = fb.height() as i32;
     let x0 = (x.floor() as i32).max(0);
@@ -906,11 +1542,188 @@ fn paint_node(
 
     // Native AppKit controls (matching subclasses as well as base classes).
     let children = effective_children(view_id, &props, subviews);
+    if is_kind_of(view_id, "NSScrollView") || is_kind_of(view_id, "BidiScrollView") {
+        // Real scroll view document surface (used by NSTextView + LineNumberView).
+        fn find_descendant_of_kind(
+            root: usize,
+            kind: &str,
+            depth: usize,
+            view_lookup: &impl Fn(usize) -> Option<(CGRect, Vec<usize>)>,
+        ) -> Option<usize> {
+            if depth > 4 {
+                return None;
+            }
+            let p = get_props(root);
+            let subs = view_lookup(root).map(|(_, s)| s).unwrap_or_default();
+            for c in effective_children(root, &p, &subs) {
+                if is_kind_of(c, kind) {
+                    return Some(c);
+                }
+                if let Some(found) = find_descendant_of_kind(c, kind, depth + 1, view_lookup) {
+                    return Some(found);
+                }
+            }
+            None
+        }
+        let text_child = find_descendant_of_kind(view_id, "NSTextView", 0, view_lookup);
+        let ruler_child = find_descendant_of_kind(view_id, "NSRulerView", 0, view_lookup);
+        if let Some(tv) = text_child {
+            let tv_props = get_props(tv);
+            let tv_text = tv_props.string_value.unwrap_or_default();
+            let sz = tv_props.font_size.unwrap_or(13.0);
+            let line_h = f64::from(sz) * 1.45;
+            let gutter_w = if ruler_child.is_some() { 42.0 } else { 0.0 };
+            let lines = editor_lines(&tv_text);
+            let line_count = lines.len().max(1);
+            let content_h = line_count as f64 * line_h + 16.0;
+            let max_scroll = (content_h - h).max(0.0);
+
+            let (scroll_y, cursor_byte, sel_range, is_active) = {
+                let mut st = store().lock().ok();
+                if let Some(ref mut s) = st {
+                    if s.active_text_view == 0 {
+                        s.active_text_view = tv;
+                    }
+                    let es = s.editor_states.entry(tv).or_default();
+                    es.viewport = Some((x, y, w, h, gutter_w, line_h, sz));
+                    es.scroll_y = es.scroll_y.clamp(0.0, max_scroll);
+                    es.cursor_byte = clamp_char_boundary(&tv_text, es.cursor_byte);
+                    let sr = selected_range(es, tv_text.len());
+                    (es.scroll_y, es.cursor_byte, sr, s.active_text_view == tv)
+                } else {
+                    (0.0, 0, None, false)
+                }
+            };
+
+            let (caret_line, caret_col_bytes) = byte_to_line_col(&tv_text, cursor_byte);
+            fill_rect(fb, x, y, w, h, Rgba(255, 255, 255, 255));
+            stroke_rounded(fb, x, y, w, h, 0.0, Rgba(218, 222, 230, 255));
+
+            let first_vis = (scroll_y / line_h).floor().max(0.0) as usize;
+            let vis_count = ((h / line_h).ceil() as usize) + 2;
+            let tx = x + gutter_w + 10.0;
+            let text_top = y + 8.0 - (scroll_y - first_vis as f64 * line_h);
+
+            // Subtle active-line highlight.
+            if is_active && caret_line >= first_vis && caret_line < first_vis + vis_count {
+                let ay = text_top + (caret_line - first_vis) as f64 * line_h;
+                if ay + line_h > y && ay < y + h {
+                    fill_rect(
+                        fb,
+                        x + gutter_w + 1.0,
+                        ay.max(y),
+                        (w - gutter_w - 2.0).max(0.0),
+                        line_h.min(y + h - ay.max(y)),
+                        Rgba(242, 246, 255, 255),
+                    );
+                }
+            }
+
+            if gutter_w > 0.0 {
+                fill_rect(fb, x, y, gutter_w, h, Rgba(246, 247, 250, 255));
+                fill_rect(fb, x + gutter_w, y, 1.0, h, Rgba(222, 226, 234, 255));
+                for idx in first_vis..line_count.min(first_vis + vis_count) {
+                    let ly = text_top + (idx - first_vis) as f64 * line_h;
+                    if ly + line_h < y || ly > y + h {
+                        continue;
+                    }
+                    let num = (idx + 1).to_string();
+                    let nsz = sz.min(12.0);
+                    let nw = measure_text(&num, nsz);
+                    let col = if is_active && idx == caret_line {
+                        Rgba(60, 68, 82, 255)
+                    } else {
+                        Rgba(140, 146, 158, 255)
+                    };
+                    draw_text(
+                        fb,
+                        &num,
+                        (x + gutter_w - nw - 8.0).max(x + 4.0),
+                        ly,
+                        nsz,
+                        col,
+                    );
+                }
+            }
+
+            let text_col = tv_props
+                .text_color
+                .map(|(r, g, b, a)| Rgba(r, g, b, a))
+                .unwrap_or(Rgba(28, 30, 36, 255));
+            for idx in first_vis..lines.len().min(first_vis + vis_count) {
+                let ly = text_top + (idx - first_vis) as f64 * line_h;
+                if ly + line_h < y || ly > y + h {
+                    continue;
+                }
+                let (ls, le, lstr) = lines[idx];
+                if let Some((sa, sb)) = sel_range {
+                    if sa < le + 1 && sb > ls {
+                        let lo = sa.max(ls);
+                        let hi = sb.min(le);
+                        let x0 = tx + measure_text(&tv_text[ls..lo], sz);
+                        let x1 = if sb > le {
+                            x0 + 8.0_f64.max(measure_text(&tv_text[lo..hi], sz))
+                        } else {
+                            tx + measure_text(&tv_text[ls..hi], sz)
+                        };
+                        fill_rect(
+                            fb,
+                            x0,
+                            ly.max(y),
+                            (x1 - x0).max(2.0).min((x + w - x0).max(0.0)),
+                            line_h.min(y + h - ly.max(y)),
+                            Rgba(179, 215, 255, 255),
+                        );
+                    }
+                }
+                if !lstr.is_empty() {
+                    draw_text(fb, lstr, tx, ly, sz, text_col);
+                }
+            }
+
+            // Crisp insertion caret at exact measured (line, col).
+            if is_active && caret_line >= first_vis && caret_line < first_vis + vis_count {
+                let (ls, le, _) = lines[caret_line];
+                let cbyte = (ls + caret_col_bytes).min(le);
+                let cx = tx + measure_text(&tv_text[ls..cbyte], sz);
+                let cy = text_top + (caret_line - first_vis) as f64 * line_h;
+                if cy + line_h > y && cy < y + h {
+                    fill_rect(
+                        fb,
+                        cx,
+                        cy.max(y),
+                        1.5,
+                        line_h.min(18.0),
+                        Rgba(10, 122, 255, 255),
+                    );
+                }
+            }
+
+            // Proportional vertical scrollbar thumb when document overflows viewport.
+            if content_h > h + 1.0 && w > 24.0 {
+                let track_h = (h - 8.0).max(16.0);
+                let thumb_h = ((h / content_h) * track_h).clamp(24.0, track_h);
+                let frac = (scroll_y / max_scroll).clamp(0.0, 1.0);
+                let thumb_y = y + 4.0 + frac * (track_h - thumb_h);
+                fill_rounded(
+                    fb,
+                    x + w - 8.0,
+                    thumb_y,
+                    5.0,
+                    thumb_h,
+                    2.5,
+                    Rgba(180, 186, 198, 200),
+                );
+            }
+            return;
+        }
+    }
     if (is_kind_of(view_id, "NSTextField")
         || is_kind_of(view_id, "NSTextView")
         || props.string_value.is_some())
         && children.is_empty()
     {
+        let is_tv = is_kind_of(view_id, "NSTextView");
         if let Some(ref s) = props.string_value {
             if !s.is_empty() {
                 let sz = props.font_size.unwrap_or(13.0);
@@ -919,8 +1732,8 @@ fn paint_node(
                     .map(|(r, g, b, a)| Rgba(r, g, b, a))
                     .unwrap_or(Rgba(28, 30, 36, 255));
                 let lines = wrap_lines(s, (w - 4.0).max(20.0), sz);
-                let line_h = f64::from(sz) * 1.35;
-                let mut ly = y + 2.0;
+                let line_h = f64::from(sz) * if is_tv { 1.45 } else { 1.35 };
+                let mut ly = y + if is_tv { 0.0 } else { 2.0 };
                 for line in lines {
                     if ly > y + h + line_h {
                         break;
@@ -934,7 +1747,12 @@ fn paint_node(
                     draw_text(fb, &line, lx, ly, sz, col);
                     ly += line_h;
                 }
+                return;
             }
+        }
+        if is_tv {
+            // Empty NSTextView: draw crisp insertion caret at top-left.
+            fill_rect(fb, x + 2.0, y, 1.5, 17.0, Rgba(10, 122, 255, 255));
         }
         return;
     }
@@ -1149,11 +1967,36 @@ fn paint_node(
         if children.is_empty() {
             return;
         }
+        let is_split = is_kind_of(view_id, "NSSplitView");
         let (top, left, bottom, right) = props.edge_insets;
-        let pad_top = if top > 0.0 { top } else { 8.0 };
-        let pad_left = if left > 0.0 { left } else { 12.0 };
-        let pad_bot = if bottom > 0.0 { bottom } else { 8.0 };
-        let pad_right = if right > 0.0 { right } else { 12.0 };
+        let pad_top = if top > 0.0 {
+            top
+        } else if is_split {
+            0.0
+        } else {
+            8.0
+        };
+        let pad_left = if left > 0.0 {
+            left
+        } else if is_split {
+            0.0
+        } else {
+            12.0
+        };
+        let pad_bot = if bottom > 0.0 {
+            bottom
+        } else if is_split {
+            0.0
+        } else {
+            8.0
+        };
+        let pad_right = if right > 0.0 {
+            right
+        } else if is_split {
+            0.0
+        } else {
+            12.0
+        };
         let inner_x = x + pad_left;
         let inner_y = y + pad_top;
         let inner_w = (w - pad_left - pad_right).max(16.0);
@@ -1164,6 +2007,25 @@ fn paint_node(
             10.0
         };
         if props.orientation == 1 {
+            if is_split && children.len() == 2 && (props.spacing - 1.0).abs() < 0.01 {
+                let c0_has_text = find_first_text(children[0], 0, view_lookup).is_some();
+                let c0_has_scroll = find_scroll_or_text(children[0], 0, view_lookup);
+                if !c0_has_text && !c0_has_scroll {
+                    paint_node(
+                        children[1],
+                        inner_x,
+                        inner_y,
+                        inner_w,
+                        inner_h,
+                        root_h,
+                        depth + 1,
+                        fb,
+                        view_lookup,
+                        hits,
+                    );
+                    return;
+                }
+            }
             // Measure natural heights, then fit them proportionally/clamped so
             // trailing button bars stay pinned cleanly at the bottom.
             let ests: Vec<f64> = children
@@ -1217,6 +2079,23 @@ fn paint_node(
             }
         } else {
             if children.len() == 2 && (props.spacing - 1.0).abs() < 0.01 && inner_w > 460.0 {
+                let c0_has_text = find_first_text(children[0], 0, view_lookup).is_some();
+                let c0_has_scroll = find_scroll_or_text(children[0], 0, view_lookup);
+                if !c0_has_text && !c0_has_scroll {
+                    paint_node(
+                        children[1],
+                        inner_x,
+                        inner_y,
+                        inner_w,
+                        inner_h,
+                        root_h,
+                        depth + 1,
+                        fb,
+                        view_lookup,
+                        hits,
+                    );
+                    return;
+                }
                 let sidebar_w = 230.0;
                 fill_rect(
                     fb,
@@ -1368,4 +2247,134 @@ fn paint_node(
         }
     }
     let _ = root_h;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+        static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+        LOCK.get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    }
+
+    #[test]
+    fn text_editor_lines_and_utf8_navigation() {
+        let s = "hi\né\n  indented\n";
+        let lines = editor_lines(s);
+        assert_eq!(lines.len(), 4);
+        assert_eq!(lines[0].2, "hi");
+        assert_eq!(lines[1].2, "é");
+        assert_eq!(lines[2].2, "  indented");
+        assert_eq!(lines[3].2, "");
+        assert_eq!(byte_to_line_col(s, lines[2].0 + 2), (2, 2));
+        assert_eq!(prev_char_boundary(s, lines[1].0 + 2), lines[1].0);
+        assert_eq!(next_char_boundary(s, lines[1].0), lines[1].0 + 2);
+    }
+
+    #[test]
+    fn text_editor_typing_selection_and_clipboard() {
+        let _guard = test_lock();
+        let tv = 0xDEAD_BEEF_1234_usize;
+        if let Ok(mut st) = store().lock() {
+            st.props.insert(
+                tv,
+                ViewProps {
+                    string_value: Some("hello world".to_string()),
+                    ..Default::default()
+                },
+            );
+            st.active_text_view = tv;
+            st.editor_states.insert(
+                tv,
+                TextEditorState {
+                    cursor_byte: 5,
+                    sel_anchor: None,
+                    scroll_y: 0.0,
+                    viewport: Some((0.0, 0.0, 800.0, 600.0, 42.0, 18.85, 13.0)),
+                },
+            );
+        }
+        // Insert "!" at index 5
+        assert!(handle_key_down(0, "!", "!", 0));
+        assert_eq!(get_props(tv).string_value.as_deref(), Some("hello! world"));
+        // Backspace removes "!"
+        assert!(handle_key_down(51, "", "", 0));
+        assert_eq!(get_props(tv).string_value.as_deref(), Some("hello world"));
+        // Enter inserts newline
+        assert!(handle_key_down(36, "\r", "\r", 0));
+        assert_eq!(get_props(tv).string_value.as_deref(), Some("hello\n world"));
+        // Cmd+A then copy then backspace clears text
+        let cmd = 1u64 << 20;
+        assert!(handle_key_down(0, "a", "a", cmd));
+        assert!(handle_key_down(8, "c", "c", cmd));
+        assert!(handle_key_down(51, "", "", 0));
+        assert_eq!(get_props(tv).string_value.as_deref(), Some(""));
+        // Paste restores it
+        assert!(handle_key_down(9, "v", "v", cmd));
+        assert_eq!(get_props(tv).string_value.as_deref(), Some("hello\n world"));
+        // Clean up global test state
+        if let Ok(mut st) = store().lock() {
+            st.props.remove(&tv);
+            st.editor_states.remove(&tv);
+            if st.active_text_view == tv {
+                st.active_text_view = 0;
+            }
+        }
+    }
+
+    #[test]
+    fn text_editor_word_bounds_and_scroll_clamp() {
+        let _guard = test_lock();
+        let s = "alpha beta_2 gamma";
+        assert_eq!(word_bounds(s, 7), (6, 12));
+        let tv = 0xDEAD_BEEF_5678_usize;
+        let long_text = (0..100)
+            .map(|i| format!("line {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        if let Ok(mut st) = store().lock() {
+            st.props.insert(
+                tv,
+                ViewProps {
+                    string_value: Some(long_text),
+                    ..Default::default()
+                },
+            );
+            st.active_text_view = tv;
+            st.editor_states.insert(
+                tv,
+                TextEditorState {
+                    cursor_byte: 0,
+                    sel_anchor: None,
+                    scroll_y: 0.0,
+                    viewport: Some((0.0, 0.0, 800.0, 200.0, 42.0, 20.0, 13.0)),
+                },
+            );
+        }
+        assert!(handle_scroll(100.0, 100.0, -3.0));
+        let sy = store()
+            .lock()
+            .ok()
+            .and_then(|st| st.editor_states.get(&tv).map(|e| e.scroll_y))
+            .unwrap_or(0.0);
+        assert!(sy > 0.0);
+        // Scroll far up clamps to 0.0
+        let _ = handle_scroll(100.0, 100.0, 10000.0);
+        let sy0 = store()
+            .lock()
+            .ok()
+            .and_then(|st| st.editor_states.get(&tv).map(|e| e.scroll_y))
+            .unwrap_or(-1.0);
+        assert_eq!(sy0, 0.0);
+        if let Ok(mut st) = store().lock() {
+            st.props.remove(&tv);
+            st.editor_states.remove(&tv);
+            if st.active_text_view == tv {
+                st.active_text_view = 0;
+            }
+        }
+    }
 }

@@ -67,13 +67,137 @@ pub(crate) fn notify_app_delegate_launch(this: Id, delegate_ptr: Id) {
     if unloved_objc::objc_lookup_imp_quiet(delegate_ptr, did_sel) != 0 {
         send1(delegate_ptr, did_sel, this);
     }
-    let should_untitled = sel_register_name(c"applicationShouldOpenUntitledFile:".as_ptr());
-    if unloved_objc::objc_lookup_imp_quiet(delegate_ptr, should_untitled) != 0 {
-        let ok = send1_bool(delegate_ptr, should_untitled, this);
-        if ok {
-            let open_untitled = sel_register_name(c"applicationOpenUntitledFile:".as_ptr());
-            if unloved_objc::objc_lookup_imp_quiet(delegate_ptr, open_untitled) != 0 {
-                let _ = send1_bool(delegate_ptr, open_untitled, this);
+    let launch_files = crate::take_launch_files();
+    if !launch_files.is_empty() {
+        let mut url_ptrs: Vec<*const std::ffi::c_void> = Vec::with_capacity(launch_files.len());
+        for f in &launch_files {
+            let cf_path = unloved_corefoundation::cfstring_from_str(f);
+            let url = unloved_corefoundation::cf_url_create_with_file_system_path(
+                ptr::null(),
+                cf_path,
+                0,
+                0,
+            );
+            unloved_corefoundation::cf_release(cf_path.cast());
+            if !url.is_null() {
+                url_ptrs.push(url.cast());
+            }
+        }
+        if !url_ptrs.is_empty() {
+            let arr = unsafe {
+                unloved_corefoundation::cf_array_create(
+                    ptr::null(),
+                    url_ptrs.as_ptr(),
+                    url_ptrs.len() as isize,
+                    ptr::null(),
+                )
+            };
+            let open_urls_sel = sel_register_name(c"application:openURLs:".as_ptr());
+            let open_files_sel = sel_register_name(c"application:openFiles:".as_ptr());
+            let mut dispatched_open = false;
+            if unloved_objc::objc_lookup_imp_quiet(delegate_ptr, open_urls_sel) != 0 {
+                let send2: extern "C" fn(Id, Sel, Id, Id) =
+                    unsafe { std::mem::transmute(unloved_objc_msgSend as *const () as usize) };
+                info!("Dispatching application:openURLs: for {:?}", launch_files);
+                send2(delegate_ptr, open_urls_sel, this, arr.cast_mut().cast());
+                dispatched_open = true;
+            } else if unloved_objc::objc_lookup_imp_quiet(delegate_ptr, open_files_sel) != 0 {
+                let mut str_ptrs: Vec<*const std::ffi::c_void> =
+                    Vec::with_capacity(launch_files.len());
+                for f in &launch_files {
+                    str_ptrs.push(unloved_corefoundation::cfstring_from_str(f).cast());
+                }
+                let files_arr = unsafe {
+                    unloved_corefoundation::cf_array_create(
+                        ptr::null(),
+                        str_ptrs.as_ptr(),
+                        str_ptrs.len() as isize,
+                        ptr::null(),
+                    )
+                };
+                let send2: extern "C" fn(Id, Sel, Id, Id) =
+                    unsafe { std::mem::transmute(unloved_objc_msgSend as *const () as usize) };
+                info!("Dispatching application:openFiles: for {:?}", launch_files);
+                send2(
+                    delegate_ptr,
+                    open_files_sel,
+                    this,
+                    files_arr.cast_mut().cast(),
+                );
+                unloved_corefoundation::cf_release(files_arr.cast());
+                for s in str_ptrs {
+                    unloved_corefoundation::cf_release(s);
+                }
+                dispatched_open = true;
+            }
+            let has_visible_window = state()
+                .lock()
+                .ok()
+                .map(|st| st.window_data.values().any(|w| w.visible))
+                .unwrap_or(false);
+            if !dispatched_open || !has_visible_window {
+                // Standard AppKit fallback when the delegate defers opening onto an
+                // async Task/TaskGroup or does not implement openURLs:/openFiles:.
+                let dc_cls =
+                    unsafe { unloved_objc::objc_get_class(c"NSDocumentController".as_ptr()) };
+                if !dc_cls.is_null() {
+                    let send0: extern "C" fn(Id, Sel) -> Id =
+                        unsafe { std::mem::transmute(unloved_objc_msgSend as *const () as usize) };
+                    let dc = send0(
+                        dc_cls.cast(),
+                        sel_register_name(c"sharedDocumentController".as_ptr()),
+                    );
+                    let open_sel = sel_register_name(
+                        c"openDocumentWithContentsOfURL:display:completionHandler:".as_ptr(),
+                    );
+                    if !dc.is_null() && unloved_objc::objc_lookup_imp_quiet(dc, open_sel) != 0 {
+                        let send_open: extern "C" fn(Id, Sel, Id, bool, Id) = unsafe {
+                            std::mem::transmute(unloved_objc_msgSend as *const () as usize)
+                        };
+                        for &u in &url_ptrs {
+                            info!(
+                                "Opening launch file via NSDocumentController: {:?}",
+                                launch_files
+                            );
+                            send_open(dc, open_sel, u.cast_mut().cast(), true, ptr::null_mut());
+                        }
+                        let opened_visible = state()
+                            .lock()
+                            .ok()
+                            .map(|st| st.window_data.values().any(|w| w.visible))
+                            .unwrap_or(false);
+                        if !opened_visible {
+                            // If a Swift async override returned without opening synchronously,
+                            // invoke NSDocumentController's base synchronous open implementation.
+                            for &u in &url_ptrs {
+                                info!(
+                                    "Opening launch file via base NSDocumentController: {:?}",
+                                    launch_files
+                                );
+                                crate::quartzcore::open_document_with_url(
+                                    dc,
+                                    u.cast_mut().cast(),
+                                    true,
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            unloved_corefoundation::cf_release(arr.cast());
+            for u in url_ptrs {
+                unloved_corefoundation::cf_release(u);
+            }
+        }
+    } else {
+        let should_untitled = sel_register_name(c"applicationShouldOpenUntitledFile:".as_ptr());
+        if unloved_objc::objc_lookup_imp_quiet(delegate_ptr, should_untitled) != 0 {
+            let ok = send1_bool(delegate_ptr, should_untitled, this);
+            if ok {
+                let open_untitled = sel_register_name(c"applicationOpenUntitledFile:".as_ptr());
+                if unloved_objc::objc_lookup_imp_quiet(delegate_ptr, open_untitled) != 0 {
+                    let _ = send1_bool(delegate_ptr, open_untitled, this);
+                }
             }
         }
     }
@@ -553,6 +677,10 @@ pub(crate) extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
                     y: cursor_y,
                 };
                 if left_down {
+                    if hosting::get_hosting_view_adapter(content_view).is_none() {
+                        let top_y = (win_h - cursor_y).max(0.0);
+                        let _ = view_renderer::handle_drag(cursor_x, top_y);
+                    }
                     dispatch_event(
                         6, // NSEventTypeLeftMouseDragged
                         c"mouseDragged:",
@@ -676,7 +804,11 @@ pub(crate) extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
                     if let Some(adapter) = hosting::get_hosting_view_adapter(content_view) {
                         let _ = adapter.on_click(cursor_x, top_y);
                     } else {
-                        let _ = view_renderer::handle_click(cursor_x, top_y);
+                        let _ = view_renderer::handle_click_ext(
+                            cursor_x,
+                            top_y,
+                            click_count.max(1) as u32,
+                        );
                     }
                 }
                 let loc = CGPoint {
@@ -737,6 +869,9 @@ pub(crate) extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
             InputEvent::MouseWheel { dx, dy, precise } => {
                 if let Some(adapter) = hosting::get_hosting_view_adapter(content_view) {
                     let _ = adapter.on_scroll(dy);
+                } else {
+                    let top_y = (win_h - cursor_y).max(0.0);
+                    let _ = view_renderer::handle_scroll(cursor_x, top_y, dy);
                 }
                 let loc = CGPoint {
                     x: cursor_x,
@@ -798,6 +933,13 @@ pub(crate) extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
                 if pressed {
                     if let Some(adapter) = hosting::get_hosting_view_adapter(content_view) {
                         let _ = adapter.on_key_down(key_code, &chars, modifier_flags);
+                    } else if view_renderer::handle_key_down(
+                        key_code,
+                        &chars,
+                        &chars_no_mods,
+                        modifier_flags,
+                    ) {
+                        return;
                     }
                 }
                 let loc = CGPoint {

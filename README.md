@@ -151,14 +151,15 @@ cargo test --workspace
 - `FUNCTION_MAP.md`: every Rust function definition by file and line.
 - `ARCHITECTURE_GRAPH.svg`: high-level crate/module dependency and call-flow graph.
 
-## v0.3.0 Compatibility Matrix
+## v0.4.0 Compatibility Matrix
 
 | Target | Arch | Status | Notes |
 | --- | --- | --- | --- |
 | **LocalSend.app** (Flutter) | `x86_64` | **Functional (Gold)** | UI, Light/Dark mode, scrolling, discovery, `kdialog` picker, PC ↔ Phone HTTPS transfers verified |
 | **LocalSend-1.19.1.dmg** | `x86_64` | **Functional (Gold)** | Runs directly from pure-Rust UDIF+zlib+HFS+ extractor (`v0.2`) |
 | **Maccy 2.8.0** (SwiftUI + SwiftData) | `x86_64` | **Functional (Gold)** | 2,579/2,579 symbols resolved, **0** SwiftUI fallback stubs; discovers 66 `SwiftUI.View` types, runs `FloatingPanelRootView.body -> ContentView.body` live; full Light/Dark Mode, fuzzy search, pinned divider, multi-line Preview pane, Preferences view, Wayland/X11 persistence, 2-step Clear, full keyboard navigation & `Ctrl/Cmd+1..9` quick copy (`AttributeGraph` native lowering of remaining 64 views remains on roadmap) |
-| **Stats 3.1.5** (`eu.exelban.Stats`) | `x86_64` | **Partially working (Silver)** | Boots all 10 bundled frameworks + LevelDB with real Linux `sysctl`/`power_supply`/`net`/`hwmon` telemetry, Apple `libc++` SSO `std::string`, `Assets.car` lookup, UTF-16 `.strings` localization, Swift `Notification` + 40-byte `AnyHashable` dispatch, `NSTabView`/`NSTabViewItem`, and interactive `NSSegmentedControl`; renders genuine unmodified `'Stats Setup'` 5-page wizard, `NSStatusBar` host strip, `SettingsWindow` sidebar, `Dashboard`, and live `CPU`/`RAM` settings with `Module`/`Widgets` tab switching (`900x600`, wgpu; `config.plist` widget loading, `SystemKit` CPU/GPU/OS strings, `.icns` PNG decode & AppleSMC sensors on roadmap) |
+| **Stats 3.1.5** (`eu.exelban.Stats`) | `x86_64` | **Partially working (Silver)** | Boots all 10 bundled frameworks + LevelDB with real Linux `sysctl`/`power_supply`/`net`/`hwmon` telemetry, Apple `libc++` SSO `std::string`, `Assets.car` lookup, UTF-16 `.strings` localization, Swift `Notification` + 40-byte `AnyHashable` dispatch, `NSTabView`/`NSTabViewItem`, and interactive `NSSegmentedControl`; renders genuine unmodified `'Stats Setup'` 5-page wizard, `NSStatusBar` host strip, `SettingsWindow` sidebar, `Dashboard`, and live `CPU`/`RAM` settings with `Module`/`Widgets` tab switching (`900x600`, wgpu) |
+| **CotEditor 7.2.1** (`CotEditor_7.2.1.dmg`) | `x86_64` | **Partially working (Silver)** | Opens directly from pure-Rust APFS/DMG reader (`unloved-dmg`); launches unmodified `Untitled` editor and opens text files (`unloved run CotEditor_7.2.1.dmg file.txt`) with real `NSSplitViewController` attachment, `NSFileWrapper`, `ObservationRegistrar`, `Synchronization.Mutex<T>`, `Codable`, `UTType`, line-number gutter, active-line highlight, scrollbar, and native `NSTextView` keyboard/mouse/selection/clipboard/scroll/save (`Cmd/Ctrl+A/C/X/V/S`) input (`800x600`, wgpu) |
 | **Hello World Mach-O** | `x86_64` | **Functional (Silver)** | Executes and exits cleanly |
 | **General macOS apps** | `x86_64` | Experimental | HLE surface grows with each real target app |
 | **ARM64 / Apple Silicon slices** | `arm64` | Inspection only | Execution not yet implemented |

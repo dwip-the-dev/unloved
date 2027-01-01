@@ -27,6 +27,26 @@ use state::*;
 use view::*;
 use window::*;
 
+fn launch_files_store() -> &'static Mutex<Vec<String>> {
+    static STORE: OnceLock<Mutex<Vec<String>>> = OnceLock::new();
+    STORE.get_or_init(|| Mutex::new(Vec::new()))
+}
+
+/// Registers file paths passed on the CLI so `NSApplication` delivers them via
+/// `application:openURLs:` after `applicationDidFinishLaunching:`.
+pub fn set_launch_files(files: Vec<String>) {
+    if let Ok(mut s) = launch_files_store().lock() {
+        *s = files;
+    }
+}
+
+pub(crate) fn take_launch_files() -> Vec<String> {
+    launch_files_store()
+        .lock()
+        .map(|mut s| std::mem::take(&mut *s))
+        .unwrap_or_default()
+}
+
 use std::collections::HashMap;
 use std::ffi::{c_char, c_int};
 use std::ptr;

@@ -12,6 +12,7 @@ pub mod bundle;
 pub mod classes;
 pub mod data;
 pub mod dictionary;
+pub mod file_wrapper;
 pub mod filemanager;
 pub mod number;
 pub mod plist;
@@ -84,6 +85,7 @@ pub fn ensure_foundation_initialized() {
         bundle::register_nsbundle();
         process::register_nsprocessinfo();
         filemanager::register_nsfilemanager();
+        file_wrapper::register_nsfilewrapper();
         autoreleasepool::register_nsautoreleasepool();
         unloved_objc::foundation_runloop::register_runloop_classes();
         classes::register_extended_foundation_classes();

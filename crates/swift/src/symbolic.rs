@@ -12,7 +12,7 @@ use crate::abi::{
 };
 
 #[repr(C)]
-struct StdlibGenericDesc {
+pub(crate) struct StdlibGenericDesc {
     flags: u32,
     parent: i32,
     name_rel: i32,
@@ -39,6 +39,88 @@ static DESC_SET: StdlibGenericDesc = StdlibGenericDesc {
     name_rel: 4,
     name_bytes: *b"Set\0\0\0\0\0\0\0\0\0\0\0\0\0",
 };
+
+pub(crate) static DESC_MUTEX: StdlibGenericDesc = StdlibGenericDesc {
+    flags: 17 | 0x80,
+    parent: 0,
+    name_rel: 4,
+    name_bytes: *b"Mutex\0\0\0\0\0\0\0\0\0\0\0",
+};
+
+#[repr(C)]
+struct MutexMetadata {
+    vwt: *const crate::abi::ValueWitnessTable,
+    kind: usize,
+    descriptor: *const c_void,
+    value_type: usize,
+    field_offsets: [u32; 2],
+    tail: [usize; 4],
+}
+
+fn mutex_cache() -> &'static Mutex<HashMap<usize, usize>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, usize>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Constructs a real Swift 6 `Synchronization.Mutex<T>` metadata record with
+/// `_lock` (`os_unfair_lock`, 4 bytes) at offset `0` and `_value: T` aligned at
+/// `field_offsets[1]` (metadata offset `+0x1c`), so `_value` never overlaps `_lock`.
+pub(crate) fn wrap_mutex_metadata(inner_md: usize) -> usize {
+    let key = if inner_md < 0x10000 {
+        crate::overlays::MD_INT.metadata_ptr() as usize
+    } else {
+        inner_md
+    };
+    if let Some(cached) = mutex_cache().lock().ok().and_then(|m| m.get(&key).copied()) {
+        return cached;
+    }
+    let (sz, align_mask) =
+        unsafe { metadata_vwt(key as *const c_void) }.map_or((8usize, 7usize), |v| {
+            let a = (v.flags & VWF_ALIGNMENT_MASK) as usize;
+            let safe_a = if a <= 63 && (a + 1).is_power_of_two() {
+                a
+            } else {
+                7
+            };
+            (v.size.max(1).min(4096), safe_a)
+        });
+    let val_off = (4 + align_mask) & !align_mask;
+    let total_sz = val_off + sz;
+    let mutex_align = align_mask.max(3);
+    let stride = (total_sz + mutex_align) & !mutex_align;
+    let mut flags = mutex_align as u32;
+    if total_sz > 24 {
+        flags |= VWF_IS_NON_INLINE;
+    }
+    let vwt = Box::leak(Box::new(unsafe { ptr::read(&raw const VWT_BI64) }));
+    vwt.size = total_sz;
+    vwt.stride = stride.max(8);
+    vwt.flags = flags;
+    vwt.extra_inhabitant_count = 0;
+    let md = Box::leak(Box::new(MutexMetadata {
+        vwt,
+        kind: crate::abi::METADATA_KIND_STRUCT,
+        descriptor: (&raw const DESC_MUTEX).cast(),
+        value_type: key,
+        field_offsets: [0, val_off as u32],
+        tail: [0; 4],
+    }));
+    let ptr_val = (&raw const md.kind) as usize;
+    if let Ok(mut m) = mutex_cache().lock() {
+        m.insert(key, ptr_val);
+    }
+    ptr_val
+}
+
+pub extern "C" fn swift_mutex_metadata_accessor(
+    _request: usize,
+    value_md: *const c_void,
+) -> MetadataResponse {
+    MetadataResponse {
+        value: wrap_mutex_metadata(value_md as usize) as *const c_void,
+        state: 0,
+    }
+}
 
 fn stdlib_generic_cache() -> &'static Mutex<HashMap<(u8, usize, usize), usize>> {
     static MAP: OnceLock<Mutex<HashMap<(u8, usize, usize), usize>>> = OnceLock::new();
@@ -188,6 +270,13 @@ fn resolve_symbolic_desc(bytes: &[u8], pos: usize) -> Option<(usize, usize)> {
 }
 
 fn invoke_descriptor_accessor(desc: usize, args: &[usize]) -> Option<*const c_void> {
+    if desc == (&raw const DESC_MUTEX) as usize {
+        let inner = args
+            .first()
+            .copied()
+            .unwrap_or_else(|| crate::overlays::MD_INT.metadata_ptr() as usize);
+        return Some(wrap_mutex_metadata(inner) as *const c_void);
+    }
     let flags = unsafe { ptr::read_unaligned(desc as *const u32) };
     let kind = flags & 0x1F;
     // Class (16), Struct (17), Enum (18)

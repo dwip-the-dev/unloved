@@ -292,6 +292,12 @@ extern "C" fn swift_string_object_shared_utf8(a: u64, b: u64) -> PairUsize {
         count_and_flags: a,
         object: b,
     });
+    if s.is_empty() {
+        return PairUsize {
+            a: c"".as_ptr() as usize,
+            b: 0,
+        };
+    }
     let leaked = Box::leak(s.into_bytes().into_boxed_slice());
     PairUsize {
         a: leaked.as_ptr() as usize,
@@ -345,6 +351,854 @@ extern "C" fn swift_url_path(url: Id) -> SwiftString {
         cfstring_to_rust(url.cast()).unwrap_or_default()
     };
     swift_string_from_bytes(s.as_bytes(), s.is_ascii())
+}
+
+fn cfurl_to_path_string(url: Id) -> String {
+    if url.is_null() {
+        return String::new();
+    }
+    let cf_path = unloved_corefoundation::cf_url_copy_file_system_path(url.cast_const().cast(), 0);
+    if !cf_path.is_null() {
+        let s = cfstring_to_rust(cf_path).unwrap_or_default();
+        unloved_corefoundation::cf_release(cf_path.cast());
+        s
+    } else {
+        cfstring_to_rust(url.cast()).unwrap_or_default()
+    }
+}
+
+extern "C" fn swift_url_last_path_component(url: Id) -> SwiftString {
+    let s = cfurl_to_path_string(url);
+    let name = std::path::Path::new(&s)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("");
+    swift_string_from_bytes(name.as_bytes(), name.is_ascii())
+}
+
+extern "C" fn swift_url_standardized_file_url(url: Id) -> Id {
+    let s = cfurl_to_path_string(url);
+    if s.is_empty() {
+        return url;
+    }
+    let canon = std::fs::canonicalize(&s)
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or(s);
+    let cf_str = cfstring_from_str(&canon);
+    let out =
+        unloved_corefoundation::cf_url_create_with_file_system_path(ptr::null(), cf_str, 0, 0);
+    unloved_corefoundation::cf_release(cf_str.cast());
+    out.cast_mut().cast()
+}
+
+extern "C" fn swift_url_path_components(url: Id) -> *mut c_void {
+    let s = cfurl_to_path_string(url);
+    let parts: Vec<String> = std::path::Path::new(&s)
+        .components()
+        .map(|c| c.as_os_str().to_string_lossy().into_owned())
+        .filter(|p| !p.is_empty())
+        .collect();
+    if parts.is_empty() {
+        return (&raw const crate::overlays::SWIFT_EMPTY_ARRAY_STORAGE) as *mut c_void;
+    }
+    let storage = swift_alloc_object(
+        crate::overlays::MD_ARRAY.metadata_ptr(),
+        32 + parts.len() * 16,
+        7,
+    );
+    if storage.is_null() {
+        return (&raw const crate::overlays::SWIFT_EMPTY_ARRAY_STORAGE) as *mut c_void;
+    }
+    unsafe {
+        let words = storage.cast::<usize>();
+        *words.add(2) = parts.len();
+        *words.add(3) = parts.len() << 1;
+        let elems = words.add(4).cast::<SwiftString>();
+        for (i, part) in parts.iter().enumerate() {
+            let ss = crate::overlays::swift_string_from_bytes(part.as_bytes(), part.is_ascii());
+            ptr::write_unaligned(elems.add(i), ss);
+        }
+    }
+    storage
+}
+
+extern "C" fn swift_url_deleting_path_ext(url: Id) -> Id {
+    let s = cfurl_to_path_string(url);
+    let stripped = std::path::Path::new(&s)
+        .with_extension("")
+        .to_string_lossy()
+        .into_owned();
+    let cf_str = cfstring_from_str(&stripped);
+    let out =
+        unloved_corefoundation::cf_url_create_with_file_system_path(ptr::null(), cf_str, 0, 0);
+    unloved_corefoundation::cf_release(cf_str.cast());
+    out.cast_mut().cast()
+}
+
+struct UtTypeInfo {
+    ext_by_id: std::collections::HashMap<String, String>,
+    id_by_ext: std::collections::HashMap<String, String>,
+    conforms_by_id: std::collections::HashMap<String, Vec<String>>,
+}
+
+fn ut_type_info() -> &'static UtTypeInfo {
+    static INFO: std::sync::OnceLock<UtTypeInfo> = std::sync::OnceLock::new();
+    INFO.get_or_init(|| {
+        let mut ext_by_id = std::collections::HashMap::new();
+        let mut id_by_ext = std::collections::HashMap::new();
+        let mut conforms_by_id: std::collections::HashMap<String, Vec<String>> =
+            std::collections::HashMap::new();
+        for (uti, ext, parents) in [
+            ("public.json", "json", &["public.text", "public.data"][..]),
+            ("public.plain-text", "txt", &["public.text", "public.data"]),
+            ("public.text", "txt", &["public.data", "public.content"]),
+            ("public.yaml", "yaml", &["public.text", "public.data"]),
+            ("public.xml", "xml", &["public.text", "public.data"]),
+            ("public.rtf", "rtf", &["public.text", "public.data"]),
+            ("public.html", "html", &["public.text", "public.data"]),
+            (
+                "com.apple.property-list",
+                "plist",
+                &["public.data", "public.content"],
+            ),
+            (
+                "public.shell-script",
+                "sh",
+                &["public.script", "public.source-code", "public.text"],
+            ),
+            (
+                "public.swift-source",
+                "swift",
+                &["public.source-code", "public.text"],
+            ),
+            (
+                "public.python-script",
+                "py",
+                &["public.script", "public.source-code", "public.text"],
+            ),
+            (
+                "com.netscape.javascript-source",
+                "js",
+                &["public.script", "public.source-code", "public.text"],
+            ),
+            (
+                "public.perl-script",
+                "pl",
+                &["public.script", "public.source-code", "public.text"],
+            ),
+            (
+                "public.ruby-script",
+                "rb",
+                &["public.script", "public.source-code", "public.text"],
+            ),
+            (
+                "public.php-script",
+                "php",
+                &["public.script", "public.source-code", "public.text"],
+            ),
+            (
+                "com.apple.applescript.text",
+                "applescript",
+                &["public.script", "public.source-code", "public.text"],
+            ),
+            ("com.apple.applescript.script", "scpt", &["public.data"]),
+            (
+                "com.apple.applescript.script-bundle",
+                "scptd",
+                &["com.apple.package", "public.directory"],
+            ),
+            (
+                "public.tab-separated-values-text",
+                "tsv",
+                &["public.delimited-values-text", "public.text"],
+            ),
+            (
+                "public.source-code",
+                "",
+                &["public.plain-text", "public.text"],
+            ),
+            ("public.script", "", &["public.source-code", "public.text"]),
+            ("com.apple.package", "", &["public.directory"]),
+            ("public.directory", "", &["public.item"]),
+            ("public.archive", "", &["public.data"]),
+            ("public.image", "", &["public.data"]),
+            (
+                "public.movie",
+                "",
+                &["public.audiovisual-content", "public.data"],
+            ),
+            (
+                "public.audio",
+                "",
+                &["public.audiovisual-content", "public.data"],
+            ),
+            ("public.audiovisual-content", "", &["public.data"]),
+            ("public.data", "", &["public.item"]),
+            ("public.item", "", &[]),
+        ] {
+            if !ext.is_empty() {
+                ext_by_id.insert(uti.to_string(), ext.to_string());
+                id_by_ext
+                    .entry(ext.to_string())
+                    .or_insert_with(|| uti.to_string());
+            }
+            conforms_by_id.insert(
+                uti.to_string(),
+                parents.iter().map(|s| (*s).to_string()).collect(),
+            );
+        }
+        let plist_path = unloved_corefoundation::main_bundle_path().join("Contents/Info.plist");
+        if let Ok(xml) = std::fs::read_to_string(&plist_path) {
+            let mut cur_id: Option<String> = None;
+            let mut expect_id = false;
+            let mut expect_ext_val = false;
+            let mut in_ext_array = false;
+            let mut expect_conforms = false;
+            let mut in_conforms_array = false;
+            for line in xml.lines().map(str::trim) {
+                if line == "<key>UTTypeIdentifier</key>" {
+                    expect_id = true;
+                    in_ext_array = false;
+                    in_conforms_array = false;
+                    continue;
+                }
+                if expect_id {
+                    expect_id = false;
+                    if let Some(rest) = line.strip_prefix("<string>") {
+                        if let Some(val) = rest.strip_suffix("</string>") {
+                            cur_id = Some(val.trim().to_string());
+                        }
+                    }
+                    continue;
+                }
+                if line == "<key>public.filename-extension</key>" {
+                    expect_ext_val = true;
+                    continue;
+                }
+                if line == "<key>UTTypeConformsTo</key>" {
+                    expect_conforms = true;
+                    continue;
+                }
+                if expect_ext_val {
+                    if line == "<array>" {
+                        in_ext_array = true;
+                        expect_ext_val = false;
+                        continue;
+                    }
+                    expect_ext_val = false;
+                    if let Some(rest) = line.strip_prefix("<string>") {
+                        if let Some(val) = rest.strip_suffix("</string>") {
+                            if let Some(id) = &cur_id {
+                                let ext = val.trim().to_ascii_lowercase();
+                                ext_by_id.entry(id.clone()).or_insert_with(|| ext.clone());
+                                id_by_ext.entry(ext).or_insert_with(|| id.clone());
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if in_ext_array {
+                    if line == "</array>" {
+                        in_ext_array = false;
+                    } else if let Some(rest) = line.strip_prefix("<string>") {
+                        if let Some(val) = rest.strip_suffix("</string>") {
+                            if let Some(id) = &cur_id {
+                                let ext = val.trim().to_ascii_lowercase();
+                                ext_by_id.entry(id.clone()).or_insert_with(|| ext.clone());
+                                id_by_ext.entry(ext).or_insert_with(|| id.clone());
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if expect_conforms {
+                    if line == "<array>" {
+                        in_conforms_array = true;
+                        expect_conforms = false;
+                        continue;
+                    }
+                    expect_conforms = false;
+                    if let Some(rest) = line.strip_prefix("<string>") {
+                        if let Some(val) = rest.strip_suffix("</string>") {
+                            if let Some(id) = &cur_id {
+                                conforms_by_id
+                                    .entry(id.clone())
+                                    .or_default()
+                                    .push(val.trim().to_string());
+                            }
+                        }
+                    }
+                    continue;
+                }
+                if in_conforms_array {
+                    if line == "</array>" {
+                        in_conforms_array = false;
+                    } else if let Some(rest) = line.strip_prefix("<string>") {
+                        if let Some(val) = rest.strip_suffix("</string>") {
+                            if let Some(id) = &cur_id {
+                                conforms_by_id
+                                    .entry(id.clone())
+                                    .or_default()
+                                    .push(val.trim().to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        UtTypeInfo {
+            ext_by_id,
+            id_by_ext,
+            conforms_by_id,
+        }
+    })
+}
+
+fn ut_type_extensions_map() -> &'static std::collections::HashMap<String, String> {
+    &ut_type_info().ext_by_id
+}
+
+fn ut_type_conforms(sub_id: &str, target_id: &str) -> bool {
+    if sub_id.is_empty() || target_id.is_empty() {
+        return false;
+    }
+    if sub_id == target_id {
+        return true;
+    }
+    let map = &ut_type_info().conforms_by_id;
+    let mut stack = vec![sub_id];
+    let mut visited = std::collections::HashSet::new();
+    while let Some(cur) = stack.pop() {
+        if !visited.insert(cur) {
+            continue;
+        }
+        if let Some(parents) = map.get(cur) {
+            for p in parents {
+                if p == target_id {
+                    return true;
+                }
+                stack.push(p.as_str());
+            }
+        }
+    }
+    false
+}
+
+fn url_rv_registry() -> &'static std::sync::Mutex<std::collections::HashMap<usize, String>> {
+    static REG: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, String>>> =
+        std::sync::OnceLock::new();
+    REG.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+extern "C" fn swift_url_resource_values_inner(url: Id) -> usize {
+    let path = cfurl_to_path_string(url);
+    let md = MD_INT.metadata_ptr();
+    let obj = swift_alloc_object(md, 32, 7) as usize;
+    if obj != 0 {
+        if let Ok(mut reg) = url_rv_registry().lock() {
+            reg.insert(obj, path);
+        }
+    }
+    obj
+}
+
+extern "C" fn swift_url_rv_is_directory_inner(self_ptr: *const usize) -> u8 {
+    if self_ptr.is_null() || !crate::abi::is_addr_readable(self_ptr as usize, 8) {
+        return 2;
+    }
+    let handle = unsafe { *self_ptr };
+    let path = url_rv_registry()
+        .lock()
+        .ok()
+        .and_then(|r| r.get(&handle).cloned());
+    let Some(path) = path else {
+        return 2;
+    };
+    if path.is_empty() {
+        return 2;
+    }
+    u8::from(std::path::Path::new(&path).is_dir())
+}
+
+extern "C" fn swift_url_rv_content_type_inner(self_ptr: *const usize) -> usize {
+    if self_ptr.is_null() || !crate::abi::is_addr_readable(self_ptr as usize, 8) {
+        return 0;
+    }
+    let handle = unsafe { *self_ptr };
+    let Some(path) = url_rv_registry()
+        .lock()
+        .ok()
+        .and_then(|r| r.get(&handle).cloned())
+    else {
+        return 0;
+    };
+    let ext = std::path::Path::new(&path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|s| s.to_ascii_lowercase())
+        .unwrap_or_default();
+    if let Some(uti) = ut_type_info().id_by_ext.get(&ext) {
+        return alloc_ut_type(uti);
+    }
+    if std::path::Path::new(&path).is_dir() {
+        return alloc_ut_type("public.directory");
+    }
+    alloc_ut_type("public.data")
+}
+
+extern "C" fn swift_ut_conforms_inner(self_ptr: *const usize, other_ptr: *const usize) -> bool {
+    let sub = lookup_ut_identifier(self_ptr);
+    let target = lookup_ut_identifier(other_ptr);
+    ut_type_conforms(&sub, &target)
+}
+
+extern "C" fn swift_ut_eq_inner(lhs_ptr: *const usize, rhs_ptr: *const usize) -> bool {
+    let l = lookup_ut_identifier(lhs_ptr);
+    let r = lookup_ut_identifier(rhs_ptr);
+    !l.is_empty() && l == r
+}
+
+extern "C" fn swift_ut_init_identifier_inner(a: u64, b: u64) -> usize {
+    let id = swift_string_to_rust(SwiftString {
+        count_and_flags: a,
+        object: b,
+    });
+    if id.is_empty() {
+        return 0;
+    }
+    alloc_ut_type(&id)
+}
+
+extern "C" fn swift_ut_init_ext_inner(a: u64, b: u64, _conforming: *const usize) -> usize {
+    let ext = swift_string_to_rust(SwiftString {
+        count_and_flags: a,
+        object: b,
+    })
+    .to_ascii_lowercase();
+    if let Some(uti) = ut_type_info().id_by_ext.get(&ext) {
+        return alloc_ut_type(uti);
+    }
+    0
+}
+
+extern "C" fn swift_ut_const_plain_text() -> usize {
+    alloc_ut_type("public.plain-text")
+}
+
+fn ut_type_registry() -> &'static std::sync::Mutex<std::collections::HashMap<usize, String>> {
+    static REG: std::sync::OnceLock<std::sync::Mutex<std::collections::HashMap<usize, String>>> =
+        std::sync::OnceLock::new();
+    REG.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+fn alloc_ut_type(identifier: &str) -> usize {
+    let md = MD_INT.metadata_ptr();
+    let obj = swift_alloc_object(md, 32, 7) as usize;
+    if obj != 0 {
+        if let Ok(mut reg) = ut_type_registry().lock() {
+            reg.insert(obj, identifier.to_string());
+        }
+    }
+    obj
+}
+
+fn lookup_ut_identifier(self_ptr: *const usize) -> String {
+    if self_ptr.is_null() || !crate::abi::is_addr_readable(self_ptr as usize, 8) {
+        return String::new();
+    }
+    let handle = unsafe { *self_ptr };
+    ut_type_registry()
+        .lock()
+        .ok()
+        .and_then(|r| r.get(&handle).cloned())
+        .unwrap_or_default()
+}
+
+extern "C" fn swift_ut_init_exported_as_inner(a: u64, b: u64) -> usize {
+    let id = swift_string_to_rust(SwiftString {
+        count_and_flags: a,
+        object: b,
+    });
+    alloc_ut_type(&id)
+}
+
+extern "C" fn swift_ut_identifier_inner(self_ptr: *const usize) -> SwiftString {
+    let id = lookup_ut_identifier(self_ptr);
+    swift_string_from_bytes(id.as_bytes(), id.is_ascii())
+}
+
+extern "C" fn swift_ut_preferred_ext_inner(self_ptr: *const usize) -> SwiftString {
+    let id = lookup_ut_identifier(self_ptr);
+    if let Some(ext) = ut_type_extensions_map().get(&id) {
+        return swift_string_from_bytes(ext.as_bytes(), ext.is_ascii());
+    }
+    SwiftString {
+        count_and_flags: 0,
+        object: 0,
+    }
+}
+
+extern "C" fn swift_ut_const_json() -> usize {
+    alloc_ut_type("public.json")
+}
+extern "C" fn swift_ut_const_text() -> usize {
+    alloc_ut_type("public.text")
+}
+extern "C" fn swift_ut_const_yaml() -> usize {
+    alloc_ut_type("public.yaml")
+}
+extern "C" fn swift_ut_const_xml() -> usize {
+    alloc_ut_type("public.xml")
+}
+extern "C" fn swift_ut_const_rtf() -> usize {
+    alloc_ut_type("public.rtf")
+}
+extern "C" fn swift_ut_const_plist() -> usize {
+    alloc_ut_type("com.apple.property-list")
+}
+extern "C" fn swift_ut_const_data() -> usize {
+    alloc_ut_type("public.data")
+}
+extern "C" fn swift_ut_const_item() -> usize {
+    alloc_ut_type("public.item")
+}
+extern "C" fn swift_ut_const_app() -> usize {
+    alloc_ut_type("com.apple.application")
+}
+
+#[cfg(target_arch = "x86_64")]
+core::arch::global_asm!(
+    r#"
+    .globl unloved_swift_url_last_comp_thunk
+    .type unloved_swift_url_last_comp_thunk, @function
+unloved_swift_url_last_comp_thunk:
+    test r13, r13
+    je 1f
+    mov rdi, [r13]
+    jmp {last_comp}
+1:
+    xor edi, edi
+    jmp {last_comp}
+
+    .globl unloved_swift_url_del_ext_thunk
+    .type unloved_swift_url_del_ext_thunk, @function
+unloved_swift_url_del_ext_thunk:
+    push r12
+    mov r12, rax
+    test r13, r13
+    je 1f
+    mov rdi, [r13]
+    jmp 2f
+1:
+    xor edi, edi
+2:
+    call {del_ext}
+    test r12, r12
+    je 3f
+    mov [r12], rax
+3:
+    pop r12
+    ret
+
+    .globl unloved_ut_init_exported_as_thunk
+    .type unloved_ut_init_exported_as_thunk, @function
+unloved_ut_init_exported_as_thunk:
+    push r12
+    mov r12, rax
+    call {ut_init}
+    test r12, r12
+    je 1f
+    mov [r12], rax
+1:
+    pop r12
+    ret
+
+    .globl unloved_ut_identifier_thunk
+    .type unloved_ut_identifier_thunk, @function
+unloved_ut_identifier_thunk:
+    sub rsp, 8
+    mov rdi, r13
+    call {ut_id}
+    add rsp, 8
+    ret
+
+    .globl unloved_ut_preferred_ext_thunk
+    .type unloved_ut_preferred_ext_thunk, @function
+unloved_ut_preferred_ext_thunk:
+    sub rsp, 8
+    mov rdi, r13
+    call {ut_ext}
+    add rsp, 8
+    ret
+
+    .globl unloved_ut_const_json_thunk
+    unloved_ut_const_json_thunk:
+    push r12
+    mov r12, rax
+    call {c_json}
+    test r12, r12
+    je 1f
+    mov [r12], rax
+1:  pop r12
+    ret
+
+    .globl unloved_ut_const_text_thunk
+    unloved_ut_const_text_thunk:
+    push r12
+    mov r12, rax
+    call {c_text}
+    test r12, r12
+    je 1f
+    mov [r12], rax
+1:  pop r12
+    ret
+
+    .globl unloved_ut_const_yaml_thunk
+    unloved_ut_const_yaml_thunk:
+    push r12
+    mov r12, rax
+    call {c_yaml}
+    test r12, r12
+    je 1f
+    mov [r12], rax
+1:  pop r12
+    ret
+
+    .globl unloved_ut_const_xml_thunk
+    unloved_ut_const_xml_thunk:
+    push r12
+    mov r12, rax
+    call {c_xml}
+    test r12, r12
+    je 1f
+    mov [r12], rax
+1:  pop r12
+    ret
+
+    .globl unloved_ut_const_rtf_thunk
+    unloved_ut_const_rtf_thunk:
+    push r12
+    mov r12, rax
+    call {c_rtf}
+    test r12, r12
+    je 1f
+    mov [r12], rax
+1:  pop r12
+    ret
+
+    .globl unloved_ut_const_plist_thunk
+    unloved_ut_const_plist_thunk:
+    push r12
+    mov r12, rax
+    call {c_plist}
+    test r12, r12
+    je 1f
+    mov [r12], rax
+1:  pop r12
+    ret
+
+    .globl unloved_ut_const_data_thunk
+    unloved_ut_const_data_thunk:
+    push r12
+    mov r12, rax
+    call {c_data}
+    test r12, r12
+    je 1f
+    mov [r12], rax
+1:  pop r12
+    ret
+
+    .globl unloved_ut_const_item_thunk
+    unloved_ut_const_item_thunk:
+    push r12
+    mov r12, rax
+    call {c_item}
+    test r12, r12
+    je 1f
+    mov [r12], rax
+1:  pop r12
+    ret
+
+    .globl unloved_ut_const_app_thunk
+    unloved_ut_const_app_thunk:
+    push r12
+    mov r12, rax
+    call {c_app}
+    test r12, r12
+    je 1f
+    mov [r12], rax
+1:  pop r12
+    ret
+
+    .globl unloved_ut_const_plain_text_thunk
+    unloved_ut_const_plain_text_thunk:
+    push r12
+    mov r12, rax
+    call {c_plain}
+    test r12, r12
+    je 1f
+    mov [r12], rax
+1:  pop r12
+    ret
+
+    .globl unloved_ut_conforms_thunk
+    unloved_ut_conforms_thunk:
+    sub rsp, 8
+    mov rsi, rdi
+    mov rdi, r13
+    call {ut_conforms}
+    add rsp, 8
+    ret
+
+    .globl unloved_ut_eq_thunk
+    unloved_ut_eq_thunk:
+    sub rsp, 8
+    call {ut_eq}
+    add rsp, 8
+    ret
+
+    .globl unloved_ut_init_id_thunk
+    unloved_ut_init_id_thunk:
+    push r12
+    mov r12, rax
+    call {ut_init_id}
+    test r12, r12
+    je 1f
+    mov [r12], rax
+1:  pop r12
+    ret
+
+    .globl unloved_ut_init_ext_thunk
+    unloved_ut_init_ext_thunk:
+    push r12
+    mov r12, rax
+    call {ut_init_ext}
+    test r12, r12
+    je 1f
+    mov [r12], rax
+1:  pop r12
+    ret
+
+    .globl unloved_url_rv_thunk
+    unloved_url_rv_thunk:
+    push r12
+    mov r12, rax
+    test r13, r13
+    je 1f
+    mov rdi, [r13]
+    jmp 2f
+1:  xor edi, edi
+2:  call {url_rv}
+    test r12, r12
+    je 3f
+    mov [r12], rax
+3:  pop r12
+    xor r12d, r12d
+    ret
+
+    .globl unloved_url_rv_is_dir_thunk
+    unloved_url_rv_is_dir_thunk:
+    sub rsp, 8
+    mov rdi, r13
+    call {url_rv_dir}
+    add rsp, 8
+    ret
+
+    .globl unloved_url_rv_content_type_thunk
+    unloved_url_rv_content_type_thunk:
+    push r12
+    mov r12, rax
+    mov rdi, r13
+    call {url_rv_ct}
+    test r12, r12
+    je 1f
+    mov [r12], rax
+1:  pop r12
+    ret
+
+    .globl unloved_swift_url_std_file_thunk
+    .type unloved_swift_url_std_file_thunk, @function
+unloved_swift_url_std_file_thunk:
+    push r12
+    mov r12, rax
+    test r13, r13
+    je 1f
+    mov rdi, [r13]
+    jmp 2f
+1:
+    xor edi, edi
+2:
+    call {std_file}
+    test r12, r12
+    je 3f
+    mov [r12], rax
+3:
+    pop r12
+    ret
+
+    .globl unloved_swift_url_path_comps_thunk
+    .type unloved_swift_url_path_comps_thunk, @function
+unloved_swift_url_path_comps_thunk:
+    test r13, r13
+    je 1f
+    mov rdi, [r13]
+    jmp {path_comps}
+1:
+    xor edi, edi
+    jmp {path_comps}
+    "#,
+    last_comp = sym swift_url_last_path_component,
+    del_ext = sym swift_url_deleting_path_ext,
+    std_file = sym swift_url_standardized_file_url,
+    path_comps = sym swift_url_path_components,
+    ut_init = sym swift_ut_init_exported_as_inner,
+    ut_id = sym swift_ut_identifier_inner,
+    ut_ext = sym swift_ut_preferred_ext_inner,
+    c_json = sym swift_ut_const_json,
+    c_text = sym swift_ut_const_text,
+    c_yaml = sym swift_ut_const_yaml,
+    c_xml = sym swift_ut_const_xml,
+    c_rtf = sym swift_ut_const_rtf,
+    c_plist = sym swift_ut_const_plist,
+    c_data = sym swift_ut_const_data,
+    c_item = sym swift_ut_const_item,
+    c_app = sym swift_ut_const_app,
+    c_plain = sym swift_ut_const_plain_text,
+    ut_conforms = sym swift_ut_conforms_inner,
+    ut_eq = sym swift_ut_eq_inner,
+    ut_init_id = sym swift_ut_init_identifier_inner,
+    ut_init_ext = sym swift_ut_init_ext_inner,
+    url_rv = sym swift_url_resource_values_inner,
+    url_rv_dir = sym swift_url_rv_is_directory_inner,
+    url_rv_ct = sym swift_url_rv_content_type_inner,
+);
+
+#[cfg(target_arch = "x86_64")]
+extern "C" {
+    fn unloved_swift_url_last_comp_thunk();
+    fn unloved_swift_url_del_ext_thunk();
+    fn unloved_ut_init_exported_as_thunk();
+    fn unloved_ut_identifier_thunk();
+    fn unloved_ut_preferred_ext_thunk();
+    fn unloved_ut_const_json_thunk();
+    fn unloved_ut_const_text_thunk();
+    fn unloved_ut_const_yaml_thunk();
+    fn unloved_ut_const_xml_thunk();
+    fn unloved_ut_const_rtf_thunk();
+    fn unloved_ut_const_plist_thunk();
+    fn unloved_ut_const_data_thunk();
+    fn unloved_ut_const_item_thunk();
+    fn unloved_ut_const_app_thunk();
+    fn unloved_ut_const_plain_text_thunk();
+    fn unloved_ut_conforms_thunk();
+    fn unloved_ut_eq_thunk();
+    fn unloved_ut_init_id_thunk();
+    fn unloved_ut_init_ext_thunk();
+    fn unloved_url_rv_thunk();
+    fn unloved_url_rv_is_dir_thunk();
+    fn unloved_url_rv_content_type_thunk();
+    fn unloved_swift_url_std_file_thunk();
+    fn unloved_swift_url_path_comps_thunk();
 }
 
 #[cfg(target_arch = "x86_64")]
@@ -1433,7 +2287,48 @@ pub fn resolve_network_and_ui_symbol(normalized: &str) -> Option<usize> {
         "$s10Foundation6LocaleV14currencySymbolSSSgvg" => {
             swift_locale_currency_symbol as *const () as usize
         }
+        "$s10Foundation3URLV17lastPathComponentSSvg" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_swift_url_last_comp_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                swift_url_last_path_component as *const () as usize
+            }
+        }
+        "$s10Foundation3URLV21deletingPathExtensionACyF" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_swift_url_del_ext_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                swift_url_deleting_path_ext as *const () as usize
+            }
+        }
+        "$s10Foundation3URLV016standardizedFileB0ACvg" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_swift_url_std_file_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                swift_url_standardized_file_url as *const () as usize
+            }
+        }
+        "$s10Foundation3URLV14pathComponentsSaySSGvg" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_swift_url_path_comps_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                swift_url_path_components as *const () as usize
+            }
+        }
         "$s10Foundation3URLV4pathSSvg"
+        | "$s10Foundation3URLV4path14percentEncodedSSSb_tF"
         | "$s10Foundation3URLV14absoluteStringSSvg"
         | "$s10Foundation3URLV13pathExtensionSSvg" => {
             #[cfg(target_arch = "x86_64")]
@@ -1511,14 +2406,12 @@ pub fn resolve_network_and_ui_symbol(normalized: &str) -> Option<usize> {
         "$s10Foundation15AffineTransformV19_bridgeToObjectiveCSo08NSAffineC0CyF"
         | "$s10Foundation15AffineTransformV6rotate9byRadiansy12CoreGraphics7CGFloatV_tF"
         | "$s10Foundation15AffineTransformV9translate1x1yy12CoreGraphics7CGFloatV_AItF"
-        | "$s10Foundation17URLResourceValuesV11isDirectorySbSgvg"
         | "$s10Foundation22_convertErrorToNSErrorySo0E0Cs0C0_pF"
         | "$s10Foundation22_convertNSErrorToErrorys0E0_pSo0C0CSgF"
         | "$s10Foundation27_KeyValueCodingAndObservingPAAE010willChangeC03forys0B4PathCyxqd__Gn_tlF"
         | "$s10Foundation27_KeyValueCodingAndObservingPAAE09didChangeC03forys0B4PathCyxqd__Gn_tlF"
         | "$s10Foundation27_KeyValueCodingAndObservingPAAE7observe_7options13changeHandlerAA05NSKeyC11ObservationCs0B4PathCyxqd__G_So0kcF7OptionsVyx_AA0kC14ObservedChangeVyqd__GtctlF"
         | "$s10Foundation3URLV12bookmarkData7options30includingResourceValuesForKeys10relativeToAA0D0VSo28NSURLBookmarkCreationOptionsV_ShySo16NSURLResourceKeyaGSgACSgtKF"
-        | "$s10Foundation3URLV14resourceValues7forKeysAA011URLResourceD0VShySo16NSURLResourceKeyaG_tKF"
         | "$s10Foundation3URLV21resolvingBookmarkData7options10relativeTo08bookmarkE7IsStaleAcA0E0Vh_So30NSURLBookmarkResolutionOptionsVACSghSbztKcfC"
         | "$s10Foundation3URLV6string10relativeToACSgSSh_AFhtcfC"
         | "$s10Foundation3URLV6stringACSgSSh_tcfC"
@@ -1588,11 +2481,210 @@ pub fn resolve_network_and_ui_symbol(normalized: &str) -> Option<usize> {
         | "$s7SwiftUI4ViewPAAE05_makeC04view6inputsAA01_C7OutputsVAA11_GraphValueVyxG_AA01_C6InputsVtFZ"
         | "$s7SwiftUI4ViewPAAE05_makeC4List4view6inputsAA01_cE7OutputsVAA11_GraphValueVyxG_AA01_cE6InputsVtFZ"
         | "$s7SwiftUI4ViewPAAE14_viewListCount6inputsSiSgAA01_ceF6InputsV_tFZ"
-        | "$s7SwiftUI6ToggleV4isOn5labelACyxGAA7BindingVySbG_xyXEtcfC"
-        | "$s22UniformTypeIdentifiers6UTTypeV04mimeB012conformingToACSgSS_ACtcfC"
-        | "$s22UniformTypeIdentifiers6UTTypeV17filenameExtension12conformingToACSgSS_ACtcfC"
-        | "$s22UniformTypeIdentifiers6UTTypeV4dataACvgZ"
-        | "$s22UniformTypeIdentifiers6UTTypeVyACSgSScfC"
+        | "$s7SwiftUI6ToggleV4isOn5labelACyxGAA7BindingVySbG_xyXEtcfC" => {
+            stub_zero as *const () as usize
+        }
+        "$s22UniformTypeIdentifiers6UTTypeV10exportedAs12conformingToACSS_ACSgtcfC" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_ut_init_exported_as_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                stub_zero as *const () as usize
+            }
+        }
+        "$s22UniformTypeIdentifiers6UTTypeV10identifierSSvg" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_ut_identifier_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                stub_zero as *const () as usize
+            }
+        }
+        "$s22UniformTypeIdentifiers6UTTypeV26preferredFilenameExtensionSSSgvg" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_ut_preferred_ext_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                stub_zero as *const () as usize
+            }
+        }
+        "$s22UniformTypeIdentifiers6UTTypeV4jsonACvgZ" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_ut_const_json_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                stub_zero as *const () as usize
+            }
+        }
+        "$s22UniformTypeIdentifiers6UTTypeV4textACvgZ" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_ut_const_text_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                stub_zero as *const () as usize
+            }
+        }
+        "$s22UniformTypeIdentifiers6UTTypeV4yamlACvgZ" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_ut_const_yaml_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                stub_zero as *const () as usize
+            }
+        }
+        "$s22UniformTypeIdentifiers6UTTypeV3xmlACvgZ" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_ut_const_xml_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                stub_zero as *const () as usize
+            }
+        }
+        "$s22UniformTypeIdentifiers6UTTypeV3rtfACvgZ" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_ut_const_rtf_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                stub_zero as *const () as usize
+            }
+        }
+        "$s22UniformTypeIdentifiers6UTTypeV12propertyListACvgZ" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_ut_const_plist_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                stub_zero as *const () as usize
+            }
+        }
+        "$s22UniformTypeIdentifiers6UTTypeV4dataACvgZ" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_ut_const_data_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                stub_zero as *const () as usize
+            }
+        }
+        "$s22UniformTypeIdentifiers6UTTypeV4itemACvgZ" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_ut_const_item_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                stub_zero as *const () as usize
+            }
+        }
+        "$s22UniformTypeIdentifiers6UTTypeV11applicationACvgZ" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_ut_const_app_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                stub_zero as *const () as usize
+            }
+        }
+        "$s22UniformTypeIdentifiers6UTTypeV9plainTextACvgZ" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_ut_const_plain_text_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                stub_zero as *const () as usize
+            }
+        }
+        "$s22UniformTypeIdentifiers6UTTypeV8conforms2toSbAC_tF" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_ut_conforms_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                stub_zero as *const () as usize
+            }
+        }
+        "$s22UniformTypeIdentifiers6UTTypeV2eeoiySbAC_ACtFZ" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_ut_eq_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                stub_zero as *const () as usize
+            }
+        }
+        "$s22UniformTypeIdentifiers6UTTypeVyACSgSScfC" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_ut_init_id_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                stub_zero as *const () as usize
+            }
+        }
+        "$s22UniformTypeIdentifiers6UTTypeV17filenameExtension12conformingToACSgSS_ACtcfC" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_ut_init_ext_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                stub_zero as *const () as usize
+            }
+        }
+        "$s10Foundation3URLV14resourceValues7forKeysAA011URLResourceD0VShySo16NSURLResourceKeyaG_tKF" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_url_rv_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                stub_zero as *const () as usize
+            }
+        }
+        "$s10Foundation17URLResourceValuesV11isDirectorySbSgvg" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_url_rv_is_dir_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                stub_zero as *const () as usize
+            }
+        }
+        "$s10Foundation17URLResourceValuesV22UniformTypeIdentifiersE07contentE0AD6UTTypeVSgvg" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_url_rv_content_type_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                stub_zero as *const () as usize
+            }
+        }
+        "$s22UniformTypeIdentifiers6UTTypeV04mimeB012conformingToACSgSS_ACtcfC"
         | "$sScA15unownedExecutorScevgTj"
         | "$sScP8rawValues5UInt8Vvg"
         | "$sScT6cancelyyF"
@@ -1608,9 +2700,6 @@ pub fn resolve_network_and_ui_symbol(normalized: &str) -> Option<usize> {
         | "$sSo13os_log_type_ta0A0E5debugABvgZ"
         | "$sSo13os_log_type_ta0A0E5faultABvgZ"
         | "$sSo9OS_os_logC0B0E7defaultABvgZ"
-        | "$s22UniformTypeIdentifiers6UTTypeV10exportedAs12conformingToACSS_ACSgtcfC"
-        | "$s22UniformTypeIdentifiers6UTTypeV10identifierSSvg"
-        | "$s22UniformTypeIdentifiers6UTTypeV11applicationACvgZ"
         | "$s7Combine12PublisherBoxCMo"
         | "$s7Combine14AnyCancellableC5store2inyShyACGz_tF"
         | "$s7Combine9PublisherPAAs5NeverO7FailureRtzrlE4sink12receiveValueAA14AnyCancellableCy6OutputQzc_tF"

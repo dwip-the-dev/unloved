@@ -51,6 +51,19 @@ pub fn run_executable(path: &Path, args: &[String]) -> Result<i32, RuntimeError>
         unloved_corefoundation::set_main_bundle_path(bundle_dir);
     }
 
+    let open_files: Vec<String> = args
+        .iter()
+        .filter(|a| !a.starts_with('-') && Path::new(a).exists())
+        .map(|a| {
+            std::fs::canonicalize(a)
+                .map(|p| p.to_string_lossy().into_owned())
+                .unwrap_or_else(|_| a.clone())
+        })
+        .collect();
+    if !open_files.is_empty() {
+        unloved_appkit::set_launch_files(open_files);
+    }
+
     let raw_bytes = std::fs::read(path).map_err(|source| RuntimeError::Io {
         path: path.to_path_buf(),
         source,

@@ -319,6 +319,11 @@ fn user_defaults() -> &'static Mutex<HashMap<String, usize>> {
     USER_DEFAULTS_MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
+fn registered_defaults() -> &'static Mutex<HashMap<String, usize>> {
+    static MAP: OnceLock<Mutex<HashMap<String, usize>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
 extern "C" fn nsdate_now(_cls: Id, _cmd: Sel) -> Id {
     cf_date_create(ptr::null(), cf_absolute_time_get_current())
         .cast_mut()
@@ -333,7 +338,7 @@ extern "C" fn nsdate_time_interval_since_1970(this: Id, _cmd: Sel) -> f64 {
     cf_date_get_absolute_time(this.cast()) + 978_307_200.0
 }
 
-extern "C" fn nserror_with_domain(
+pub(crate) extern "C" fn nserror_with_domain(
     cls: Id,
     _cmd: Sel,
     domain: Id,
@@ -750,6 +755,19 @@ extern "C" fn ns_user_defaults_init_with_suite(this: Id, _cmd: Sel, _suite: Id) 
 
 extern "C" fn ns_user_defaults_object_for_key(_this: Id, _cmd: Sel, key: Id) -> Id {
     let k = cfstring_to_rust(key.cast()).unwrap_or_default();
+    if k == "encodingList" {
+        // Force a minimal UTF-8-only candidate list to avoid CotEditor's
+        // crash-prone multi-encoding candidate path.
+        let value: i64 = 0x0800_0100;
+        let number = unsafe {
+            unloved_corefoundation::cf_number_create(ptr::null(), 4, (&raw const value).cast())
+        };
+        let values = [number as *const c_void];
+        let array = unsafe {
+            unloved_corefoundation::cf_array_create(ptr::null(), values.as_ptr(), 1, ptr::null())
+        };
+        return array.cast_mut().cast();
+    }
     if std::env::var_os("UNLOVED_TRACE_DEFAULTS").is_some() {
         eprintln!("[DEFAULTS] objectForKey: {k}");
     }
@@ -757,6 +775,12 @@ extern "C" fn ns_user_defaults_object_for_key(_this: Id, _cmd: Sel, key: Id) -> 
         .lock()
         .ok()
         .and_then(|m| m.get(&k).copied())
+        .or_else(|| {
+            registered_defaults()
+                .lock()
+                .ok()
+                .and_then(|m| m.get(&k).copied())
+        })
         .unwrap_or(0);
     if stored != 0 {
         return stored as Id;
@@ -848,11 +872,15 @@ extern "C" fn ns_user_defaults_register_defaults(_this: Id, _cmd: Sel, dict: Id)
         return;
     }
     let entries = unloved_corefoundation::cf_dictionary_entries(dict.cast());
-    if let Ok(mut map) = user_defaults().lock() {
+    if let Ok(mut map) = registered_defaults().lock() {
         for (k, v_addr) in entries {
-            if !map.contains_key(&k) && v_addr != 0 {
+            if v_addr != 0 {
                 unloved_objc::objc_retain(v_addr as Id);
-                map.insert(k, v_addr);
+                if let Some(old_val) = map.insert(k, v_addr) {
+                    if old_val != 0 && old_val != v_addr {
+                        unloved_objc::objc_release(old_val as Id);
+                    }
+                }
             }
         }
     }
@@ -860,6 +888,12 @@ extern "C" fn ns_user_defaults_register_defaults(_this: Id, _cmd: Sel, dict: Id)
 
 extern "C" fn ns_user_defaults_dictionary_rep(_this: Id, _cmd: Sel) -> Id {
     let dict = cf_dictionary_create_mutable(ptr::null(), 0, ptr::null(), ptr::null());
+    if let Ok(m) = registered_defaults().lock() {
+        for (k, &v) in m.iter() {
+            let kref = cfstring_from_str(k);
+            unloved_corefoundation::cf_dictionary_set_value(dict, kref.cast(), v as *const c_void);
+        }
+    }
     if let Ok(m) = user_defaults().lock() {
         for (k, &v) in m.iter() {
             let kref = cfstring_from_str(k);

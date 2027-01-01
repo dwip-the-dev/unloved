@@ -477,6 +477,10 @@ pub extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
                     y: cursor_y,
                 };
                 if left_down {
+                    if hosting::get_hosting_view_adapter(content_view).is_none() {
+                        let top_y = (win_h - cursor_y).max(0.0);
+                        let _ = view_renderer::handle_drag(cursor_x, top_y);
+                    }
                     dispatch_event(
                         6, // NSEventTypeLeftMouseDragged
                         c"mouseDragged:",
@@ -600,7 +604,11 @@ pub extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
                     if let Some(adapter) = hosting::get_hosting_view_adapter(content_view) {
                         let _ = adapter.on_click(cursor_x, top_y);
                     } else {
-                        let _ = view_renderer::handle_click(cursor_x, top_y);
+                        let _ = view_renderer::handle_click_ext(
+                            cursor_x,
+                            top_y,
+                            click_count.max(1) as u32,
+                        );
                     }
                 }
                 let loc = CGPoint {
@@ -661,6 +669,9 @@ pub extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
             InputEvent::MouseWheel { dx, dy, precise } => {
                 if let Some(adapter) = hosting::get_hosting_view_adapter(content_view) {
                     let _ = adapter.on_scroll(dy);
+                } else {
+                    let top_y = (win_h - cursor_y).max(0.0);
+                    let _ = view_renderer::handle_scroll(cursor_x, top_y, dy);
                 }
                 let loc = CGPoint {
                     x: cursor_x,
@@ -722,6 +733,13 @@ pub extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
                 if pressed {
                     if let Some(adapter) = hosting::get_hosting_view_adapter(content_view) {
                         let _ = adapter.on_key_down(key_code, &chars, modifier_flags);
+                    } else {
+                        let _ = view_renderer::handle_key_down(
+                            key_code,
+                            &chars,
+                            &chars_no_mods,
+                            modifier_flags,
+                        );
                     }
                 }
                 let loc = CGPoint {

@@ -4,6 +4,7 @@
 
 use std::collections::BTreeSet;
 use std::ffi::c_void;
+use std::ptr;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -448,6 +449,138 @@ extern "C" fn url_documents_dir() -> *mut c_void {
     let _ = std::fs::create_dir_all(&base);
     let s = rust_to_swift_string(&base);
     crate::overlays::swift_url_file_url_with_path(s.count_and_flags, s.object).cast()
+}
+
+extern "C" fn url_deleting_last_path_component_inner(url_ptr: *const usize) -> *mut c_void {
+    let url = if !url_ptr.is_null() && crate::abi::is_addr_readable(url_ptr as usize, 8) {
+        unsafe { *url_ptr as *const c_void }
+    } else {
+        ptr::null()
+    };
+    if url.is_null() {
+        return ptr::null_mut();
+    }
+    let cf = unloved_corefoundation::cf_url_copy_file_system_path(url, 0);
+    let path = if !cf.is_null() {
+        let s = unloved_corefoundation::cfstring_to_rust(cf).unwrap_or_default();
+        unloved_corefoundation::cf_release(cf.cast());
+        s
+    } else {
+        return ptr::null_mut();
+    };
+    let parent = std::path::Path::new(&path)
+        .parent()
+        .map(|p| p.to_string_lossy().into_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "/".to_string());
+    let s = rust_to_swift_string(&parent);
+    crate::overlays::swift_url_file_url_with_path(s.count_and_flags, s.object).cast()
+}
+
+extern "C" fn url_appending_path_hint_inner(
+    path_ptr: *const SwiftString,
+    url_ptr: *const usize,
+) -> *mut c_void {
+    let url = if !url_ptr.is_null() && crate::abi::is_addr_readable(url_ptr as usize, 8) {
+        unsafe { *url_ptr as *const c_void }
+    } else {
+        ptr::null()
+    };
+    let base = if !url.is_null() {
+        let cf = unloved_corefoundation::cf_url_copy_file_system_path(url, 0);
+        if !cf.is_null() {
+            let s = unloved_corefoundation::cfstring_to_rust(cf).unwrap_or_default();
+            unloved_corefoundation::cf_release(cf.cast());
+            s
+        } else {
+            String::new()
+        }
+    } else {
+        String::new()
+    };
+    let comp = if !path_ptr.is_null() && crate::abi::is_addr_readable(path_ptr as usize, 16) {
+        let ss = unsafe { ptr::read_unaligned(path_ptr) };
+        swift_string_to_rust(ss)
+    } else {
+        String::new()
+    };
+    let joined = if base.is_empty() {
+        comp
+    } else if comp.is_empty() {
+        base
+    } else if base.ends_with('/') {
+        format!("{base}{}", comp.trim_start_matches('/'))
+    } else {
+        format!("{base}/{}", comp.trim_start_matches('/'))
+    };
+    let s = rust_to_swift_string(&joined);
+    crate::overlays::swift_url_file_url_with_path(s.count_and_flags, s.object).cast()
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+extern "C" fn swift_url_app_support_dir_thunk() {
+    core::arch::naked_asm!(
+        "push r12",
+        "mov r12, rax",
+        "call {inner}",
+        "test r12, r12",
+        "je 1f",
+        "mov [r12], rax",
+        "1: pop r12",
+        "ret",
+        inner = sym url_application_support_dir,
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+extern "C" fn swift_url_documents_dir_thunk() {
+    core::arch::naked_asm!(
+        "push r12",
+        "mov r12, rax",
+        "call {inner}",
+        "test r12, r12",
+        "je 1f",
+        "mov [r12], rax",
+        "1: pop r12",
+        "ret",
+        inner = sym url_documents_dir,
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+extern "C" fn swift_url_deleting_last_comp_thunk() {
+    core::arch::naked_asm!(
+        "push r12",
+        "mov r12, rax",
+        "mov rdi, r13",
+        "call {inner}",
+        "test r12, r12",
+        "je 1f",
+        "mov [r12], rax",
+        "1: pop r12",
+        "ret",
+        inner = sym url_deleting_last_path_component_inner,
+    );
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+extern "C" fn swift_url_appending_path_hint_thunk() {
+    core::arch::naked_asm!(
+        "push r12",
+        "mov r12, rax",
+        "mov rsi, r13",
+        "call {inner}",
+        "test r12, r12",
+        "je 1f",
+        "mov [r12], rax",
+        "1: pop r12",
+        "ret",
+        inner = sym url_appending_path_hint_inner,
+    );
 }
 
 // ---------------------------------------------------------------------------
@@ -895,9 +1028,45 @@ pub fn resolve_foundation_extra_symbol(sym: &str) -> Option<usize> {
             (&raw const URL_DIR_HINT_INFER) as usize
         }
         "$s10Foundation3URLV27applicationSupportDirectoryACvgZ" => {
-            url_application_support_dir as *const () as usize
+            #[cfg(target_arch = "x86_64")]
+            {
+                swift_url_app_support_dir_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                url_application_support_dir as *const () as usize
+            }
         }
-        "$s10Foundation3URLV18documentsDirectoryACvgZ" => url_documents_dir as *const () as usize,
+        "$s10Foundation3URLV18documentsDirectoryACvgZ" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                swift_url_documents_dir_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                url_documents_dir as *const () as usize
+            }
+        }
+        "$s10Foundation3URLV25deletingLastPathComponentACyF" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                swift_url_deleting_last_comp_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                url_deleting_last_path_component_inner as *const () as usize
+            }
+        }
+        "$s10Foundation3URLV9appending4path13directoryHintACx_AC09DirectoryF0OtSyRzlF" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                swift_url_appending_path_hint_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                url_appending_path_hint_inner as *const () as usize
+            }
+        }
 
         // Localization & String helpers
         "$s10Foundation17NSLocalizedString_9tableName6bundle5value7commentS2S_SSSgSo8NSBundleCS2StF" => {
@@ -990,12 +1159,7 @@ pub fn resolve_foundation_extra_symbol(sym: &str) -> Option<usize> {
         | "$s10Foundation20PredicateExpressionsO9build_ArgyxxAA0B10ExpressionRzlFZ"
         | "$s10Foundation24NSKeyValueObservedChangeV03newC0xSgvg"
         | "$s10Foundation24NSKeyValueObservedChangeV03oldC0xSgvg"
-        | "$s10Foundation3URLV17lastPathComponentSSvg"
         | "$s10Foundation3URLV18dataRepresentation10relativeTo10isAbsoluteACSgAA4DataVh_AGhSbtcfC"
-        | "$s10Foundation3URLV21deletingPathExtensionACyF"
-        | "$s10Foundation3URLV22appendingPathComponentyACSSF"
-        | "$s10Foundation3URLV25deletingLastPathComponentACyF"
-        | "$s10Foundation3URLV9appending4path13directoryHintACx_AC09DirectoryF0OtSyRzlF"
         | "$s10Foundation4DataV10LargeSliceV21ensureUniqueReferenceyyF"
         | "$s10Foundation4DataV15_RepresentationO15replaceSubrange_4with5countySnySiG_SVSgSitF"
         | "$s10Foundation4DataV15_RepresentationO6append10contentsOfySW_tF"

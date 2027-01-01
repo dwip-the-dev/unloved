@@ -805,6 +805,13 @@ pub fn set_main_bundle_path(path: impl Into<PathBuf>) {
     }
 }
 
+pub fn main_bundle_path() -> PathBuf {
+    MAIN_BUNDLE_PATH
+        .get()
+        .and_then(|m| m.lock().ok().map(|g| g.clone()))
+        .unwrap_or_else(|| std::env::current_dir().unwrap_or_else(|_| PathBuf::from(".")))
+}
+
 pub extern "C" fn cf_bundle_get_main_bundle() -> CFBundleRef {
     static BUNDLE: OnceLock<usize> = OnceLock::new();
     *BUNDLE.get_or_init(|| {

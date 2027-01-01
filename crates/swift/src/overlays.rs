@@ -938,6 +938,10 @@ pub fn resolve_overlay_symbol(normalized: &str) -> Option<usize> {
                 swift_url_bridge_to_objc as *const () as usize
             }
         }
+        "$s15Synchronization5MutexVMa" => {
+            crate::symbolic::swift_mutex_metadata_accessor as *const () as usize
+        }
+        "$s15Synchronization5MutexVMn" => (&raw const crate::symbolic::DESC_MUTEX) as usize,
         "$s10Foundation4DateVACycfC" => swift_date_now as *const () as usize,
         "$s10Foundation4DateV21timeIntervalSince1970Sdvg" => {
             swift_date_time_interval_since_1970 as *const () as usize

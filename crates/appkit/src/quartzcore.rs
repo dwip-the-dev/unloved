@@ -247,6 +247,73 @@ extern "C" fn text_storage_length(this: Id, _cmd: Sel) -> usize {
         .unwrap_or(0)
 }
 
+fn sync_text_storage_to_views(ts_id: usize) {
+    let (text, lms) = match text_storage_states().lock().ok() {
+        Some(m) => match m.get(&ts_id) {
+            Some(st) => (st.text.clone(), st.layout_managers.clone()),
+            None => return,
+        },
+        None => return,
+    };
+    let mut tcs = Vec::new();
+    if let Ok(lm_map) = layout_manager_states().lock() {
+        for lm in lms {
+            if let Some(st) = lm_map.get(&lm) {
+                tcs.extend_from_slice(&st.text_containers);
+            }
+        }
+    }
+    let mut tvs = Vec::new();
+    if let Ok(tc_map) = text_container_states().lock() {
+        for tc in tcs {
+            if let Some(st) = tc_map.get(&tc) {
+                if st.text_view != 0 {
+                    tvs.push(st.text_view);
+                }
+            }
+        }
+    }
+    for tv in tvs {
+        crate::view_renderer::update_props(tv, |p| {
+            p.string_value = Some(text.clone());
+        });
+    }
+}
+
+/// Keeps the backing `NSTextStorage` synchronized when the user types into an `NSTextView`.
+pub(crate) fn update_text_view_storage(tv_id: usize, text: &str) {
+    let ts_id = textview_states()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&tv_id).map(|st| st.text_storage))
+        .unwrap_or(0);
+    if ts_id != 0 {
+        if let Ok(mut m) = text_storage_states().lock() {
+            m.entry(ts_id).or_default().text = text.to_string();
+        }
+    }
+}
+
+/// Returns the first open document's file path if one exists (used for Cmd/Ctrl+S).
+pub(crate) fn current_document_file_path() -> Option<String> {
+    let url = doc_map().lock().ok().and_then(|m| {
+        m.values().find_map(|s| {
+            if s.file_url != 0 {
+                Some(s.file_url)
+            } else {
+                None
+            }
+        })
+    })?;
+    let cf_path = unloved_corefoundation::cf_url_copy_file_system_path(url as *const _, 0);
+    if cf_path.is_null() {
+        return None;
+    }
+    let path = unloved_corefoundation::cfstring_to_rust(cf_path);
+    unloved_corefoundation::cf_release(cf_path.cast());
+    path
+}
+
 extern "C" fn text_storage_replace_chars(this: Id, _cmd: Sel, range: NsRange, s: Id) {
     let replacement = cfstring_to_rust_local(s).unwrap_or_default();
     if let Ok(mut m) = text_storage_states().lock() {
@@ -258,6 +325,7 @@ extern "C" fn text_storage_replace_chars(this: Id, _cmd: Sel, range: NsRange, s:
         utf16.splice(start..end, rep16);
         st.text = String::from_utf16_lossy(&utf16);
     }
+    sync_text_storage_to_views(this as usize);
 }
 
 extern "C" fn text_storage_add_lm(this: Id, _cmd: Sel, lm: Id) {
@@ -274,6 +342,7 @@ extern "C" fn text_storage_add_lm(this: Id, _cmd: Sel, lm: Id) {
     if let Ok(mut m) = layout_manager_states().lock() {
         m.entry(lm as usize).or_default().text_storage = this as usize;
     }
+    sync_text_storage_to_views(this as usize);
 }
 
 extern "C" fn text_storage_lms(this: Id, _cmd: Sel) -> Id {
@@ -944,6 +1013,73 @@ extern "C" fn split_item_vc(this: Id, _cmd: Sel) -> Id {
         .unwrap_or(0) as Id
 }
 
+extern "C" fn split_vc_add_child(this: Id, _cmd: Sel, child: Id) {
+    if child.is_null() {
+        return;
+    }
+    let super_cls = unsafe { unloved_objc::objc_get_class(c"NSViewController".as_ptr()) };
+    if !super_cls.is_null() {
+        let imp = unloved_objc::objc_lookup_imp_quiet(
+            super_cls.cast(),
+            unloved_objc::sel_register_name(c"addChildViewController:".as_ptr()),
+        );
+        if imp != 0 {
+            let f: extern "C" fn(Id, Sel, Id) = unsafe { std::mem::transmute(imp) };
+            f(this, _cmd, child);
+        }
+    }
+    // AppKit NSSplitViewController automatically wraps added child VCs into split view items.
+    if crate::view_renderer::is_kind_of(child as usize, "NSSplitViewItemAccessoryViewController") {
+        return;
+    }
+    let already_present = split_vc_items()
+        .lock()
+        .ok()
+        .and_then(|m| {
+            m.get(&(this as usize)).map(|items| {
+                items.iter().any(|item_id| {
+                    split_item_vcs()
+                        .lock()
+                        .ok()
+                        .and_then(|vm| vm.get(item_id).copied())
+                        == Some(child as usize)
+                })
+            })
+        })
+        .unwrap_or(false);
+    if !already_present {
+        let item = split_item_with_vc(ptr::null_mut(), ptr::null(), child);
+        if !item.is_null() {
+            split_vc_add_item(this, ptr::null(), item);
+        }
+    }
+}
+
+extern "C" fn split_vc_set_items(this: Id, _cmd: Sel, arr: Id) {
+    if let Ok(mut m) = split_vc_items().lock() {
+        m.remove(&(this as usize));
+    }
+    if let Some(root_view) = split_vc_views()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).copied())
+    {
+        crate::view_renderer::update_props(root_view, |p| {
+            p.arranged_subviews.clear();
+        });
+    }
+    if arr.is_null() {
+        return;
+    }
+    let items: Vec<usize> = match unsafe { unloved_corefoundation::cf_payload_ref(arr.cast()) } {
+        Some(unloved_corefoundation::CfPayload::Array(v)) => v.clone(),
+        _ => return,
+    };
+    for item_id in items {
+        split_vc_add_item(this, ptr::null(), item_id as Id);
+    }
+}
+
 extern "C" fn split_vc_add_item(this: Id, _cmd: Sel, item: Id) {
     if item.is_null() {
         return;
@@ -1552,11 +1688,196 @@ struct DocumentState {
     file_type: Option<String>,
     display_name: Option<String>,
     change_count: isize,
+    pending_content: Option<String>,
 }
 
 fn doc_map() -> &'static Mutex<HashMap<usize, DocumentState>> {
     static MAP: OnceLock<Mutex<HashMap<usize, DocumentState>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+extern "C" fn doc_init_with_contents_url(
+    this: Id,
+    _cmd: Sel,
+    url: Id,
+    type_name: Id,
+    out_err: *mut Id,
+) -> Id {
+    let doc = doc_init_with_type_error(this, _cmd, type_name, out_err);
+    if doc.is_null() {
+        return ptr::null_mut();
+    }
+    if !url.is_null() {
+        doc_set_file_url(doc, _cmd, url);
+        let cf_path = unloved_corefoundation::cf_url_copy_file_system_path(url.cast(), 0);
+        if !cf_path.is_null() {
+            let path_opt = unloved_corefoundation::cfstring_to_rust(cf_path);
+            unloved_corefoundation::cf_release(cf_path.cast());
+            if let Some(path) = path_opt {
+                if let Some(name) = std::path::Path::new(&path)
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                {
+                    let cf_name = cfstring_from_str(name);
+                    doc_set_display_name(doc, _cmd, cf_name.cast_mut().cast());
+                    unloved_corefoundation::cf_release(cf_name.cast());
+                }
+                let content = std::fs::read_to_string(&path).unwrap_or_default();
+                if let Ok(mut m) = doc_map().lock() {
+                    m.entry(doc as usize).or_default().pending_content = Some(content);
+                }
+            }
+        }
+    }
+    doc
+}
+
+extern "C" fn doc_read_from_url_noop(
+    _this: Id,
+    _cmd: Sel,
+    _url: Id,
+    _type_name: Id,
+    _out_err: *mut Id,
+) -> bool {
+    true
+}
+
+pub(crate) fn open_document_with_url(_dc: Id, url: Id, display: bool) -> Id {
+    let resolved = resolve_primary_doc_class_from_bundle();
+    let doc_cls = if !resolved.is_null() {
+        resolved
+    } else {
+        unsafe { unloved_objc::objc_get_class(c"NSDocument".as_ptr()) }
+    };
+    if doc_cls.is_null() {
+        return ptr::null_mut();
+    }
+    let inst = unloved_objc::objc_alloc_instance(doc_cls.cast());
+    let type_name = doc_ctrl_type_for_url(_dc, ptr::null(), url, ptr::null_mut());
+    let mut err: Id = ptr::null_mut();
+    let doc = doc_init_with_contents_url(
+        inst,
+        unloved_objc::sel_register_name(c"initWithContentsOfURL:ofType:error:".as_ptr()),
+        url,
+        type_name,
+        &mut err,
+    );
+    if doc.is_null() {
+        return ptr::null_mut();
+    }
+    doc_ctrl_add_document(_dc, ptr::null(), doc);
+    let mc_sel = unloved_objc::sel_register_name(c"makeWindowControllers".as_ptr());
+    let send_mc: extern "C" fn(Id, Sel) = unsafe {
+        std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+    };
+    send_mc(doc, mc_sel);
+    if display {
+        let show_sel = unloved_objc::sel_register_name(c"showWindows".as_ptr());
+        let send_show: extern "C" fn(Id, Sel) = unsafe {
+            std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+        };
+        send_show(doc, show_sel);
+    }
+    doc
+}
+
+extern "C" fn doc_ctrl_type_for_url(_this: Id, _cmd: Sel, url: Id, _out_err: *mut Id) -> Id {
+    let ext = if !url.is_null() {
+        let cf_path = unloved_corefoundation::cf_url_copy_file_system_path(url.cast(), 0);
+        if cf_path.is_null() {
+            None
+        } else {
+            let path_opt = unloved_corefoundation::cfstring_to_rust(cf_path);
+            unloved_corefoundation::cf_release(cf_path.cast());
+            path_opt.and_then(|p| {
+                std::path::Path::new(&p)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+            })
+        }
+    } else {
+        None
+    };
+    let uti = match ext.as_deref() {
+        Some("txt") | Some("text") | Some("log") => "public.plain-text",
+        Some("md") | Some("markdown") => "net.daringfireball.markdown",
+        Some("json") => "public.json",
+        Some("xml") => "public.xml",
+        Some("html") | Some("htm") => "public.html",
+        Some("swift") => "public.swift-source",
+        Some("rs") => "public.source-code",
+        Some("py") => "public.python-script",
+        _ => "public.plain-text",
+    };
+    cfstring_from_str(uti).cast_mut().cast()
+}
+
+extern "C" fn doc_ctrl_make_doc_with_url(
+    this: Id,
+    _cmd: Sel,
+    url: Id,
+    type_name: Id,
+    out_err: *mut Id,
+) -> Id {
+    let resolved = resolve_primary_doc_class_from_bundle();
+    let doc_cls = if !resolved.is_null() {
+        resolved
+    } else {
+        unsafe { unloved_objc::objc_get_class(c"NSDocument".as_ptr()) }
+    };
+    if doc_cls.is_null() {
+        return ptr::null_mut();
+    }
+    let inst = unloved_objc::objc_alloc_instance(doc_cls.cast());
+    let _ = this;
+    doc_init_with_contents_url(
+        inst,
+        unloved_objc::sel_register_name(c"initWithContentsOfURL:ofType:error:".as_ptr()),
+        url,
+        type_name,
+        out_err,
+    )
+}
+
+extern "C" fn doc_ctrl_open_doc_with_url(
+    this: Id,
+    _cmd: Sel,
+    url: Id,
+    display: bool,
+    completion: *const std::ffi::c_void,
+) {
+    #[repr(C)]
+    struct BlockLiteral {
+        isa: *const std::ffi::c_void,
+        flags: i32,
+        reserved: i32,
+        invoke: extern "C" fn(*const BlockLiteral, Id, bool, Id),
+    }
+    let doc = open_document_with_url(this, url, display);
+    if !completion.is_null() {
+        let blk = completion.cast::<BlockLiteral>();
+        unsafe {
+            ((*blk).invoke)(blk, doc, false, ptr::null_mut());
+        }
+    }
+}
+
+pub(crate) fn call_view_did_load_once(vc: Id) {
+    if vc.is_null() {
+        return;
+    }
+    let first_load = vc_view_did_load_called()
+        .lock()
+        .ok()
+        .map(|mut s| s.insert(vc as usize))
+        .unwrap_or(false);
+    if first_load {
+        let send0: extern "C" fn(Id, Sel) = unsafe {
+            std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+        };
+        send0(vc, unloved_objc::sel_register_name(c"viewDidLoad".as_ptr()));
+    }
 }
 
 extern "C" fn doc_init_with_type_error(
@@ -1639,8 +1960,44 @@ extern "C" fn doc_show_windows(this: Id, _cmd: Sel) {
     let send: extern "C" fn(Id, Sel, Id) = unsafe {
         std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
     };
-    for wc in wcs {
+    for &wc in &wcs {
         send(wc as Id, sel, this);
+    }
+    let content = doc_map().lock().ok().and_then(|m| {
+        m.get(&(this as usize))
+            .and_then(|s| s.pending_content.clone())
+    });
+    if let Some(content) = content {
+        let send0: extern "C" fn(Id, Sel) -> Id = unsafe {
+            std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+        };
+        let ts_sel = unloved_objc::sel_register_name(c"textStorage".as_ptr());
+        let ts = if unloved_objc::objc_lookup_imp_quiet(this, ts_sel) != 0 {
+            send0(this, ts_sel)
+        } else {
+            ptr::null_mut()
+        };
+        if !ts.is_null() {
+            if let Ok(mut m) = text_storage_states().lock() {
+                m.entry(ts as usize).or_default().text = content.clone();
+            }
+            sync_text_storage_to_views(ts as usize);
+        } else {
+            // Fall back to updating every text view belonging to this document's window.
+            let mut win_views = Vec::new();
+            for wc in &wcs {
+                let win = wc_window(*wc as Id, ptr::null());
+                if !win.is_null() {
+                    let cv = crate::window::nswindow_content_view(win, ptr::null());
+                    if !cv.is_null() {
+                        win_views.push(cv as usize);
+                    }
+                }
+            }
+            for cv in win_views {
+                crate::view_renderer::set_text_on_descendant_text_views(cv, &content);
+            }
+        }
     }
 }
 
@@ -3652,6 +4009,10 @@ pub fn register_quartzcore_and_extended_appkit() {
                 nsvc_set_preferred_size as *const () as usize,
             ),
             ("description", objc_noop_id as *const () as usize),
+            (
+                "invalidateRestorableState",
+                objc_noop_void as *const () as usize,
+            ),
         ],
         &[],
     );
@@ -4617,6 +4978,14 @@ pub fn register_quartzcore_and_extended_appkit() {
                 doc_init_with_type_error as *const () as usize,
             ),
             (
+                "initWithContentsOfURL:ofType:error:",
+                doc_init_with_contents_url as *const () as usize,
+            ),
+            (
+                "readFromURL:ofType:error:",
+                doc_read_from_url_noop as *const () as usize,
+            ),
+            (
                 "addWindowController:",
                 doc_add_window_controller as *const () as usize,
             ),
@@ -4651,6 +5020,18 @@ pub fn register_quartzcore_and_extended_appkit() {
             ("undoManager", objc_noop_id as *const () as usize),
             ("windowForSheet", doc_window_for_sheet as *const () as usize),
             ("presentError:", doc_present_error as *const () as usize),
+            (
+                "invalidateRestorableState",
+                objc_noop_void as *const () as usize,
+            ),
+            (
+                "initWithContentsOfURL:ofType:error:",
+                doc_init_with_contents_url as *const () as usize,
+            ),
+            (
+                "readFromURL:ofType:error:",
+                doc_read_from_url_noop as *const () as usize,
+            ),
         ],
         &[],
     );
@@ -4683,6 +5064,18 @@ pub fn register_quartzcore_and_extended_appkit() {
             (
                 "openUntitledDocumentAndDisplay:error:",
                 doc_ctrl_open_untitled as *const () as usize,
+            ),
+            (
+                "typeForContentsOfURL:error:",
+                doc_ctrl_type_for_url as *const () as usize,
+            ),
+            (
+                "makeDocumentWithContentsOfURL:ofType:error:",
+                doc_ctrl_make_doc_with_url as *const () as usize,
+            ),
+            (
+                "openDocumentWithContentsOfURL:display:completionHandler:",
+                doc_ctrl_open_doc_with_url as *const () as usize,
             ),
             ("newDocument:", doc_ctrl_new_document as *const () as usize),
         ],
@@ -5298,6 +5691,7 @@ pub fn register_quartzcore_and_extended_appkit() {
                 objc_noop_void as *const () as usize,
             ),
             ("baseWritingDirection", objc_ret_false as *const () as usize),
+            ("hasMarkedText", objc_ret_false as *const () as usize),
         ],
         &[],
     );
@@ -5548,7 +5942,15 @@ pub fn register_quartzcore_and_extended_appkit() {
                 "splitViewItems",
                 split_vc_items_getter as *const () as usize,
             ),
+            (
+                "setSplitViewItems:",
+                split_vc_set_items as *const () as usize,
+            ),
             ("addSplitViewItem:", split_vc_add_item as *const () as usize),
+            (
+                "addChildViewController:",
+                split_vc_add_child as *const () as usize,
+            ),
             (
                 "insertSplitViewItem:atIndex:",
                 split_vc_insert_item as *const () as usize,

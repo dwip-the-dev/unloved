@@ -886,8 +886,12 @@ pub extern "C" fn class_get_superclass(cls: *mut ObjcClass) -> *mut ObjcClass {
             return meta.superclass as *mut ObjcClass;
         }
     }
-    // Never dereference unregistered non-class pointers (e.g. arbitrary Swift memory).
-    ptr::null_mut()
+    // Fallback for guest Objective-C classes: read the raw superclass pointer.
+    if (0x0000_7fff_0000_0000..0x0000_8000_0000_0000).contains(&addr) {
+        unsafe { (cls as *const ObjcClass).read().superclass }
+    } else {
+        ptr::null_mut()
+    }
 }
 
 pub extern "C" fn class_get_name(cls: *mut ObjcClass) -> *const c_char {
@@ -897,6 +901,20 @@ pub extern "C" fn class_get_name(cls: *mut ObjcClass) -> *const c_char {
     if let Ok(mut reg) = registry().write() {
         if let Some(name) = reg.classes.get(&(cls as usize)).map(|m| m.name.clone()) {
             return reg.intern_selector(&name) as *const c_char;
+        }
+    }
+    // Fallback for guest Objective-C classes: read class_ro->name.
+    let addr = cls as usize;
+    if (0x0000_7fff_0000_0000..0x0000_8000_0000_0000).contains(&addr) && (addr & 7) == 0 {
+        unsafe {
+            let class = &*(cls as *const ObjcClass);
+            let ro = (class.bits & crate::abi::FAST_DATA_MASK) as *const crate::abi::ClassRo;
+            if !ro.is_null() {
+                let name = (*ro).name;
+                if !name.is_null() {
+                    return name;
+                }
+            }
         }
     }
     c"UnknownClass".as_ptr()

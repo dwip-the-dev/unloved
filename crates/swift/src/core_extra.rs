@@ -776,6 +776,63 @@ extern "C" fn swift_string_utf8_distance(from: u64, to: u64) -> isize {
     ((to >> 16) as i64 - (from >> 16) as i64) as isize
 }
 
+extern "C" fn swift_string_from_lossless(
+    src_ptr: *const u64,
+    type_md: *const c_void,
+    _lossless_wt: *const c_void,
+    _seq_wt: *const c_void,
+) -> SwiftString {
+    use crate::overlays::swift_string_from_bytes;
+    if src_ptr.is_null() || !crate::abi::is_addr_readable(src_ptr as usize, 16) {
+        return swift_string_from_bytes(b"", true);
+    }
+    if type_md == crate::overlays::MD_STRING.metadata_ptr() {
+        let s = unsafe { ptr::read(src_ptr.cast::<SwiftString>()) };
+        let r = swift_string_to_rust(s);
+        return swift_string_from_bytes(r.as_bytes(), r.is_ascii());
+    }
+    // Handle Substring (startIndex, endIndex, base.word0, base.word1) if readable.
+    if crate::abi::is_addr_readable(src_ptr as usize, 32) {
+        let start = unsafe { *src_ptr } >> 16;
+        let end = unsafe { *src_ptr.add(1) } >> 16;
+        let base = unsafe { ptr::read(src_ptr.add(2).cast::<SwiftString>()) };
+        let r = swift_string_to_rust(base);
+        let bytes = r.as_bytes();
+        let s = (start as usize).min(bytes.len());
+        let e = (end as usize).min(bytes.len());
+        if e >= s && e <= bytes.len() && (e > s || r.is_empty()) {
+            let slice = &bytes[s..e];
+            return swift_string_from_bytes(slice, slice.is_ascii());
+        }
+    }
+    swift_string_from_bytes(b"", true)
+}
+
+extern "C" fn swift_regex_match_dynamic_member_inner(sret: *mut u64) {
+    if sret.is_null() {
+        return;
+    }
+    unsafe {
+        *sret = 0;
+        *sret.add(1) = 0;
+        *sret.add(2) = 0;
+        *sret.add(3) = 0xe000_0000_0000_0000;
+    }
+}
+
+#[cfg(target_arch = "x86_64")]
+#[unsafe(naked)]
+extern "C" fn unloved_regex_match_dynamic_member_thunk() {
+    core::arch::naked_asm!(
+        "sub rsp, 8",
+        "mov rdi, rax",
+        "call {inner}",
+        "add rsp, 8",
+        "ret",
+        inner = sym swift_regex_match_dynamic_member_inner,
+    );
+}
+
 extern "C" fn swift_string_utf8_subscript(idx: u64, a: u64, b: u64) -> u8 {
     let s = swift_string_to_rust(SwiftString {
         count_and_flags: a,
@@ -845,8 +902,152 @@ extern "C" fn swift_empty_array_storage() -> usize {
     (&raw const crate::overlays::SWIFT_EMPTY_ARRAY_STORAGE) as usize
 }
 
-extern "C" fn swift_empty_set_singleton() -> usize {
-    (&raw const crate::overlays::SWIFT_EMPTY_SET_SINGLETON) as usize
+extern "C" fn swift_array_concat(
+    lhs: *const c_void,
+    rhs: *const c_void,
+    elem_md: *const c_void,
+) -> *mut c_void {
+    let empty = (&raw const crate::overlays::SWIFT_EMPTY_ARRAY_STORAGE) as *mut c_void;
+    let count_of = |s: *const c_void| -> usize {
+        if s.is_null() || s == empty || !crate::abi::is_addr_readable(s as usize, 0x20) {
+            0
+        } else {
+            unsafe { *(s.cast::<u8>().add(0x10).cast::<usize>()) }
+        }
+    };
+    let n1 = count_of(lhs);
+    let n2 = count_of(rhs);
+    if n1 == 0 && n2 == 0 {
+        return empty;
+    }
+    if n2 == 0 {
+        return crate::abi::swift_retain(lhs.cast_mut());
+    }
+    if n1 == 0 {
+        return crate::abi::swift_retain(rhs.cast_mut());
+    }
+    let total = match n1.checked_add(n2) {
+        Some(t) if t <= 1_000_000 => t,
+        _ => return empty,
+    };
+    let (stride, align_mask) =
+        unsafe { crate::abi::metadata_vwt(elem_md) }.map_or((16usize, 7usize), |v| {
+            let a = (v.flags & crate::abi::VWF_ALIGNMENT_MASK) as usize;
+            let sa = if a <= 63 && (a + 1).is_power_of_two() {
+                a
+            } else {
+                7
+            };
+            (v.stride.max(1).min(4096), sa)
+        });
+    let hdr = (32 + align_mask) & !align_mask;
+    let out = swift_alloc_object(
+        crate::overlays::MD_ARRAY.metadata_ptr(),
+        hdr + total * stride,
+        align_mask,
+    );
+    if out.is_null() {
+        return empty;
+    }
+    unsafe {
+        let words = out.cast::<usize>();
+        *words.add(2) = total;
+        *words.add(3) = total << 1;
+        let dst = out.cast::<u8>().add(hdr);
+        if crate::abi::is_addr_readable(lhs as usize + hdr, n1 * stride) {
+            ptr::copy_nonoverlapping(lhs.cast::<u8>().add(hdr), dst, n1 * stride);
+        }
+        if crate::abi::is_addr_readable(rhs as usize + hdr, n2 * stride) {
+            ptr::copy_nonoverlapping(rhs.cast::<u8>().add(hdr), dst.add(n1 * stride), n2 * stride);
+        }
+    }
+    out
+}
+
+extern "C" fn swift_set_init_from_sequence(
+    seq_ptr: *const *const c_void,
+    elem_md: *const c_void,
+    _seq_md: *const c_void,
+    _seq_wt: *const c_void,
+) -> *mut c_void {
+    let empty_set = (&raw const crate::overlays::SWIFT_EMPTY_SET_SINGLETON) as *mut c_void;
+    let empty_arr = (&raw const crate::overlays::SWIFT_EMPTY_ARRAY_STORAGE) as *const c_void;
+    if seq_ptr.is_null() || !crate::abi::is_addr_readable(seq_ptr as usize, 8) {
+        return empty_set;
+    }
+    let storage = unsafe { *seq_ptr };
+    if storage.is_null()
+        || storage == empty_arr
+        || storage == empty_set
+        || !crate::abi::is_addr_readable(storage as usize, 0x20)
+    {
+        return empty_set;
+    }
+    let md = unsafe { *(storage.cast::<*const c_void>()) };
+    if md == crate::overlays::MD_SET.metadata_ptr() {
+        return crate::abi::swift_retain(storage.cast_mut());
+    }
+    if elem_md != crate::overlays::MD_STRING.metadata_ptr() {
+        return empty_set;
+    }
+    let count = unsafe { *(storage.cast::<u8>().add(0x10).cast::<usize>()) };
+    if count == 0
+        || count > 100_000
+        || !crate::abi::is_addr_readable(storage as usize + 0x20, count * 16)
+    {
+        return empty_set;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut uniq: Vec<String> = Vec::with_capacity(count);
+    let elems = unsafe {
+        storage
+            .cast::<u8>()
+            .add(0x20)
+            .cast::<crate::overlays::SwiftString>()
+    };
+    for i in 0..count {
+        let ss = unsafe { ptr::read(elems.add(i)) };
+        let s = crate::overlays::swift_string_to_rust(ss);
+        if seen.insert(s.clone()) {
+            uniq.push(s);
+        }
+    }
+    let n = uniq.len();
+    if n == 0 {
+        return empty_set;
+    }
+    let mut scale: u8 = 1;
+    while scale < 20 && (1usize << scale) < n.saturating_mul(2).max(4) {
+        scale += 1;
+    }
+    let bucket_count = 1usize << scale;
+    let bitset_words = bucket_count.div_ceil(64);
+    let hdr = 0x38 + bitset_words * 8;
+    let keys_off = (hdr + 15) & !15;
+    let total_bytes = keys_off + bucket_count * 16;
+    let out = swift_alloc_object(crate::overlays::MD_SET.metadata_ptr(), total_bytes, 7);
+    if out.is_null() {
+        return empty_set;
+    }
+    unsafe {
+        let base = out.cast::<u8>();
+        ptr::write_bytes(base.add(0x10), 0, total_bytes - 0x10);
+        let words = base.cast::<usize>();
+        *words.add(2) = n;
+        *words.add(3) = (bucket_count * 3) / 4;
+        *base.add(0x20) = scale;
+        *words.add(6) = base.add(keys_off) as usize;
+        let bitset = base.add(0x38).cast::<u64>();
+        let keys = base.add(keys_off).cast::<crate::overlays::SwiftString>();
+        for (i, s) in uniq.iter().enumerate() {
+            *bitset.add(i >> 6) |= 1u64 << (i & 63);
+            ptr::write(
+                keys.add(i),
+                crate::overlays::swift_string_from_bytes(s.as_bytes(), s.is_ascii()),
+            );
+        }
+    }
+    out
 }
 
 extern "C" fn swift_command_line_arguments() -> usize {
@@ -958,8 +1159,22 @@ pub fn resolve_core_extra_symbol(sym: &str) -> Option<usize> {
             swift_string_index_offset_by as *const () as usize
         }
         "$sSS8distance4from2toSiSS5IndexV_ADtF"
+        | "$sSS8UTF8ViewV16_foreignDistance4from2toSiSS5IndexV_AGtF"
         | "$sSs8UTF8ViewV8distance4from2toSiSS5IndexV_AGtF" => {
             swift_string_utf8_distance as *const () as usize
+        }
+        "$sSSySSxcs25LosslessStringConvertibleRzSTRzSJ7ElementSTRtzlufC" => {
+            swift_string_from_lossless as *const () as usize
+        }
+        "$s17_StringProcessing5RegexV5MatchV13dynamicMemberqd__s7KeyPathCyxqd__G_tcluig" => {
+            #[cfg(target_arch = "x86_64")]
+            {
+                unloved_regex_match_dynamic_member_thunk as *const () as usize
+            }
+            #[cfg(not(target_arch = "x86_64"))]
+            {
+                core_zero as *const () as usize
+            }
         }
         "$sSS8UTF8ViewV17_foreignSubscript8positions5UInt8VSS5IndexV_tF" => {
             swift_string_utf8_subscript as *const () as usize
@@ -976,8 +1191,9 @@ pub fn resolve_core_extra_symbol(sym: &str) -> Option<usize> {
         | "$sSaySayxGqd__c7ElementQyd__RszSTRd__lufC" => {
             swift_empty_array_storage as *const () as usize
         }
+        "$sSa1poiySayxGAB_ABtFZ" => swift_array_concat as *const () as usize,
         "$sShyShyxGqd__nc7ElementQyd__RszSTRd__lufC" => {
-            swift_empty_set_singleton as *const () as usize
+            swift_set_init_from_sequence as *const () as usize
         }
         "$ss15ContiguousArrayV6appendyyxnF" => {
             crate::overlays::swift_array_append as *const () as usize

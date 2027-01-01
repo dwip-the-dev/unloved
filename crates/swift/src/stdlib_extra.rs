@@ -1014,6 +1014,7 @@ pub extern "C" fn swift_string_init_data_encoding(
     _data_b: usize,
     _enc: usize,
 ) -> SwiftString {
+    eprintln!("[INITDATA] data_a={:x} enc={}", data_a, _enc);
     let ptr_in = data_a as *const c_void;
     if !ptr_in.is_null() {
         let len = cf_data_get_length(ptr_in).max(0) as usize;
@@ -1287,7 +1288,12 @@ pub extern "C" fn swift_bridge_anything_to_objc(
     ptr::null_mut()
 }
 
-pub(crate) extern "C" fn swift_dict_bridge_from_objc(dict: Id) -> *mut c_void {
+pub(crate) extern "C" fn swift_dict_bridge_from_objc(
+    dict: Id,
+    _key_md: *const c_void,
+    val_md: *const c_void,
+    _key_hashable_wt: *const c_void,
+) -> *mut c_void {
     if dict.is_null() {
         return (&raw const crate::overlays::SWIFT_EMPTY_DICTIONARY_SINGLETON) as *mut c_void;
     }
@@ -1301,6 +1307,30 @@ pub(crate) extern "C" fn swift_dict_bridge_from_objc(dict: Id) -> *mut c_void {
             return (&raw const crate::overlays::SWIFT_EMPTY_DICTIONARY_SINGLETON) as *mut c_void;
         }
     };
+    let val_stride = {
+        let md_addr = val_md as usize;
+        if (0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&md_addr)
+            && (md_addr & 7) == 0
+            && crate::abi::is_addr_readable(md_addr - 8, 8)
+        {
+            let vwt_ptr = unsafe { *val_md.cast::<usize>().offset(-1) };
+            if (0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&vwt_ptr)
+                && (vwt_ptr & 7) == 0
+                && crate::abi::is_addr_readable(vwt_ptr, 10 * std::mem::size_of::<usize>())
+            {
+                let s = unsafe { *(vwt_ptr as *const usize).add(9) };
+                if s == 8 || s == 16 || s == 32 {
+                    s
+                } else {
+                    32
+                }
+            } else {
+                32
+            }
+        } else {
+            32
+        }
+    };
     let count = entries.len();
     let mut scale: u8 = 1;
     while (1usize << scale) < count * 2 {
@@ -1312,7 +1342,7 @@ pub(crate) extern "C" fn swift_dict_bridge_from_objc(dict: Id) -> *mut c_void {
     let header_bytes = 0x40 + bitset_words * 8;
     let keys_offset = (header_bytes + 15) & !15;
     let vals_offset = keys_offset + bucket_count * 16;
-    let total_bytes = vals_offset + bucket_count * 32;
+    let total_bytes = vals_offset + bucket_count * val_stride;
 
     let storage = crate::abi::swift_alloc_object(
         crate::overlays::MD_DICTIONARY.metadata_ptr(),
@@ -1327,14 +1357,14 @@ pub(crate) extern "C" fn swift_dict_bridge_from_objc(dict: Id) -> *mut c_void {
         ptr::write_bytes(base.add(0x10), 0, total_bytes - 0x10);
         let words = base.cast::<usize>();
         let keys_ptr = base.add(keys_offset).cast::<SwiftString>();
-        let vals_ptr = base.add(vals_offset).cast::<[usize; 4]>();
+        let vals_base = base.add(vals_offset);
         let bitset_ptr = base.add(0x40).cast::<u64>();
         *words.add(2) = count; // +0x10: count
         *words.add(3) = (bucket_count * 3) / 4; // +0x18: load capacity
         *base.add(0x20) = scale; // +0x20: scale
         *words.add(5) = 0; // +0x28: seed
         *words.add(6) = keys_ptr as usize; // +0x30: rawKeys
-        *words.add(7) = vals_ptr as usize; // +0x38: rawValues
+        *words.add(7) = vals_base as usize; // +0x38: rawValues
 
         for (k, v) in entries {
             let ss = crate::overlays::swift_string_from_bytes(k.as_bytes(), k.is_ascii());
@@ -1348,15 +1378,42 @@ pub(crate) extern "C" fn swift_dict_bridge_from_objc(dict: Id) -> *mut c_void {
                     ptr::write(keys_ptr.add(bucket), ss);
                     let is_ptr =
                         (0x0000_0001_0000_0000..0x0000_8000_0000_0000).contains(&v) && (v & 7) == 0;
-                    let md = if is_ptr {
-                        let _ = unloved_objc::objc_retain(v as Id);
-                        crate::abi::ensure_safe_objc_any_metadata(
-                            unloved_objc::object_get_class(v as Id).cast(),
-                        )
+                    if val_stride == 8 {
+                        if is_ptr {
+                            let _ = unloved_objc::objc_retain(v as Id);
+                        }
+                        ptr::write(vals_base.add(bucket * 8).cast::<usize>(), v);
+                    } else if val_stride == 16 {
+                        if is_ptr {
+                            if let Some(s) =
+                                unloved_corefoundation::cfstring_to_rust(v as *const c_void)
+                            {
+                                let vs = crate::overlays::swift_string_from_bytes(
+                                    s.as_bytes(),
+                                    s.is_ascii(),
+                                );
+                                ptr::write(vals_base.add(bucket * 16).cast::<SwiftString>(), vs);
+                            } else {
+                                let _ = unloved_objc::objc_retain(v as Id);
+                                ptr::write(vals_base.add(bucket * 16).cast::<[usize; 2]>(), [v, 0]);
+                            }
+                        } else {
+                            ptr::write(vals_base.add(bucket * 16).cast::<[usize; 2]>(), [v, 0]);
+                        }
                     } else {
-                        0
-                    };
-                    ptr::write(vals_ptr.add(bucket), [v, 0, 0, md]);
+                        let md = if is_ptr {
+                            let _ = unloved_objc::objc_retain(v as Id);
+                            crate::abi::ensure_safe_objc_any_metadata(
+                                unloved_objc::object_get_class(v as Id).cast(),
+                            )
+                        } else {
+                            0
+                        };
+                        ptr::write(
+                            vals_base.add(bucket * 32).cast::<[usize; 4]>(),
+                            [v, 0, 0, md],
+                        );
+                    }
                     break;
                 }
                 bucket = (bucket + 1) & mask;

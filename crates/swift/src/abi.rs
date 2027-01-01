@@ -2305,7 +2305,12 @@ pub extern "C" fn swift_dynamic_cast(
                         || target_name == Some("Dictionary")
                         || target_name == Some("_NativeDictionary")
                     {
-                        let d = crate::stdlib_extra::swift_dict_bridge_from_objc(val as Id);
+                        let d = crate::stdlib_extra::swift_dict_bridge_from_objc(
+                            val as Id,
+                            ptr::null(),
+                            ptr::null(),
+                            ptr::null(),
+                        );
                         if !d.is_null() {
                             unsafe { *dest.cast::<*mut c_void>() = d };
                             return true;

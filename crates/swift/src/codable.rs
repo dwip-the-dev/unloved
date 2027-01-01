@@ -199,6 +199,34 @@ fn decode_value_into(
     if md.is_null() || dst.is_null() {
         return Err("null metadata or destination".to_string());
     }
+    let _kind = if is_addr_readable(md as usize, 8) {
+        unsafe { *(md.cast::<usize>()) }
+    } else {
+        0
+    };
+    let _desc = if _kind == 0x200 || _kind == 0x202 {
+        unsafe { *(md.cast::<usize>().add(1)) }
+    } else {
+        0
+    };
+    let _dname = if _desc != 0 {
+        descriptor_name(_desc).unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let _name = if _kind == 0x200 || _kind == 0x202 {
+        _dname.clone()
+    } else if md == MD_STRING.metadata_ptr() {
+        "String".into()
+    } else if md == MD_INT.metadata_ptr() {
+        "Int".into()
+    } else if md == MD_BOOL.metadata_ptr() {
+        "Bool".into()
+    } else if md == MD_DOUBLE.metadata_ptr() {
+        "Double".into()
+    } else {
+        format!("kind={_kind:#x}")
+    };
     if md == MD_STRING.metadata_ptr() {
         let s = val.as_str().ok_or_else(|| "expected string".to_string())?;
         let ss = swift_string_from_bytes(s.as_bytes(), s.is_ascii());
@@ -242,7 +270,27 @@ fn decode_value_into(
         if name == "Array" {
             let elem_md = unsafe { *(md.cast::<*const c_void>().add(2)) };
             let arr = val.as_array().ok_or_else(|| "expected array".to_string())?;
+            let ekind = if is_addr_readable(elem_md as usize, 8) {
+                unsafe { *(elem_md.cast::<usize>()) }
+            } else {
+                0
+            };
+            let edesc = if ekind == 0x200 || ekind == 0x202 {
+                unsafe { *(elem_md.cast::<usize>().add(1)) }
+            } else {
+                0
+            };
+            let ename = if edesc != 0 {
+                descriptor_name(edesc).unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let vwt = unsafe { *(elem_md.cast::<usize>().sub(1)) };
+            let w0 = unsafe { *(elem_md.cast::<usize>()) };
+            let w1 = unsafe { *(elem_md.cast::<usize>().add(1)) };
+
             let elem_vwt = unsafe { metadata_vwt(elem_md) };
+
             let stride = elem_vwt.map(|v| v.stride.max(1)).unwrap_or(16);
             let align_mask = elem_vwt.map(|v| (v.flags & 0xff) as usize).unwrap_or(7);
             let header_size = (32 + align_mask) & !align_mask;
@@ -252,6 +300,7 @@ fn decode_value_into(
                 total.max(32),
                 align_mask.max(7),
             );
+
             if storage.is_null() {
                 return Err("array alloc failed".to_string());
             }
@@ -1151,20 +1200,27 @@ extern "C" fn swift_sequence_sorted_using_inner(self_ptr: *const *const c_void) 
         if count == 0 || scale == 0 || scale > 20 {
             return empty;
         }
+        // Swift `_SetStorage` places its metadata bitmap at +0x38 (no rawValues slot),
+        // while `_DictionaryStorage` places it at +0x40 (after rawValues at +0x38).
+        let bitset_off = if md == crate::overlays::MD_SET.metadata_ptr() {
+            0x38usize
+        } else {
+            0x40usize
+        };
         let bucket_count = 1usize << scale;
         let bitset_words = bucket_count.div_ceil(64);
         let keys_addr = if raw_keys >= 0x10000 {
             raw_keys
         } else {
-            let hdr = 0x40 + bitset_words * 8;
+            let hdr = bitset_off + bitset_words * 8;
             (base as usize) + ((hdr + 15) & !15)
         };
-        if !is_addr_readable(base as usize + 0x40, bitset_words * 8)
+        if !is_addr_readable(base as usize + bitset_off, bitset_words * 8)
             || !is_addr_readable(keys_addr, bucket_count * 16)
         {
             return empty;
         }
-        let bitset = unsafe { base.add(0x40).cast::<u64>() };
+        let bitset = unsafe { base.add(bitset_off).cast::<u64>() };
         let keys = keys_addr as *const SwiftString;
         for b in 0..bucket_count {
             let w = unsafe { *bitset.add(b >> 6) };
@@ -1176,18 +1232,25 @@ extern "C" fn swift_sequence_sorted_using_inner(self_ptr: *const *const c_void) 
                 }
             }
         }
-    } else if md == crate::overlays::MD_ARRAY.metadata_ptr() {
+    } else {
+        // Handle both our HLE `MD_ARRAY` and real guest `_ContiguousArrayStorage<String>`.
         let base = storage.cast::<u8>();
         let count = unsafe { *(base.add(0x10).cast::<usize>()) };
-        if count > 0 && count <= 1_000_000 && is_addr_readable(base as usize + 0x20, count * 16) {
+        let cap = unsafe { *(base.add(0x18).cast::<usize>()) };
+        let valid_cap = md == crate::overlays::MD_ARRAY.metadata_ptr() || (cap >> 1) >= count;
+        if count > 0
+            && count <= 1_000_000
+            && valid_cap
+            && is_addr_readable(base as usize + 0x20, count * 16)
+        {
             let elems = unsafe { base.add(0x20).cast::<SwiftString>() };
             for i in 0..count {
                 let ss = unsafe { ptr::read(elems.add(i)) };
                 strings.push(swift_string_to_rust(ss));
             }
+        } else {
+            return empty;
         }
-    } else {
-        return empty;
     }
     if strings.is_empty() {
         return empty;
