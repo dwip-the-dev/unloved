@@ -69,7 +69,7 @@ dependencies = [
  "ndk-context",
  "ndk-sys",
  "num_enum",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
 ]
 
 [[package]]
@@ -146,7 +146,7 @@ dependencies = [
  "byteorder",
  "cmpfs",
  "sha2",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
 ]
 
 [[package]]
@@ -386,7 +386,7 @@ dependencies = [
  "flate2",
  "lzfse_rust",
  "lzvn-core",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
 ]
 
 [[package]]
@@ -789,7 +789,7 @@ dependencies = [
  "hashbrown 0.16.1",
  "log",
  "presser",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "windows",
 ]
 
@@ -880,7 +880,7 @@ dependencies = [
  "jni-sys 0.4.1",
  "log",
  "simd_cesu8",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "windows-link 0.100.0",
 ]
 
@@ -1126,7 +1126,7 @@ dependencies = [
  "once_cell",
  "rustc-hash",
  "spirv",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "unicode-ident",
 ]
 
@@ -2154,11 +2154,11 @@ dependencies = [
 
 [[package]]
 name = "thiserror"
-version = "2.0.21"
+version = "2.0.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "09e52cb86a36cede5cb101bf8908837b3e4c6e5e59fe7fd85c23fb56200d189e"
+checksum = "e72bd5725cd8a3a56d81a92de131c7ee547b4197a9936e3002faa58f2ab4fbf9"
 dependencies = [
- "thiserror-impl 2.0.21",
+ "thiserror-impl 2.0.30",
 ]
 
 [[package]]
@@ -2174,13 +2174,14 @@ dependencies = [
 
 [[package]]
 name = "thiserror-impl"
-version = "2.0.21"
+version = "2.0.30"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "fe5197923287db20a58125f0bc85c062f7f2c892de97b18c356f9efb14b28524"
+checksum = "8ae202eebd806adbad2b4f062a93543f8994f95f6fb710b3a6a57b4b1a3f6b38"
 dependencies = [
  "proc-macro2",
  "quote",
  "syn 3.0.10",
+ "unicode-ident",
 ]
 
 [[package]]
@@ -2434,7 +2435,7 @@ checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 name = "unloved-appintents"
 version = "0.5.0"
 dependencies = [
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "tracing",
  "unloved-swift",
 ]
@@ -2445,7 +2446,7 @@ version = "0.5.0"
 dependencies = [
  "ab_glyph",
  "libc",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "tracing",
  "unloved-corefoundation",
  "unloved-coregraphics",
@@ -2480,7 +2481,7 @@ name = "unloved-configuration"
 version = "0.5.0"
 dependencies = [
  "serde",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "toml",
 ]
 
@@ -2489,7 +2490,7 @@ name = "unloved-corefoundation"
 version = "0.5.0"
 dependencies = [
  "libc",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "tracing",
  "unloved-darwin",
  "unloved-objc",
@@ -2499,7 +2500,7 @@ dependencies = [
 name = "unloved-coregraphics"
 version = "0.5.0"
 dependencies = [
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "unloved-corefoundation",
  "unloved-graphics",
 ]
@@ -2509,7 +2510,7 @@ name = "unloved-coretext"
 version = "0.5.0"
 dependencies = [
  "ab_glyph",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "tracing",
  "ttf-parser",
  "unloved-corefoundation",
@@ -2521,7 +2522,7 @@ name = "unloved-darwin"
 version = "0.5.0"
 dependencies = [
  "libc",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "tracing",
 ]
 
@@ -2543,7 +2544,7 @@ dependencies = [
  "lzfse_rust",
  "quick-xml 0.41.0",
  "serde",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "tracing",
 ]
 
@@ -2562,7 +2563,7 @@ dependencies = [
 name = "unloved-execution"
 version = "0.5.0"
 dependencies = [
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "tracing",
  "unloved-darwin",
  "unloved-linker",
@@ -2578,7 +2579,7 @@ dependencies = [
  "libc",
  "plist",
  "quick-xml 0.41.0",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "tracing",
  "unloved-corefoundation",
  "unloved-darwin",
@@ -2589,7 +2590,7 @@ dependencies = [
 name = "unloved-graphics"
 version = "0.5.0"
 dependencies = [
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "tracing",
  "wgpu",
  "winit",
@@ -2601,7 +2602,7 @@ version = "0.5.0"
 dependencies = [
  "libc",
  "serde",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "tracing",
  "unloved-appintents",
  "unloved-appkit",
@@ -2627,7 +2628,7 @@ name = "unloved-loader"
 version = "0.5.0"
 dependencies = [
  "libc",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "tracing",
  "unloved-macho",
 ]
@@ -2637,7 +2638,7 @@ name = "unloved-mach"
 version = "0.5.0"
 dependencies = [
  "libc",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
 ]
 
 [[package]]
@@ -2646,7 +2647,7 @@ version = "0.5.0"
 dependencies = [
  "goblin",
  "serde",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
 ]
 
 [[package]]
@@ -2654,7 +2655,7 @@ name = "unloved-metal"
 version = "0.5.0"
 dependencies = [
  "libc",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "tracing",
  "unloved-corefoundation",
  "unloved-darwin",
@@ -2667,7 +2668,7 @@ name = "unloved-networking"
 version = "0.5.0"
 dependencies = [
  "libc",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "tracing",
  "unloved-darwin",
 ]
@@ -2677,7 +2678,7 @@ name = "unloved-objc"
 version = "0.5.0"
 dependencies = [
  "libc",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "tracing",
 ]
 
@@ -2685,7 +2686,7 @@ dependencies = [
 name = "unloved-runtime"
 version = "0.5.0"
 dependencies = [
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "tracing",
  "unloved-appkit",
  "unloved-corefoundation",
@@ -2700,7 +2701,7 @@ name = "unloved-security"
 version = "0.5.0"
 dependencies = [
  "libc",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "tracing",
  "unloved-corefoundation",
 ]
@@ -2711,7 +2712,7 @@ version = "0.5.0"
 dependencies = [
  "libc",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "tracing",
  "unloved-corefoundation",
  "unloved-darwin",
@@ -2724,7 +2725,7 @@ version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "tracing",
  "unloved-swift",
 ]
@@ -2736,7 +2737,7 @@ dependencies = [
  "ab_glyph",
  "serde",
  "serde_json",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "tracing",
  "unloved-appkit",
  "unloved-graphics",
@@ -2749,7 +2750,7 @@ name = "unloved-syscall"
 version = "0.5.0"
 dependencies = [
  "libc",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "unloved-darwin",
 ]
 
@@ -2799,7 +2800,7 @@ name = "unloved-window"
 version = "0.5.0"
 dependencies = [
  "softbuffer",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "tracing",
  "unloved-graphics",
  "winit",
@@ -3061,7 +3062,7 @@ dependencies = [
  "rustc-hash",
  "scopeguard",
  "smallvec",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "wgpu-core-deps-apple",
  "wgpu-core-deps-emscripten",
  "wgpu-core-deps-linux-android-bsd",
@@ -3150,7 +3151,7 @@ dependencies = [
  "scopeguard",
  "smallvec",
  "static_assertions",
- "thiserror 2.0.21",
+ "thiserror 2.0.30",
  "wasm-bindgen",
  "wayland-sys",
  "web-sys",
