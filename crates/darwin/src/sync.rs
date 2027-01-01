@@ -9,9 +9,9 @@ use std::ffi::{c_int, c_long, c_void};
 use std::ptr;
 use std::sync::atomic::{AtomicI64, AtomicU32, Ordering};
 
-const DARWIN_MUTEX_SIG_INIT: c_long = 0x32AA_ABA7;
+const _DARWIN_MUTEX_SIG_INIT: c_long = 0x32AA_ABA7;
 const DARWIN_COND_SIG_INIT: c_long = 0x3CB0_B1BB;
-const DARWIN_RWLOCK_SIG_INIT: c_long = 0x2DA8_B3B4;
+const _DARWIN_RWLOCK_SIG_INIT: c_long = 0x2DA8_B3B4;
 const DARWIN_ONCE_SIG_INIT: c_long = 0x30B1_BCBA;
 const INITIALIZED_TAG: c_long = 0x554E_4C56; // "UNLV"
 

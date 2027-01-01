@@ -1,5 +1,4 @@
 use super::*;
-use crate::url::*;
 
 pub fn lookup_localized_string(
     bundle: unloved_corefoundation::CFTypeRef,

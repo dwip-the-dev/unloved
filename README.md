@@ -151,15 +151,16 @@ cargo test --workspace
 - `FUNCTION_MAP.md`: every Rust function definition by file and line.
 - `ARCHITECTURE_GRAPH.svg`: high-level crate/module dependency and call-flow graph.
 
-## v0.4.0 Compatibility Matrix
+## v0.5.0 Compatibility Matrix
 
 | Target | Arch | Status | Notes |
 | --- | --- | --- | --- |
 | **LocalSend.app** (Flutter) | `x86_64` | **Functional (Gold)** | UI, Light/Dark mode, scrolling, discovery, `kdialog` picker, PC ↔ Phone HTTPS transfers verified |
 | **LocalSend-1.19.1.dmg** | `x86_64` | **Functional (Gold)** | Runs directly from pure-Rust UDIF+zlib+HFS+ extractor (`v0.2`) |
 | **Maccy 2.8.0** (SwiftUI + SwiftData) | `x86_64` | **Functional (Gold)** | 2,579/2,579 symbols resolved, **0** SwiftUI fallback stubs; discovers 66 `SwiftUI.View` types, runs `FloatingPanelRootView.body -> ContentView.body` live; full Light/Dark Mode, fuzzy search, pinned divider, multi-line Preview pane, Preferences view, Wayland/X11 persistence, 2-step Clear, full keyboard navigation & `Ctrl/Cmd+1..9` quick copy (`AttributeGraph` native lowering of remaining 64 views remains on roadmap) |
+| **CotEditor 7.2.1** (`CotEditor_7.2.1.dmg`) | `x86_64` | **Functional (Gold)** | Opens directly from pure-Rust APFS/DMG reader (`unloved-dmg`); launches unmodified `Untitled` editor and opens text files (`unloved run CotEditor_7.2.1.dmg file.txt`) with zero warnings; `NSSplitViewController`, `NSFileWrapper`, `ObservationRegistrar`, `Synchronization.Mutex<T>`, `Codable`, `UTType`, line-number gutter, active-line highlight, scrollbar, native `NSTextView` keyboard/mouse/selection/clipboard/scroll/save (`Cmd/Ctrl+A/C/X/V/S`), Undo/Redo (`Cmd/Ctrl+Z`/`Shift+Z`), inline Find bar (`Cmd/Ctrl+F`, match highlighting & `1/N` cycling), Option/Alt word nav/delete, and live `• ` edited window title (`800x600`, wgpu) |
+| **Itsycal 0.15.15** (`Itsycal.app`) | `x86_64` | **Functional (Gold)** | 610/610 symbols resolved (`Verdict: Supported`, 0 missing unique, 0 runtime warnings); real Cocoa `NSArgumentDomain` (`-- -AllowOutsideApplicationsFolder YES`), `NSCalendar`/`NSDate`/`NSDateComponents`/`NSDateFormatter`, `NSString stringWithFormat:` varargs, `NSAlert`, `NSAnimationContext`, `NSBezierPath`, `NSColor colorNamed:`, `NSKeyValueBindingCreation` (`bind:`/`unbind:`), `EKEventStore`, `NSView.init`, `NSStatusItem` host strip; clicking opens `ItsycalWindow` rendering live `Jan 2027` + `S..S` + 42-day `MoCalGrid` card with today highlight and real Prev/Today/Next buttons (`900x600`, wgpu) |
 | **Stats 3.1.5** (`eu.exelban.Stats`) | `x86_64` | **Partially working (Silver)** | Boots all 10 bundled frameworks + LevelDB with real Linux `sysctl`/`power_supply`/`net`/`hwmon` telemetry, Apple `libc++` SSO `std::string`, `Assets.car` lookup, UTF-16 `.strings` localization, Swift `Notification` + 40-byte `AnyHashable` dispatch, `NSTabView`/`NSTabViewItem`, and interactive `NSSegmentedControl`; renders genuine unmodified `'Stats Setup'` 5-page wizard, `NSStatusBar` host strip, `SettingsWindow` sidebar, `Dashboard`, and live `CPU`/`RAM` settings with `Module`/`Widgets` tab switching (`900x600`, wgpu) |
-| **CotEditor 7.2.1** (`CotEditor_7.2.1.dmg`) | `x86_64` | **Partially working (Silver)** | Opens directly from pure-Rust APFS/DMG reader (`unloved-dmg`); launches unmodified `Untitled` editor and opens text files (`unloved run CotEditor_7.2.1.dmg file.txt`) with real `NSSplitViewController` attachment, `NSFileWrapper`, `ObservationRegistrar`, `Synchronization.Mutex<T>`, `Codable`, `UTType`, line-number gutter, active-line highlight, scrollbar, and native `NSTextView` keyboard/mouse/selection/clipboard/scroll/save (`Cmd/Ctrl+A/C/X/V/S`) input (`800x600`, wgpu) |
 | **Hello World Mach-O** | `x86_64` | **Functional (Silver)** | Executes and exits cleanly |
 | **General macOS apps** | `x86_64` | Experimental | HLE surface grows with each real target app |
 | **ARM64 / Apple Silicon slices** | `arm64` | Inspection only | Execution not yet implemented |
@@ -170,7 +171,7 @@ cargo test --workspace
 
 - **Not a magic wand for every `.app` yet:** Unloved v0.1 proves the architecture with **LocalSend** (a real, complex Flutter + Swift + Metal + AppKit app). Random Photoshop or Xcode binaries will politely complain about missing symbols.
 - **No kernel sandbox:** Guest macOS code runs inside the host Linux user-space process. Treat untrusted binaries as untrusted.
-- **Minor non-fatal warnings in LocalSend:** A few unused Auto Layout / `NSMenu` selectors, `NSConstantArray` (`containsObject:` / `indexOfObject:`), and 6 optional `_objc_*` symbols in `objective_c.framework` still log warnings at startup/runtime without affecting core functionality.
+- **Minor non-fatal warnings in LocalSend:** A few unused Auto Layout / `NSMenu` selectors, `NSConstantArray` (`containsObject:` / `indexOfObject:`), and 2 optional `_objc_*` symbols in `objective_c.framework` still log warnings at startup/runtime without affecting core functionality.
 - **FairPlay / App Store encrypted binaries** (`cryptid != 0`) are detected and rejected.
 - **`x86_64` host/guest only** for execution right now (`arm64` inspection works; execution is future work).
 

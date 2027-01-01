@@ -1,0 +1,32 @@
+name: App Update Notifier
+
+on:
+  schedule:
+    # Run every 24 hours at 00:00 UTC.
+    - cron: "0 0 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+concurrency:
+  group: app-update-notifier
+  cancel-in-progress: false
+
+jobs:
+  check-updates:
+    name: Check Tracked macOS Apps for Updates
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Run updater self-test
+        run: python3 .github/scripts/check_app_updates.py --self-test
+
+      - name: Check upstream releases & open issues
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPOSITORY: ${{ github.repository }}
+        run: python3 .github/scripts/check_app_updates.py --manifest .github/tracked_apps.json

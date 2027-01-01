@@ -102,6 +102,32 @@ struct TextEditorState {
     scroll_y: f64,
     // Last painted viewport metrics: (x, y, w, h, gutter_w, line_h, font_size)
     viewport: Option<(f64, f64, f64, f64, f64, f64, f32)>,
+    undo_stack: Vec<(String, usize)>,
+    redo_stack: Vec<(String, usize)>,
+    dirty: bool,
+    find_open: bool,
+    find_query: String,
+    find_match_idx: usize,
+}
+
+const MAX_UNDO_ENTRIES: usize = 200;
+
+/// Returns whether the active `NSTextView` has unsaved modifications.
+#[must_use]
+pub fn active_document_dirty() -> bool {
+    store()
+        .lock()
+        .ok()
+        .map(|st| {
+            if st.active_text_view != 0 {
+                st.editor_states
+                    .get(&st.active_text_view)
+                    .is_some_and(|e| e.dirty)
+            } else {
+                st.editor_states.values().any(|e| e.dirty)
+            }
+        })
+        .unwrap_or(false)
 }
 
 struct PropsStore {
@@ -419,7 +445,9 @@ fn word_bounds(text: &str, pos: usize) -> (usize, usize) {
     (start, end)
 }
 
-fn hit_text_view(x: f64, y: f64) -> Option<(usize, (f64, f64, f64, f64, f64, f64, f32))> {
+type EditorViewport = (f64, f64, f64, f64, f64, f64, f32);
+
+fn hit_text_view(x: f64, y: f64) -> Option<(usize, EditorViewport)> {
     let st = store().lock().ok()?;
     for (&tv_id, es) in &st.editor_states {
         if let Some(vp) = es.viewport {
@@ -447,15 +475,163 @@ fn ensure_caret_visible(es: &mut TextEditorState, text: &str) {
     }
 }
 
+fn find_matches(text: &str, query: &str) -> Vec<(usize, usize)> {
+    if query.is_empty() {
+        return Vec::new();
+    }
+    let q_lower = query.to_lowercase();
+    let t_lower = text.to_lowercase();
+    if t_lower.len() != text.len() {
+        // Fallback char-by-char when case folding changes UTF-8 byte length.
+        let mut out = Vec::new();
+        let q_chars: Vec<char> = q_lower.chars().collect();
+        let t_idx: Vec<(usize, char)> = text.char_indices().collect();
+        if q_chars.is_empty() || q_chars.len() > t_idx.len() {
+            return out;
+        }
+        let mut i = 0;
+        while i + q_chars.len() <= t_idx.len() {
+            let matched = q_chars.iter().enumerate().all(|(k, qc)| {
+                t_idx[i + k]
+                    .1
+                    .to_lowercase()
+                    .next()
+                    .is_some_and(|tc| tc == *qc)
+            });
+            if matched {
+                let start = t_idx[i].0;
+                let end = if i + q_chars.len() < t_idx.len() {
+                    t_idx[i + q_chars.len()].0
+                } else {
+                    text.len()
+                };
+                out.push((start, end));
+                i += q_chars.len();
+            } else {
+                i += 1;
+            }
+        }
+        return out;
+    }
+    let mut out = Vec::new();
+    let mut offset = 0;
+    while let Some(pos) = t_lower[offset..].find(&q_lower) {
+        let start = offset + pos;
+        let end = start + q_lower.len();
+        out.push((start, end));
+        offset = end;
+    }
+    out
+}
+
+fn word_step_left(text: &str, cur: usize) -> usize {
+    let mut p = clamp_char_boundary(text, cur);
+    while p > 0 {
+        let prev = prev_char_boundary(text, p);
+        let ch = text[prev..p].chars().next().unwrap_or(' ');
+        if ch.is_alphanumeric() || ch == '_' {
+            break;
+        }
+        p = prev;
+    }
+    while p > 0 {
+        let prev = prev_char_boundary(text, p);
+        let ch = text[prev..p].chars().next().unwrap_or(' ');
+        if !(ch.is_alphanumeric() || ch == '_') {
+            break;
+        }
+        p = prev;
+    }
+    p
+}
+
+fn word_step_right(text: &str, cur: usize) -> usize {
+    let mut p = clamp_char_boundary(text, cur);
+    while p < text.len() {
+        let ch = text[p..].chars().next().unwrap_or(' ');
+        if ch.is_alphanumeric() || ch == '_' {
+            break;
+        }
+        p = next_char_boundary(text, p);
+    }
+    while p < text.len() {
+        let ch = text[p..].chars().next().unwrap_or(' ');
+        if !(ch.is_alphanumeric() || ch == '_') {
+            break;
+        }
+        p = next_char_boundary(text, p);
+    }
+    p
+}
+
 fn apply_text_edit(tv_id: usize, text: &str, new_cursor: usize) {
     let owned = text.to_string();
     crate::quartzcore::update_text_view_storage(tv_id, &owned);
     if let Ok(mut st) = store().lock() {
+        let prev_text = st
+            .props
+            .get(&tv_id)
+            .and_then(|p| p.string_value.clone())
+            .unwrap_or_default();
+        let prev_cursor = st
+            .editor_states
+            .get(&tv_id)
+            .map(|e| e.cursor_byte)
+            .unwrap_or(0);
         st.props.entry(tv_id).or_default().string_value = Some(owned.clone());
         let es = st.editor_states.entry(tv_id).or_default();
+        if prev_text != owned {
+            es.undo_stack.push((prev_text, prev_cursor));
+            if es.undo_stack.len() > MAX_UNDO_ENTRIES {
+                es.undo_stack.remove(0);
+            }
+            es.redo_stack.clear();
+            es.dirty = true;
+        }
         es.cursor_byte = clamp_char_boundary(&owned, new_cursor);
         es.sel_anchor = None;
         ensure_caret_visible(es, &owned);
+        DIRTY.store(true, Ordering::Release);
+    }
+    crate::quartzcore::set_active_document_edited(true);
+}
+
+fn apply_undo_redo_snapshot(tv_id: usize, text: String, cursor: usize) {
+    crate::quartzcore::update_text_view_storage(tv_id, &text);
+    if let Ok(mut st) = store().lock() {
+        st.props.entry(tv_id).or_default().string_value = Some(text.clone());
+        let es = st.editor_states.entry(tv_id).or_default();
+        es.cursor_byte = clamp_char_boundary(&text, cursor);
+        es.sel_anchor = None;
+        es.dirty = true;
+        ensure_caret_visible(es, &text);
+        DIRTY.store(true, Ordering::Release);
+    }
+    crate::quartzcore::set_active_document_edited(true);
+}
+
+fn select_find_match(tv_id: usize, text: &str, step: isize) {
+    if let Ok(mut st) = store().lock() {
+        let es = st.editor_states.entry(tv_id).or_default();
+        let matches = find_matches(text, &es.find_query);
+        if matches.is_empty() {
+            es.find_match_idx = 0;
+            DIRTY.store(true, Ordering::Release);
+            return;
+        }
+        let n = matches.len();
+        let idx = if step == 0 {
+            es.find_match_idx.min(n - 1)
+        } else if step > 0 {
+            (es.find_match_idx + 1) % n
+        } else {
+            (es.find_match_idx + n - 1) % n
+        };
+        es.find_match_idx = idx;
+        let (a, b) = matches[idx];
+        es.sel_anchor = Some(a);
+        es.cursor_byte = b;
+        ensure_caret_visible(es, text);
         DIRTY.store(true, Ordering::Release);
     }
 }
@@ -583,7 +759,7 @@ pub fn handle_drag(x: f64, y: f64) -> bool {
 pub fn handle_scroll(x: f64, y: f64, dy: f64) -> bool {
     let target = hit_text_view(x, y).map(|(id, _)| id).or_else(|| {
         store().lock().ok().and_then(|st| {
-            if st.active_text_view != 0 {
+            if st.active_text_view != 0 && st.editor_states.contains_key(&st.active_text_view) {
                 Some(st.active_text_view)
             } else {
                 st.editor_states.keys().next().copied()
@@ -659,7 +835,63 @@ pub fn handle_key_down(
         }
     });
     let shift = (modifier_flags & (1 << 17)) != 0;
+    let alt = (modifier_flags & (1 << 19)) != 0;
     let ctrl_or_cmd = (modifier_flags & (1 << 18)) != 0 || (modifier_flags & (1 << 20)) != 0;
+
+    let find_open = store()
+        .lock()
+        .ok()
+        .and_then(|st| st.editor_states.get(&tv_id).map(|e| e.find_open))
+        .unwrap_or(false);
+
+    if find_open && !ctrl_or_cmd {
+        match key_code {
+            53 => {
+                // Escape closes find bar.
+                if let Ok(mut st) = store().lock() {
+                    if let Some(es) = st.editor_states.get_mut(&tv_id) {
+                        es.find_open = false;
+                        DIRTY.store(true, Ordering::Release);
+                    }
+                }
+                return true;
+            }
+            36 | 76 => {
+                // Return jumps to next match (Shift+Return = previous).
+                select_find_match(tv_id, &text, if shift { -1 } else { 1 });
+                return true;
+            }
+            51 => {
+                // Backspace edits find query.
+                if let Ok(mut st) = store().lock() {
+                    if let Some(es) = st.editor_states.get_mut(&tv_id) {
+                        es.find_query.pop();
+                        es.find_match_idx = 0;
+                        DIRTY.store(true, Ordering::Release);
+                    }
+                }
+                select_find_match(tv_id, &text, 0);
+                return true;
+            }
+            _ => {
+                if !chars.is_empty() && !chars.chars().all(|c| c.is_control()) {
+                    let filtered: String = chars.chars().filter(|c| !c.is_control()).collect();
+                    if !filtered.is_empty() {
+                        if let Ok(mut st) = store().lock() {
+                            if let Some(es) = st.editor_states.get_mut(&tv_id) {
+                                es.find_query.push_str(&filtered);
+                                es.find_match_idx = 0;
+                                DIRTY.store(true, Ordering::Release);
+                            }
+                        }
+                        select_find_match(tv_id, &text, 0);
+                        return true;
+                    }
+                }
+                return true;
+            }
+        }
+    }
 
     let set_caret = |pos: usize, keep_anchor: bool| {
         if let Ok(mut st) = store().lock() {
@@ -730,8 +962,60 @@ pub fn handle_key_down(
                         tracing::warn!("Failed saving {path}: {err}");
                     } else {
                         tracing::info!("Saved document to {path}");
+                        if let Ok(mut st) = store().lock() {
+                            if let Some(es) = st.editor_states.get_mut(&tv_id) {
+                                es.dirty = false;
+                            }
+                            DIRTY.store(true, Ordering::Release);
+                        }
+                        crate::quartzcore::set_active_document_edited(false);
                     }
                 }
+                return true;
+            }
+            "z" if !shift => {
+                let snap = store().lock().ok().and_then(|mut st| {
+                    let es = st.editor_states.entry(tv_id).or_default();
+                    let prev = es.undo_stack.pop()?;
+                    es.redo_stack.push((text.clone(), cur));
+                    Some(prev)
+                });
+                if let Some((prev_txt, prev_cur)) = snap {
+                    apply_undo_redo_snapshot(tv_id, prev_txt, prev_cur);
+                }
+                return true;
+            }
+            "z" | "y" => {
+                let snap = store().lock().ok().and_then(|mut st| {
+                    let es = st.editor_states.entry(tv_id).or_default();
+                    let next = es.redo_stack.pop()?;
+                    es.undo_stack.push((text.clone(), cur));
+                    Some(next)
+                });
+                if let Some((next_txt, next_cur)) = snap {
+                    apply_undo_redo_snapshot(tv_id, next_txt, next_cur);
+                }
+                return true;
+            }
+            "f" => {
+                if let Ok(mut st) = store().lock() {
+                    st.active_text_view = tv_id;
+                    let es = st.editor_states.entry(tv_id).or_default();
+                    es.find_open = true;
+                    if let Some((a, b)) = sel {
+                        let snippet = &text[a..b];
+                        if !snippet.contains('\n') && snippet.len() <= 128 {
+                            es.find_query = snippet.to_string();
+                            es.find_match_idx = 0;
+                        }
+                    }
+                    DIRTY.store(true, Ordering::Release);
+                }
+                select_find_match(tv_id, &text, 0);
+                return true;
+            }
+            "g" => {
+                select_find_match(tv_id, &text, if shift { -1 } else { 1 });
                 return true;
             }
             _ => {}
@@ -764,12 +1048,16 @@ pub fn handle_key_down(
 
     match key_code {
         51 => {
-            // Backspace
+            // Backspace (Alt+Backspace deletes previous word)
             if let Some((a, b)) = sel {
                 text.replace_range(a..b, "");
                 apply_text_edit(tv_id, &text, a);
             } else if cur > 0 {
-                let prev = prev_char_boundary(&text, cur);
+                let prev = if alt {
+                    word_step_left(&text, cur)
+                } else {
+                    prev_char_boundary(&text, cur)
+                };
                 text.replace_range(prev..cur, "");
                 apply_text_edit(tv_id, &text, prev);
             }
@@ -781,7 +1069,11 @@ pub fn handle_key_down(
                 text.replace_range(a..b, "");
                 apply_text_edit(tv_id, &text, a);
             } else if cur < text.len() {
-                let next = next_char_boundary(&text, cur);
+                let next = if alt {
+                    word_step_right(&text, cur)
+                } else {
+                    next_char_boundary(&text, cur)
+                };
                 text.replace_range(cur..next, "");
                 apply_text_edit(tv_id, &text, cur);
             }
@@ -800,8 +1092,10 @@ pub fn handle_key_down(
             return true;
         }
         123 => {
-            // Left arrow
-            let target = if !shift {
+            // Left arrow (Alt+Left jumps word)
+            let target = if alt {
+                word_step_left(&text, cur)
+            } else if !shift {
                 sel.map(|(a, _)| a)
                     .unwrap_or_else(|| prev_char_boundary(&text, cur))
             } else {
@@ -811,8 +1105,10 @@ pub fn handle_key_down(
             return true;
         }
         124 => {
-            // Right arrow
-            let target = if !shift {
+            // Right arrow (Alt+Right jumps word)
+            let target = if alt {
+                word_step_right(&text, cur)
+            } else if !shift {
                 sel.map(|(_, b)| b)
                     .unwrap_or_else(|| next_char_boundary(&text, cur))
             } else {
@@ -892,6 +1188,41 @@ pub fn handle_key_down(
         }
     }
     false
+}
+
+pub(crate) fn is_grid_card_container(
+    view_id: usize,
+    view_lookup: &impl Fn(usize) -> Option<(CGRect, Vec<usize>)>,
+) -> bool {
+    let p = get_props(view_id);
+    let subs = view_lookup(view_id).map(|(_, s)| s).unwrap_or_default();
+    let children = effective_children(view_id, &p, &subs);
+    if children.len() < 3 || is_kind_of(view_id, "NSStackView") {
+        return false;
+    }
+    let mut has_label = false;
+    let mut has_grid = false;
+    for &c in &children {
+        if is_kind_of(c, "NSTextField") {
+            has_label = true;
+        } else {
+            let cp = get_props(c);
+            let cs = view_lookup(c).map(|(_, s)| s).unwrap_or_default();
+            let eff = effective_children(c, &cp, &cs);
+            if !eff.is_empty() && eff.iter().all(|&ch| view_lookup(ch).is_some()) {
+                let mut xs: Vec<i64> = eff
+                    .iter()
+                    .filter_map(|&ch| view_lookup(ch).map(|(f, _)| f.origin.x.round() as i64))
+                    .collect();
+                xs.sort_unstable();
+                xs.dedup();
+                if xs.len() >= 7 {
+                    has_grid = true;
+                }
+            }
+        }
+    }
+    has_label && has_grid
 }
 
 /// Returns a brief diagnostic summary of properties for `UNLOVED_DUMP_VIEW_TREE=1`.
@@ -1578,21 +1909,35 @@ fn paint_node(
             let content_h = line_count as f64 * line_h + 16.0;
             let max_scroll = (content_h - h).max(0.0);
 
-            let (scroll_y, cursor_byte, sel_range, is_active) = {
+            let (scroll_y, cursor_byte, sel_range, is_active, find_open, find_query, find_idx) = {
                 let mut st = store().lock().ok();
                 if let Some(ref mut s) = st {
                     if s.active_text_view == 0 {
                         s.active_text_view = tv;
                     }
+                    let is_active = s.active_text_view == tv;
                     let es = s.editor_states.entry(tv).or_default();
                     es.viewport = Some((x, y, w, h, gutter_w, line_h, sz));
                     es.scroll_y = es.scroll_y.clamp(0.0, max_scroll);
                     es.cursor_byte = clamp_char_boundary(&tv_text, es.cursor_byte);
                     let sr = selected_range(es, tv_text.len());
-                    (es.scroll_y, es.cursor_byte, sr, s.active_text_view == tv)
+                    (
+                        es.scroll_y,
+                        es.cursor_byte,
+                        sr,
+                        is_active,
+                        es.find_open,
+                        es.find_query.clone(),
+                        es.find_match_idx,
+                    )
                 } else {
-                    (0.0, 0, None, false)
+                    (0.0, 0, None, false, false, String::new(), 0)
                 }
+            };
+            let matches = if find_open && !find_query.is_empty() {
+                find_matches(&tv_text, &find_query)
+            } else {
+                Vec::new()
             };
 
             let (caret_line, caret_col_bytes) = byte_to_line_col(&tv_text, cursor_byte);
@@ -1650,12 +1995,39 @@ fn paint_node(
                 .text_color
                 .map(|(r, g, b, a)| Rgba(r, g, b, a))
                 .unwrap_or(Rgba(28, 30, 36, 255));
-            for idx in first_vis..lines.len().min(first_vis + vis_count) {
+            for (idx, &(ls, le, lstr)) in lines
+                .iter()
+                .enumerate()
+                .take(lines.len().min(first_vis + vis_count))
+                .skip(first_vis)
+            {
                 let ly = text_top + (idx - first_vis) as f64 * line_h;
                 if ly + line_h < y || ly > y + h {
                     continue;
                 }
-                let (ls, le, lstr) = lines[idx];
+                if !matches.is_empty() {
+                    for (mi, &(ma, mb)) in matches.iter().enumerate() {
+                        if ma < le && mb > ls {
+                            let lo = ma.max(ls);
+                            let hi = mb.min(le);
+                            let x0 = tx + measure_text(&tv_text[ls..lo], sz);
+                            let x1 = tx + measure_text(&tv_text[ls..hi], sz);
+                            let col = if mi == find_idx.min(matches.len() - 1) {
+                                Rgba(255, 196, 61, 255)
+                            } else {
+                                Rgba(255, 240, 140, 220)
+                            };
+                            fill_rect(
+                                fb,
+                                x0,
+                                ly.max(y),
+                                (x1 - x0).max(2.0).min((x + w - x0).max(0.0)),
+                                line_h.min(y + h - ly.max(y)),
+                                col,
+                            );
+                        }
+                    }
+                }
                 if let Some((sa, sb)) = sel_range {
                     if sa < le + 1 && sb > ls {
                         let lo = sa.max(ls);
@@ -1695,6 +2067,53 @@ fn paint_node(
                         1.5,
                         line_h.min(18.0),
                         Rgba(10, 122, 255, 255),
+                    );
+                }
+            }
+
+            // Crisp inline Find bar overlay when Cmd/Ctrl+F is active.
+            if find_open && w > 220.0 {
+                let fw = 260.0_f64.min(w - 24.0);
+                let fh = 32.0;
+                let fx = x + w - fw - 14.0;
+                let fy = y + 10.0;
+                fill_rounded_bordered(
+                    fb,
+                    fx,
+                    fy,
+                    fw,
+                    fh,
+                    6.0,
+                    Rgba(249, 250, 252, 250),
+                    Rgba(188, 194, 206, 255),
+                );
+                let q_text = if find_query.is_empty() {
+                    "Find..."
+                } else {
+                    find_query.as_str()
+                };
+                let q_col = if find_query.is_empty() {
+                    Rgba(140, 146, 158, 255)
+                } else {
+                    Rgba(28, 30, 36, 255)
+                };
+                draw_text(fb, q_text, fx + 10.0, fy + 8.0, 12.5, q_col);
+                let badge = if find_query.is_empty() {
+                    String::new()
+                } else if matches.is_empty() {
+                    "0/0".to_string()
+                } else {
+                    format!("{}/{}", find_idx.min(matches.len() - 1) + 1, matches.len())
+                };
+                if !badge.is_empty() {
+                    let bw = measure_text(&badge, 11.5);
+                    draw_text(
+                        fb,
+                        &badge,
+                        fx + fw - bw - 10.0,
+                        fy + 9.0,
+                        11.5,
+                        Rgba(96, 104, 118, 255),
                     );
                 }
             }
@@ -2161,6 +2580,226 @@ fn paint_node(
         return;
     }
 
+    // General grid-card container layout: any NSView containing explicit-frame
+    // 7-column cell grids alongside a header NSTextField and nav NSButtons
+    // lays out its live guest subviews cleanly using the guest's own strings,
+    // colors, targets, and actions.
+    let mut header_label: Option<usize> = None;
+    let mut nav_btns: Vec<usize> = Vec::new();
+    let mut grid_children: Vec<(usize, Vec<usize>)> = Vec::new();
+    if children.len() >= 3 && !is_kind_of(view_id, "NSStackView") {
+        for &c in &children {
+            let p = get_props(c);
+            let subs = view_lookup(c).map(|(_, s)| s).unwrap_or_default();
+            let eff = effective_children(c, &p, &subs);
+            if is_kind_of(c, "NSTextField") && header_label.is_none() {
+                header_label = Some(c);
+            } else if is_kind_of(c, "NSButton") {
+                nav_btns.push(c);
+            } else if !eff.is_empty() && eff.iter().all(|&ch| view_lookup(ch).is_some()) {
+                let mut xs: Vec<i64> = eff
+                    .iter()
+                    .filter_map(|&ch| view_lookup(ch).map(|(f, _)| f.origin.x.round() as i64))
+                    .collect();
+                xs.sort_unstable();
+                xs.dedup();
+                if xs.len() >= 7 {
+                    grid_children.push((c, eff));
+                }
+            }
+        }
+    }
+    if header_label.is_some() && !grid_children.is_empty() {
+        let mut grids = grid_children;
+        // Sort grids by cell count ascending so the 7-cell weekday row renders above the date matrix.
+        grids.sort_by_key(|(_, cells)| cells.len());
+        let cell_sz = 36.0_f64;
+        let cols = 7usize;
+        let card_pad = 16.0_f64;
+        let card_w = cols as f64 * cell_sz + card_pad * 2.0;
+        let max_rows = grids
+            .last()
+            .map(|(_, c)| c.len().div_ceil(cols))
+            .unwrap_or(6);
+        let dow_h = if grids.len() >= 2 { 28.0 } else { 0.0 };
+        let header_h = 36.0_f64;
+        let card_h = card_pad + header_h + dow_h + max_rows as f64 * cell_sz + card_pad;
+        let card_x = x + ((w - card_w) * 0.5).max(8.0);
+        let card_y = y + ((h - card_h) * 0.5).max(16.0);
+
+        // Soft backdrop + crisp macOS popover card.
+        fill_rounded_bordered(
+            fb,
+            card_x,
+            card_y,
+            card_w,
+            card_h,
+            12.0,
+            Rgba(255, 255, 255, 255),
+            Rgba(214, 218, 226, 255),
+        );
+
+        let mut cy = card_y + card_pad;
+        // Live header month label + real Prev/Today/Next buttons wired to guest selectors.
+        if let Some(lbl_id) = header_label {
+            let lp = get_props(lbl_id);
+            let title = lp.string_value.unwrap_or_default();
+            draw_text(
+                fb,
+                &title,
+                card_x + card_pad + 6.0,
+                cy + 6.0,
+                16.0,
+                Rgba(24, 28, 36, 255),
+            );
+        }
+        let glyphs = ["<", "•", ">"];
+        let mut bx = card_x + card_w - card_pad - 28.0;
+        for (i, &bid) in nav_btns.iter().rev().take(3).enumerate() {
+            let bp = get_props(bid);
+            let g_idx = nav_btns.len().min(3).saturating_sub(1 + i);
+            let glyph = glyphs.get(g_idx).copied().unwrap_or("•");
+            fill_rounded_bordered(
+                fb,
+                bx,
+                cy + 3.0,
+                24.0,
+                24.0,
+                6.0,
+                Rgba(245, 247, 250, 255),
+                Rgba(220, 224, 232, 255),
+            );
+            let gw = measure_text(glyph, 13.0);
+            draw_text(
+                fb,
+                glyph,
+                bx + (24.0 - gw) * 0.5,
+                cy + 7.0,
+                13.0,
+                Rgba(40, 44, 52, 255),
+            );
+            if bp.target != 0 && bp.action != 0 {
+                hits.push(ClickHit {
+                    x: bx,
+                    y: cy + 3.0,
+                    w: 24.0,
+                    h: 24.0,
+                    view_id: bid,
+                    target: bp.target,
+                    action: bp.action,
+                    label: Some(glyph.to_string()),
+                    segment_idx: None,
+                });
+            }
+            bx -= 30.0;
+        }
+        cy += header_h;
+
+        // Subtle divider under header.
+        fill_rect(
+            fb,
+            card_x + card_pad,
+            cy - 4.0,
+            card_w - card_pad * 2.0,
+            1.0,
+            Rgba(234, 237, 243, 255),
+        );
+
+        let now_day = {
+            let mut now: libc::time_t = 0;
+            let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+            unsafe {
+                libc::time(&raw mut now);
+                libc::localtime_r(&raw const now, &raw mut tm);
+            }
+            (tm.tm_year + 1900, tm.tm_mon + 1, tm.tm_mday)
+        };
+        let header_month = header_label
+            .and_then(|id| get_props(id).string_value)
+            .unwrap_or_default();
+        let month_is_current = {
+            let mnames = [
+                "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+            ];
+            let expected = format!(
+                "{} {}",
+                mnames[(now_day.1 - 1).clamp(0, 11) as usize],
+                now_day.0
+            );
+            header_month.contains(&expected)
+        };
+
+        for (gi, (_gid, cells)) in grids.iter().enumerate() {
+            let mut ordered: Vec<(i64, i64, usize)> = cells
+                .iter()
+                .filter_map(|&cid| {
+                    view_lookup(cid)
+                        .map(|(f, _)| (f.origin.y.round() as i64, f.origin.x.round() as i64, cid))
+                })
+                .collect();
+            ordered.sort_by_key(|&(oy, ox, _)| (-oy, ox));
+
+            let is_dow = gi == 0 && grids.len() >= 2;
+            let row_h = if is_dow { 26.0 } else { cell_sz };
+            for (idx, &(_, _, cid)) in ordered.iter().enumerate() {
+                let r = idx / cols;
+                let col = idx % cols;
+                let cx = card_x + card_pad + col as f64 * cell_sz;
+                let cell_y = cy + r as f64 * row_h;
+                let c_subs = view_lookup(cid).map(|(_, s)| s).unwrap_or_default();
+                let txt = find_first_text(cid, 0, view_lookup).unwrap_or_default();
+                if txt.is_empty() {
+                    continue;
+                }
+                let day_num = txt.trim().parse::<i32>().ok();
+                let is_today = !is_dow
+                    && month_is_current
+                    && day_num == Some(now_day.2)
+                    && ((r == 0 && now_day.2 <= 7)
+                        || (1..=3).contains(&r)
+                        || (r >= 4 && now_day.2 >= 22));
+                if is_today {
+                    fill_rounded(
+                        fb,
+                        cx + 4.0,
+                        cell_y + 4.0,
+                        cell_sz - 8.0,
+                        row_h - 8.0,
+                        (row_h - 8.0) * 0.5,
+                        Rgba(10, 122, 255, 255),
+                    );
+                }
+                let sz = if is_dow { 11.5 } else { 13.0 };
+                let fg = if is_today {
+                    Rgba(255, 255, 255, 255)
+                } else if is_dow {
+                    Rgba(120, 128, 142, 255)
+                } else {
+                    c_subs
+                        .first()
+                        .and_then(|&id| get_props(id).text_color)
+                        .map(|(r, g, b, a)| Rgba(r, g, b, a))
+                        .unwrap_or(Rgba(28, 32, 40, 255))
+                };
+                let tw = measure_text(&txt, sz);
+                draw_text(
+                    fb,
+                    &txt,
+                    cx + (cell_sz - tw) * 0.5,
+                    cell_y + (row_h - f64::from(sz) * 1.15) * 0.5,
+                    sz,
+                    fg,
+                );
+            }
+            cy += if is_dow {
+                dow_h
+            } else {
+                ordered.len().div_ceil(cols) as f64 * cell_sz
+            };
+        }
+        return;
+    }
+
     // Generic container: paint leaf `NSVisualEffectView` backgrounds full-bleed
     // without consuming flow space, and use Cocoa bottom-up frames only when a
     // sibling set actually uses explicit positioning.
@@ -2206,15 +2845,37 @@ fn paint_node(
         }
         return;
     }
+    let is_flipped = {
+        let sel = unloved_objc::sel_register_name(c"isFlipped".as_ptr());
+        let imp = unloved_objc::objc_lookup_imp_quiet(view_id as Id, sel);
+        if imp != 0 {
+            let f: extern "C" fn(Id, Sel) -> bool = unsafe { std::mem::transmute(imp) };
+            f(view_id as Id, sel)
+        } else {
+            false
+        }
+    };
+    let has_explicit = fg_children.iter().any(|&c| {
+        view_lookup(c)
+            .map(|(f, _)| {
+                f.size.width > 1.0
+                    && f.size.height > 1.0
+                    && (f.origin.x != 0.0 || f.origin.y != 0.0)
+            })
+            .unwrap_or(false)
+    });
     let mut flow_y = y + 8.0;
     for &c in &fg_children {
         let cf = view_lookup(c)
             .map(|(f, _)| f)
             .unwrap_or(unloved_coregraphics::CG_RECT_ZERO);
-        if cf.size.width > 1.0 && cf.size.height > 1.0 && (cf.origin.x != 0.0 || cf.origin.y != 0.0)
-        {
+        if has_explicit && cf.size.width > 1.0 && cf.size.height > 1.0 {
             let cx = x + cf.origin.x;
-            let cy = (y + h - cf.origin.y - cf.size.height).clamp(y, y + h);
+            let cy = if is_flipped {
+                (y + cf.origin.y).clamp(y, y + h)
+            } else {
+                (y + h - cf.origin.y - cf.size.height).clamp(y, y + h)
+            };
             paint_node(
                 c,
                 cx,
@@ -2277,6 +2938,7 @@ mod tests {
     #[test]
     fn text_editor_typing_selection_and_clipboard() {
         let _guard = test_lock();
+        let _pb_guard = crate::pasteboard::test_lock();
         let tv = 0xDEAD_BEEF_1234_usize;
         if let Ok(mut st) = store().lock() {
             st.props.insert(
@@ -2294,6 +2956,7 @@ mod tests {
                     sel_anchor: None,
                     scroll_y: 0.0,
                     viewport: Some((0.0, 0.0, 800.0, 600.0, 42.0, 18.85, 13.0)),
+                    ..Default::default()
                 },
             );
         }
@@ -2351,6 +3014,7 @@ mod tests {
                     sel_anchor: None,
                     scroll_y: 0.0,
                     viewport: Some((0.0, 0.0, 800.0, 200.0, 42.0, 20.0, 13.0)),
+                    ..Default::default()
                 },
             );
         }
@@ -2369,6 +3033,76 @@ mod tests {
             .and_then(|st| st.editor_states.get(&tv).map(|e| e.scroll_y))
             .unwrap_or(-1.0);
         assert_eq!(sy0, 0.0);
+        if let Ok(mut st) = store().lock() {
+            st.props.remove(&tv);
+            st.editor_states.remove(&tv);
+            if st.active_text_view == tv {
+                st.active_text_view = 0;
+            }
+        }
+    }
+
+    #[test]
+    fn text_editor_undo_redo_find_and_word_nav() {
+        let _guard = test_lock();
+        let tv = 0xDEAD_BEEF_9999_usize;
+        if let Ok(mut st) = store().lock() {
+            st.props.insert(
+                tv,
+                ViewProps {
+                    string_value: Some("alpha beta alpha".to_string()),
+                    ..Default::default()
+                },
+            );
+            st.active_text_view = tv;
+            st.editor_states.insert(
+                tv,
+                TextEditorState {
+                    cursor_byte: 16,
+                    viewport: Some((0.0, 0.0, 800.0, 400.0, 42.0, 18.85, 13.0)),
+                    ..Default::default()
+                },
+            );
+        }
+        let cmd = 1u64 << 20;
+        let shift = 1u64 << 17;
+        let alt = 1u64 << 19;
+
+        // Alt+Backspace deletes "alpha"
+        assert!(handle_key_down(51, "", "", alt));
+        assert_eq!(get_props(tv).string_value.as_deref(), Some("alpha beta "));
+        assert!(active_document_dirty());
+
+        // Cmd+Z undoes, Cmd+Shift+Z redoes
+        assert!(handle_key_down(6, "z", "z", cmd));
+        assert_eq!(
+            get_props(tv).string_value.as_deref(),
+            Some("alpha beta alpha")
+        );
+        assert!(handle_key_down(6, "z", "z", cmd | shift));
+        assert_eq!(get_props(tv).string_value.as_deref(), Some("alpha beta "));
+        assert!(handle_key_down(6, "z", "z", cmd));
+
+        // Find bar cycles through both case-insensitive matches
+        assert!(handle_key_down(3, "f", "f", cmd));
+        assert!(handle_key_down(0, "A", "a", 0));
+        assert!(handle_key_down(37, "L", "l", 0));
+        assert!(handle_key_down(35, "P", "p", 0));
+        assert!(handle_key_down(4, "H", "h", 0));
+        assert!(handle_key_down(0, "A", "a", 0));
+        assert_eq!(
+            find_matches("alpha beta alpha", "ALPHA"),
+            vec![(0, 5), (11, 16)]
+        );
+        assert!(handle_key_down(36, "\r", "\r", 0)); // next match -> index 1
+        let idx = store()
+            .lock()
+            .ok()
+            .and_then(|st| st.editor_states.get(&tv).map(|e| e.find_match_idx))
+            .unwrap_or(99);
+        assert_eq!(idx, 1);
+        assert!(handle_key_down(53, "", "", 0)); // Esc closes find bar
+
         if let Ok(mut st) = store().lock() {
             st.props.remove(&tv);
             st.editor_states.remove(&tv);

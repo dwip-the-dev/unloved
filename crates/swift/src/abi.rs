@@ -1347,7 +1347,7 @@ pub extern "C" fn swift_conforms_to_protocol(
             }
             unsafe { *(type_md.cast::<usize>().add(8)) }
         }
-        0x200 | 0x201 | 0x202 => unsafe { *(type_md.cast::<usize>().add(1)) },
+        0x200..=0x202 => unsafe { *(type_md.cast::<usize>().add(1)) },
         _ => return ptr::null(),
     };
     if !(0x10000..0x0000_8000_0000_0000).contains(&desc) || (desc & 3) != 0 {
@@ -1783,12 +1783,13 @@ pub extern "C" fn swift_init_struct_metadata(
             'fields: for i in 0..field_count {
                 let ft = unsafe { *field_types.add(i) };
                 let (sz, align_mask) = read_safe_type_layout(ft);
-                if ft as usize >= 0x10000 && (ft as usize & 7) == 0 {
-                    if is_addr_readable(ft as usize, std::mem::size_of::<TypeLayout>()) {
-                        let fl = unsafe { (*ft.cast::<TypeLayout>()).flags };
-                        if (fl & VWF_IS_NON_POD) != 0 {
-                            is_non_pod = true;
-                        }
+                if ft as usize >= 0x10000
+                    && (ft as usize & 7) == 0
+                    && is_addr_readable(ft as usize, std::mem::size_of::<TypeLayout>())
+                {
+                    let fl = unsafe { (*ft.cast::<TypeLayout>()).flags };
+                    if (fl & VWF_IS_NON_POD) != 0 {
+                        is_non_pod = true;
                     }
                 }
                 offset = (offset + align_mask) & !align_mask;
@@ -2229,7 +2230,7 @@ pub extern "C" fn swift_dynamic_cast(
         let resolved_md = lookup_swift_value_type(v).unwrap_or(m);
         (v, resolved_md)
     } else {
-        let first = unsafe { *src_words };
+        let first = unsafe { ptr::read_unaligned(src_words) };
         let resolved_md = lookup_swift_value_type(first).unwrap_or(src_type as usize);
         (first, resolved_md)
     };

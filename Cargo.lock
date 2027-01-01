@@ -2432,7 +2432,7 @@ checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
 
 [[package]]
 name = "unloved-appintents"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "thiserror 2.0.21",
  "tracing",
@@ -2441,7 +2441,7 @@ dependencies = [
 
 [[package]]
 name = "unloved-appkit"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ab_glyph",
  "libc",
@@ -2459,7 +2459,7 @@ dependencies = [
 
 [[package]]
 name = "unloved-cli"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "anyhow",
  "clap",
@@ -2477,7 +2477,7 @@ dependencies = [
 
 [[package]]
 name = "unloved-configuration"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "thiserror 2.0.21",
@@ -2486,7 +2486,7 @@ dependencies = [
 
 [[package]]
 name = "unloved-corefoundation"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "libc",
  "thiserror 2.0.21",
@@ -2497,7 +2497,7 @@ dependencies = [
 
 [[package]]
 name = "unloved-coregraphics"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "thiserror 2.0.21",
  "unloved-corefoundation",
@@ -2506,7 +2506,7 @@ dependencies = [
 
 [[package]]
 name = "unloved-coretext"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ab_glyph",
  "thiserror 2.0.21",
@@ -2518,7 +2518,7 @@ dependencies = [
 
 [[package]]
 name = "unloved-darwin"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "libc",
  "thiserror 2.0.21",
@@ -2527,7 +2527,7 @@ dependencies = [
 
 [[package]]
 name = "unloved-diagnostics"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "tracing",
@@ -2536,7 +2536,7 @@ dependencies = [
 
 [[package]]
 name = "unloved-dmg"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "apfs",
  "flate2",
@@ -2549,18 +2549,18 @@ dependencies = [
 
 [[package]]
 name = "unloved-example-compatibility-tests"
-version = "0.4.0"
+version = "0.5.0"
 
 [[package]]
 name = "unloved-example-macho-inspector"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "unloved-macho",
 ]
 
 [[package]]
 name = "unloved-execution"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "thiserror 2.0.21",
  "tracing",
@@ -2573,7 +2573,7 @@ dependencies = [
 
 [[package]]
 name = "unloved-foundation"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "libc",
  "plist",
@@ -2587,7 +2587,7 @@ dependencies = [
 
 [[package]]
 name = "unloved-graphics"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "thiserror 2.0.21",
  "tracing",
@@ -2597,7 +2597,7 @@ dependencies = [
 
 [[package]]
 name = "unloved-linker"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "libc",
  "serde",
@@ -2624,7 +2624,7 @@ dependencies = [
 
 [[package]]
 name = "unloved-loader"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "libc",
  "thiserror 2.0.21",
@@ -2634,7 +2634,7 @@ dependencies = [
 
 [[package]]
 name = "unloved-mach"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "libc",
  "thiserror 2.0.21",
@@ -2642,7 +2642,7 @@ dependencies = [
 
 [[package]]
 name = "unloved-macho"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "goblin",
  "serde",
@@ -2651,7 +2651,7 @@ dependencies = [
 
 [[package]]
 name = "unloved-metal"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "libc",
  "thiserror 2.0.21",
@@ -2664,7 +2664,7 @@ dependencies = [
 
 [[package]]
 name = "unloved-networking"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "libc",
  "thiserror 2.0.21",
@@ -2674,7 +2674,7 @@ dependencies = [
 
 [[package]]
 name = "unloved-objc"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "libc",
  "thiserror 2.0.21",
@@ -2683,7 +2683,7 @@ dependencies = [
 
 [[package]]
 name = "unloved-runtime"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "thiserror 2.0.21",
  "tracing",
@@ -2697,7 +2697,7 @@ dependencies = [
 
 [[package]]
 name = "unloved-security"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "libc",
  "thiserror 2.0.21",
@@ -2707,7 +2707,7 @@ dependencies = [
 
 [[package]]
 name = "unloved-swift"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "libc",
  "serde_json",
@@ -2720,7 +2720,7 @@ dependencies = [
 
 [[package]]
 name = "unloved-swiftdata"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "serde",
  "serde_json",
@@ -2731,7 +2731,7 @@ dependencies = [
 
 [[package]]
 name = "unloved-swiftui"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ab_glyph",
  "serde",
@@ -2746,7 +2746,7 @@ dependencies = [
 
 [[package]]
 name = "unloved-syscall"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "libc",
  "thiserror 2.0.21",
@@ -2755,7 +2755,7 @@ dependencies = [
 
 [[package]]
 name = "unloved-tests-applications"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "unloved-appkit",
  "unloved-coregraphics",
@@ -2767,14 +2767,14 @@ dependencies = [
 
 [[package]]
 name = "unloved-tests-darwin"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "unloved-darwin",
 ]
 
 [[package]]
 name = "unloved-tests-loader"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "unloved-loader",
  "unloved-macho",
@@ -2782,21 +2782,21 @@ dependencies = [
 
 [[package]]
 name = "unloved-tests-macho"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "unloved-macho",
 ]
 
 [[package]]
 name = "unloved-tests-runtime"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "unloved-runtime",
 ]
 
 [[package]]
 name = "unloved-window"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "softbuffer",
  "thiserror 2.0.21",

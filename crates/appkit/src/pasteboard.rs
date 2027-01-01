@@ -201,6 +201,11 @@ pub fn set_text_internal(pb_type: &str, text: &str, mirror_host: bool) {
         st.items.insert(key.clone(), text.as_bytes().to_vec());
         if key == TYPE_UTF8_PLAIN {
             st.last_host_text = Some(text.to_string());
+            if mirror_host {
+                // Defer host polling briefly so async `wl-copy`/`xclip` settles
+                // and cannot clobber the text we just wrote.
+                st.last_poll = Some(Instant::now());
+            }
         }
         st.change_count += 1;
     }
@@ -285,11 +290,20 @@ pub extern "C" fn nspasteboard_write_objects(_this: Id, _cmd: Sel, _objs: Id) ->
 }
 
 #[cfg(test)]
+pub(crate) fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
     fn pasteboard_stores_and_reads_utf8_text() {
+        let _guard = test_lock();
         let before = pb_state().lock().ok().map(|s| s.change_count).unwrap_or(0);
         set_text_internal(TYPE_NS_STRING, "hello maccy", false);
         let after = pb_state().lock().ok().map(|s| s.change_count).unwrap_or(0);

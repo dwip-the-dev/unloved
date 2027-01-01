@@ -224,6 +224,9 @@ pub fn resolve_libsystem_symbol(symbol_name: &str) -> Option<usize> {
 
         // CommonCrypto & random
         "CCRandomGenerateBytes" => crypto::cc_random_generate_bytes as *const () as usize,
+        "CC_SHA1_Init" => crypto::cc_sha1_init as *const () as usize,
+        "CC_SHA1_Update" => crypto::cc_sha1_update as *const () as usize,
+        "CC_SHA1_Final" => crypto::cc_sha1_final as *const () as usize,
         "CC_SHA256" => crypto::cc_sha256 as *const () as usize,
         "CC_SHA256_Init" => crypto::cc_sha256_init as *const () as usize,
         "CC_SHA256_Update" => crypto::cc_sha256_update as *const () as usize,
@@ -236,7 +239,13 @@ pub fn resolve_libsystem_symbol(symbol_name: &str) -> Option<usize> {
         "__fpclassifyd" => darwin_fpclassifyd as *const () as usize,
         "getxattr" => darwin_getxattr as *const () as usize,
         "removexattr" => darwin_removexattr as *const () as usize,
+        "mkstemp" => libc::mkstemp as *const () as usize,
         "mkstemps" => libc::mkstemps as *const () as usize,
+        "strcoll" => libc::strcoll as *const () as usize,
+        "futimes" => libc::futimes as *const () as usize,
+        "lchmod" => darwin_lchmod as *const () as usize,
+        "warn" | "warnx" | "asl_new" | "asl_open" | "asl_send" | "asl_set" | "fts_open$INODE64"
+        | "fts_read$INODE64" | "fts_close$INODE64" => darwin_noop_zero as *const () as usize,
         "statfs" | "statfs$INODE64" => darwin_statfs as *const () as usize,
         "pthread_main_np" => darwin_pthread_main_np as *const () as usize,
 
@@ -678,6 +687,14 @@ pub extern "C" fn darwin_fpclassifyd(x: f64) -> c_int {
         std::num::FpCategory::Normal => 4,
         std::num::FpCategory::Subnormal => 5,
     }
+}
+
+extern "C" fn darwin_noop_zero() -> usize {
+    0
+}
+
+unsafe extern "C" fn darwin_lchmod(_path: *const libc::c_char, _mode: u16) -> libc::c_int {
+    0
 }
 
 pub extern "C" fn darwin_pthread_main_np() -> c_int {

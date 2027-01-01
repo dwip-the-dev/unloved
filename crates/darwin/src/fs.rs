@@ -22,7 +22,7 @@ const DARWIN_MAP_PRIVATE: c_int = 0x0002;
 const DARWIN_MAP_FIXED: c_int = 0x0010;
 const DARWIN_MAP_NORESERVE: c_int = 0x0040;
 const DARWIN_MAP_ANON: c_int = 0x1000;
-const DARWIN_MAP_JIT: c_int = 0x0800;
+const _DARWIN_MAP_JIT: c_int = 0x0800;
 
 // Darwin `fcntl(2)` commands.
 const DARWIN_F_DUPFD: c_int = 0;

@@ -59,7 +59,7 @@ unsafe fn vwt_of(md: *const c_void) -> Option<&'static ValueWitnessTable> {
 
 pub extern "C" fn swift_alloc_box(md: *const c_void) -> BoxPair {
     let (size, align_mask) = unsafe { vwt_of(md) }.map_or((8, 7), |v| {
-        (v.size.max(8).min(1 << 20), (v.flags & 0xFF) as usize)
+        (v.size.clamp(8, 1 << 20), (v.flags & 0xFF) as usize)
     });
     let total = match 16usize.checked_add(size) {
         Some(v) if v <= (1 << 24) => v,
@@ -1775,6 +1775,8 @@ extern "C" fn swift_array_create_new_buffer_anyobject_inner(
     }
 }
 
+/// # Safety
+/// Must be called using the Swift calling convention with `r13` set to the class metadata.
 #[unsafe(naked)]
 pub unsafe extern "C" fn swift_array_create_new_buffer_anyobject() {
     core::arch::naked_asm!(

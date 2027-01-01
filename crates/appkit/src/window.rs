@@ -526,6 +526,25 @@ pub(crate) extern "C" fn nswindow_false_id(_this: Id, _cmd: Sel, _arg: Id) -> bo
 pub(crate) extern "C" fn nswindow_noop(_this: Id, _cmd: Sel) {}
 pub(crate) extern "C" fn nswindow_noop_id(_this: Id, _cmd: Sel, _arg: Id) {}
 pub(crate) extern "C" fn nswindow_noop_bool(_this: Id, _cmd: Sel, _arg: bool) {}
+pub(crate) extern "C" fn nswindow_next_event_mouse_up(this: Id, _cmd: Sel, _mask: usize) -> Id {
+    crate::quartzcore::create_nsevent(crate::quartzcore::EventState {
+        event_type: 2, // NSEventTypeLeftMouseUp
+        location_in_window: CGPoint { x: 0.0, y: 0.0 },
+        window: this as usize,
+        window_number: 1,
+        timestamp: 0.0,
+        modifier_flags: 0,
+        button_number: 0,
+        click_count: 1,
+        scrolling_delta_x: 0.0,
+        scrolling_delta_y: 0.0,
+        has_precise_scrolling_deltas: false,
+        key_code: 0,
+        characters: String::new(),
+        characters_ignoring_modifiers: String::new(),
+        is_a_repeat: false,
+    })
+}
 pub(crate) extern "C" fn nswindow_noop_size(_this: Id, _cmd: Sel, _size: CGSize) {}
 pub(crate) extern "C" fn nspasteboard_general(cls: Id, _cmd: Sel) -> Id {
     static PB: OnceLock<usize> = OnceLock::new();
@@ -745,6 +764,27 @@ pub(crate) fn register_nswindow() {
             ("isKeyWindow", nswindow_true as *const () as usize),
             ("isVisible", nswindow_true as *const () as usize),
             ("setIsVisible:", nswindow_noop_bool as *const () as usize),
+            ("setHasShadow:", nswindow_noop_bool as *const () as usize),
+            (
+                "setIgnoresMouseEvents:",
+                nswindow_noop_bool as *const () as usize,
+            ),
+            (
+                "setMovableByWindowBackground:",
+                nswindow_noop_bool as *const () as usize,
+            ),
+            (
+                "nextEventMatchingMask:",
+                nswindow_next_event_mouse_up as *const () as usize,
+            ),
+            ("orderOut:", nswindow_noop_id as *const () as usize),
+            ("setOpaque:", nswindow_noop_bool as *const () as usize),
+            ("occlusionState", nswindow_true as *const () as usize),
+            (
+                "setFrameTopLeftPoint:",
+                nswindow_noop_id as *const () as usize,
+            ),
+            ("invalidateShadow", nswindow_noop as *const () as usize),
             ("setLevel:", nswindow_noop_id as *const () as usize),
             ("setToolbar:", nswindow_set_toolbar as *const () as usize),
             ("toolbar", nswindow_toolbar as *const () as usize),

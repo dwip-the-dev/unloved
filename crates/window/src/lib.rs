@@ -1,8 +1,25 @@
 //! Linux windowing backend for Unloved (`winit` + `wgpu`/`softbuffer` on Wayland/X11).
 
 use std::num::NonZeroU32;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+
+static PENDING_TITLE: OnceLock<Mutex<Option<String>>> = OnceLock::new();
+
+/// Queues a live window title update to be applied on the winit UI thread.
+pub fn set_pending_window_title(title: String) {
+    if let Ok(mut slot) = PENDING_TITLE.get_or_init(|| Mutex::new(None)).lock() {
+        *slot = Some(title);
+    }
+}
+
+fn take_pending_window_title() -> Option<String> {
+    PENDING_TITLE
+        .get_or_init(|| Mutex::new(None))
+        .lock()
+        .ok()
+        .and_then(|mut s| s.take())
+}
 
 use softbuffer::{Context, Surface};
 use thiserror::Error;
@@ -562,6 +579,10 @@ impl ApplicationHandler for DesktopApp {
                 }
                 let force_present = managed.needs_present || resized;
                 let dirty = (managed.on_render)(&mut managed.framebuffer, force_present);
+                if let Some(new_title) = take_pending_window_title() {
+                    managed.window.set_title(&new_title);
+                    managed.spec.title = new_title;
+                }
                 if !dirty && !force_present {
                     unloved_graphics::vsync::notify_frame_presented();
                     return;

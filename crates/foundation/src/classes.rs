@@ -330,12 +330,602 @@ extern "C" fn nsdate_now(_cls: Id, _cmd: Sel) -> Id {
         .cast()
 }
 
+extern "C" fn nsdate_init(_this: Id, _cmd: Sel) -> Id {
+    cf_date_create(ptr::null(), cf_absolute_time_get_current())
+        .cast_mut()
+        .cast()
+}
+
 extern "C" fn nsdate_time_interval_since_ref(this: Id, _cmd: Sel) -> f64 {
     cf_date_get_absolute_time(this.cast())
 }
 
 extern "C" fn nsdate_time_interval_since_1970(this: Id, _cmd: Sel) -> f64 {
     cf_date_get_absolute_time(this.cast()) + 978_307_200.0
+}
+
+extern "C" fn nsdate_with_interval_ref(_cls: Id, _cmd: Sel, secs: f64) -> Id {
+    cf_date_create(ptr::null(), secs).cast_mut().cast()
+}
+
+extern "C" fn nsdate_with_interval_1970(_cls: Id, _cmd: Sel, secs: f64) -> Id {
+    cf_date_create(ptr::null(), secs - 978_307_200.0)
+        .cast_mut()
+        .cast()
+}
+
+extern "C" fn nsdate_interval_since_date(this: Id, _cmd: Sel, other: Id) -> f64 {
+    cf_date_get_absolute_time(this.cast()) - cf_date_get_absolute_time(other.cast())
+}
+
+extern "C" fn nsdate_compare(this: Id, _cmd: Sel, other: Id) -> isize {
+    let a = cf_date_get_absolute_time(this.cast());
+    let b = cf_date_get_absolute_time(other.cast());
+    if a < b {
+        -1
+    } else if a > b {
+        1
+    } else {
+        0
+    }
+}
+
+extern "C" fn nsdate_earlier(this: Id, _cmd: Sel, other: Id) -> Id {
+    if cf_date_get_absolute_time(this.cast()) <= cf_date_get_absolute_time(other.cast()) {
+        this
+    } else {
+        other
+    }
+}
+
+extern "C" fn nsdate_later(this: Id, _cmd: Sel, other: Id) -> Id {
+    if cf_date_get_absolute_time(this.cast()) >= cf_date_get_absolute_time(other.cast()) {
+        this
+    } else {
+        other
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+struct DateComponentsState {
+    era: isize,
+    year: isize,
+    month: isize,
+    day: isize,
+    hour: isize,
+    minute: isize,
+    second: isize,
+    weekday: isize,
+    week_of_year: isize,
+}
+
+const NS_UNDEFINED_DATE_COMP: isize = isize::MAX;
+
+fn date_components_map() -> &'static Mutex<HashMap<usize, DateComponentsState>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, DateComponentsState>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn new_date_components_state() -> DateComponentsState {
+    DateComponentsState {
+        era: NS_UNDEFINED_DATE_COMP,
+        year: NS_UNDEFINED_DATE_COMP,
+        month: NS_UNDEFINED_DATE_COMP,
+        day: NS_UNDEFINED_DATE_COMP,
+        hour: NS_UNDEFINED_DATE_COMP,
+        minute: NS_UNDEFINED_DATE_COMP,
+        second: NS_UNDEFINED_DATE_COMP,
+        weekday: NS_UNDEFINED_DATE_COMP,
+        week_of_year: NS_UNDEFINED_DATE_COMP,
+    }
+}
+
+fn tm_from_cf_date(date: Id) -> libc::tm {
+    let abs_time = if date.is_null() {
+        cf_absolute_time_get_current()
+    } else {
+        cf_date_get_absolute_time(date.cast())
+    };
+    let unix_ts = (abs_time + 978_307_200.0).floor() as libc::time_t;
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe {
+        libc::localtime_r(&raw const unix_ts, &raw mut tm);
+    }
+    tm
+}
+
+fn cf_date_from_tm(tm: &mut libc::tm) -> Id {
+    tm.tm_isdst = -1;
+    let unix_ts = unsafe { libc::mktime(tm as *mut libc::tm) };
+    cf_date_create(ptr::null(), unix_ts as f64 - 978_307_200.0)
+        .cast_mut()
+        .cast()
+}
+
+fn days_in_month(year: i32, month: i32) -> i32 {
+    let leap = (year % 4 == 0 && year % 100 != 0) || year % 400 == 0;
+    match month {
+        1 | 3 | 5 | 7 | 8 | 10 | 12 => 31,
+        4 | 6 | 9 | 11 => 30,
+        2 if leap => 29,
+        2 => 28,
+        _ => 30,
+    }
+}
+
+fn make_cf_str_array(items: &[&str]) -> Id {
+    let ptrs: Vec<*const c_void> = items.iter().map(|s| cfstring_from_str(s)).collect();
+    unsafe { cf_array_create(ptr::null(), ptrs.as_ptr(), ptrs.len() as isize, ptr::null()) }
+        .cast_mut()
+        .cast()
+}
+
+extern "C" fn dc_init(this: Id, _cmd: Sel) -> Id {
+    if let Ok(mut m) = date_components_map().lock() {
+        m.insert(this as usize, new_date_components_state());
+    }
+    this
+}
+extern "C" fn dc_year(this: Id, _cmd: Sel) -> isize {
+    date_components_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|s| s.year))
+        .unwrap_or(NS_UNDEFINED_DATE_COMP)
+}
+extern "C" fn dc_set_year(this: Id, _cmd: Sel, v: isize) {
+    if let Ok(mut m) = date_components_map().lock() {
+        m.entry(this as usize)
+            .or_insert_with(new_date_components_state)
+            .year = v;
+    }
+}
+extern "C" fn dc_month(this: Id, _cmd: Sel) -> isize {
+    date_components_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|s| s.month))
+        .unwrap_or(NS_UNDEFINED_DATE_COMP)
+}
+extern "C" fn dc_set_month(this: Id, _cmd: Sel, v: isize) {
+    if let Ok(mut m) = date_components_map().lock() {
+        m.entry(this as usize)
+            .or_insert_with(new_date_components_state)
+            .month = v;
+    }
+}
+extern "C" fn dc_day(this: Id, _cmd: Sel) -> isize {
+    date_components_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|s| s.day))
+        .unwrap_or(NS_UNDEFINED_DATE_COMP)
+}
+extern "C" fn dc_set_day(this: Id, _cmd: Sel, v: isize) {
+    if let Ok(mut m) = date_components_map().lock() {
+        m.entry(this as usize)
+            .or_insert_with(new_date_components_state)
+            .day = v;
+    }
+}
+extern "C" fn dc_hour(this: Id, _cmd: Sel) -> isize {
+    date_components_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|s| s.hour))
+        .unwrap_or(NS_UNDEFINED_DATE_COMP)
+}
+extern "C" fn dc_set_hour(this: Id, _cmd: Sel, v: isize) {
+    if let Ok(mut m) = date_components_map().lock() {
+        m.entry(this as usize)
+            .or_insert_with(new_date_components_state)
+            .hour = v;
+    }
+}
+extern "C" fn dc_minute(this: Id, _cmd: Sel) -> isize {
+    date_components_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|s| s.minute))
+        .unwrap_or(NS_UNDEFINED_DATE_COMP)
+}
+extern "C" fn dc_set_minute(this: Id, _cmd: Sel, v: isize) {
+    if let Ok(mut m) = date_components_map().lock() {
+        m.entry(this as usize)
+            .or_insert_with(new_date_components_state)
+            .minute = v;
+    }
+}
+extern "C" fn dc_second(this: Id, _cmd: Sel) -> isize {
+    date_components_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|s| s.second))
+        .unwrap_or(NS_UNDEFINED_DATE_COMP)
+}
+extern "C" fn dc_set_second(this: Id, _cmd: Sel, v: isize) {
+    if let Ok(mut m) = date_components_map().lock() {
+        m.entry(this as usize)
+            .or_insert_with(new_date_components_state)
+            .second = v;
+    }
+}
+extern "C" fn dc_weekday(this: Id, _cmd: Sel) -> isize {
+    date_components_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|s| s.weekday))
+        .unwrap_or(NS_UNDEFINED_DATE_COMP)
+}
+extern "C" fn dc_set_weekday(this: Id, _cmd: Sel, v: isize) {
+    if let Ok(mut m) = date_components_map().lock() {
+        m.entry(this as usize)
+            .or_insert_with(new_date_components_state)
+            .weekday = v;
+    }
+}
+extern "C" fn dc_week_of_year(this: Id, _cmd: Sel) -> isize {
+    date_components_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|s| s.week_of_year))
+        .unwrap_or(NS_UNDEFINED_DATE_COMP)
+}
+extern "C" fn dc_set_week_of_year(this: Id, _cmd: Sel, v: isize) {
+    if let Ok(mut m) = date_components_map().lock() {
+        m.entry(this as usize)
+            .or_insert_with(new_date_components_state)
+            .week_of_year = v;
+    }
+}
+extern "C" fn dc_era(this: Id, _cmd: Sel) -> isize {
+    date_components_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|s| s.era))
+        .unwrap_or(NS_UNDEFINED_DATE_COMP)
+}
+extern "C" fn dc_set_era(this: Id, _cmd: Sel, v: isize) {
+    if let Ok(mut m) = date_components_map().lock() {
+        m.entry(this as usize)
+            .or_insert_with(new_date_components_state)
+            .era = v;
+    }
+}
+
+extern "C" fn nscal_current(cls: Id, _cmd: Sel) -> Id {
+    static CAL: OnceLock<usize> = OnceLock::new();
+    *CAL.get_or_init(|| unloved_objc::objc_alloc_instance(cls.cast()) as usize) as Id
+}
+extern "C" fn nscal_with_id(_cls: Id, _cmd: Sel, _ident: Id) -> Id {
+    let cls = unsafe { objc_get_class(c"NSCalendar".as_ptr()) };
+    unloved_objc::objc_alloc_instance(cls)
+}
+extern "C" fn nscal_identifier(_this: Id, _cmd: Sel) -> Id {
+    cfstring_from_str("gregorian").cast_mut().cast()
+}
+extern "C" fn nscal_first_weekday(_this: Id, _cmd: Sel) -> usize {
+    1 // Sunday
+}
+extern "C" fn nscal_components_from_date(_this: Id, _cmd: Sel, _units: usize, date: Id) -> Id {
+    let tm = tm_from_cf_date(date);
+    let cls = unsafe { objc_get_class(c"NSDateComponents".as_ptr()) };
+    let obj = unloved_objc::objc_alloc_instance(cls);
+    let st = DateComponentsState {
+        era: 1,
+        year: (tm.tm_year + 1900) as isize,
+        month: (tm.tm_mon + 1) as isize,
+        day: tm.tm_mday as isize,
+        hour: tm.tm_hour as isize,
+        minute: tm.tm_min as isize,
+        second: tm.tm_sec as isize,
+        weekday: (tm.tm_wday + 1) as isize, // Apple: 1=Sun .. 7=Sat
+        week_of_year: ((tm.tm_yday + 7 - tm.tm_wday) / 7 + 1) as isize,
+    };
+    if let Ok(mut m) = date_components_map().lock() {
+        m.insert(obj as usize, st);
+    }
+    obj
+}
+extern "C" fn nscal_date_from_components(_this: Id, _cmd: Sel, comps: Id) -> Id {
+    let st = date_components_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(comps as usize)).cloned())
+        .unwrap_or_else(new_date_components_state);
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    tm.tm_year = if st.year != NS_UNDEFINED_DATE_COMP {
+        st.year as i32 - 1900
+    } else {
+        126
+    };
+    tm.tm_mon = if st.month != NS_UNDEFINED_DATE_COMP {
+        st.month as i32 - 1
+    } else {
+        0
+    };
+    tm.tm_mday = if st.day != NS_UNDEFINED_DATE_COMP {
+        st.day as i32
+    } else {
+        1
+    };
+    tm.tm_hour = if st.hour != NS_UNDEFINED_DATE_COMP {
+        st.hour as i32
+    } else {
+        0
+    };
+    tm.tm_min = if st.minute != NS_UNDEFINED_DATE_COMP {
+        st.minute as i32
+    } else {
+        0
+    };
+    tm.tm_sec = if st.second != NS_UNDEFINED_DATE_COMP {
+        st.second as i32
+    } else {
+        0
+    };
+    cf_date_from_tm(&mut tm)
+}
+extern "C" fn nscal_date_by_adding_unit(
+    _this: Id,
+    _cmd: Sel,
+    unit: usize,
+    value: isize,
+    date: Id,
+    _opts: usize,
+) -> Id {
+    let mut tm = tm_from_cf_date(date);
+    match unit {
+        4 => tm.tm_year += value as i32,          // NSCalendarUnitYear
+        8 => tm.tm_mon += value as i32,           // NSCalendarUnitMonth
+        16 => tm.tm_mday += value as i32,         // NSCalendarUnitDay
+        32 => tm.tm_hour += value as i32,         // NSCalendarUnitHour
+        64 => tm.tm_min += value as i32,          // NSCalendarUnitMinute
+        128 => tm.tm_sec += value as i32,         // NSCalendarUnitSecond
+        8192 => tm.tm_mday += (value * 7) as i32, // NSCalendarUnitWeekOfYear
+        _ => tm.tm_mday += value as i32,
+    }
+    cf_date_from_tm(&mut tm)
+}
+extern "C" fn nscal_date_by_adding_comps(
+    _this: Id,
+    _cmd: Sel,
+    comps: Id,
+    date: Id,
+    _opts: usize,
+) -> Id {
+    let mut tm = tm_from_cf_date(date);
+    if let Some(st) = date_components_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(comps as usize)).cloned())
+    {
+        if st.year != NS_UNDEFINED_DATE_COMP {
+            tm.tm_year += st.year as i32;
+        }
+        if st.month != NS_UNDEFINED_DATE_COMP {
+            tm.tm_mon += st.month as i32;
+        }
+        if st.day != NS_UNDEFINED_DATE_COMP {
+            tm.tm_mday += st.day as i32;
+        }
+        if st.hour != NS_UNDEFINED_DATE_COMP {
+            tm.tm_hour += st.hour as i32;
+        }
+        if st.minute != NS_UNDEFINED_DATE_COMP {
+            tm.tm_min += st.minute as i32;
+        }
+        if st.second != NS_UNDEFINED_DATE_COMP {
+            tm.tm_sec += st.second as i32;
+        }
+    }
+    cf_date_from_tm(&mut tm)
+}
+extern "C" fn nscal_date_by_setting_hms(
+    _this: Id,
+    _cmd: Sel,
+    h: isize,
+    m: isize,
+    s: isize,
+    date: Id,
+    _opts: usize,
+) -> Id {
+    let mut tm = tm_from_cf_date(date);
+    tm.tm_hour = h as i32;
+    tm.tm_min = m as i32;
+    tm.tm_sec = s as i32;
+    cf_date_from_tm(&mut tm)
+}
+extern "C" fn nscal_start_of_day(_this: Id, _cmd: Sel, date: Id) -> Id {
+    let mut tm = tm_from_cf_date(date);
+    tm.tm_hour = 0;
+    tm.tm_min = 0;
+    tm.tm_sec = 0;
+    cf_date_from_tm(&mut tm)
+}
+extern "C" fn nscal_same_day(_this: Id, _cmd: Sel, d1: Id, d2: Id) -> bool {
+    let a = tm_from_cf_date(d1);
+    let b = tm_from_cf_date(d2);
+    a.tm_year == b.tm_year && a.tm_mon == b.tm_mon && a.tm_mday == b.tm_mday
+}
+extern "C" fn nscal_is_today(_this: Id, _cmd: Sel, d: Id) -> bool {
+    let a = tm_from_cf_date(d);
+    let b = tm_from_cf_date(ptr::null_mut());
+    a.tm_year == b.tm_year && a.tm_mon == b.tm_mon && a.tm_mday == b.tm_mday
+}
+extern "C" fn nscal_is_tomorrow(_this: Id, _cmd: Sel, d: Id) -> bool {
+    let a = tm_from_cf_date(d);
+    let mut b = tm_from_cf_date(ptr::null_mut());
+    b.tm_mday += 1;
+    let _ = unsafe { libc::mktime(&raw mut b) };
+    a.tm_year == b.tm_year && a.tm_mon == b.tm_mon && a.tm_mday == b.tm_mday
+}
+extern "C" fn nscal_range_of_unit(
+    _this: Id,
+    _cmd: Sel,
+    smaller: usize,
+    larger: usize,
+    date: Id,
+) -> NSRange {
+    let tm = tm_from_cf_date(date);
+    if smaller == 16 && larger == 8 {
+        // Day in Month
+        NSRange {
+            location: 1,
+            length: days_in_month(tm.tm_year + 1900, tm.tm_mon + 1) as usize,
+        }
+    } else if smaller == 8 && larger == 4 {
+        NSRange {
+            location: 1,
+            length: 12,
+        }
+    } else {
+        NSRange {
+            location: 1,
+            length: 7,
+        }
+    }
+}
+extern "C" fn nscal_component_from_date(_this: Id, _cmd: Sel, unit: usize, date: Id) -> isize {
+    let tm = tm_from_cf_date(date);
+    match unit {
+        4 => (tm.tm_year + 1900) as isize,
+        8 => (tm.tm_mon + 1) as isize,
+        16 => tm.tm_mday as isize,
+        32 => tm.tm_hour as isize,
+        64 => tm.tm_min as isize,
+        128 => tm.tm_sec as isize,
+        512 => (tm.tm_wday + 1) as isize,
+        _ => 0,
+    }
+}
+unsafe extern "C" fn nscal_get_era_ymd(
+    _this: Id,
+    _cmd: Sel,
+    era: *mut isize,
+    year: *mut isize,
+    month: *mut isize,
+    day: *mut isize,
+    date: Id,
+) {
+    let tm = tm_from_cf_date(date);
+    unsafe {
+        if !era.is_null() {
+            *era = 1;
+        }
+        if !year.is_null() {
+            *year = (tm.tm_year + 1900) as isize;
+        }
+        if !month.is_null() {
+            *month = (tm.tm_mon + 1) as isize;
+        }
+        if !day.is_null() {
+            *day = tm.tm_mday as isize;
+        }
+    }
+}
+
+extern "C" fn nscal_date_with_era(
+    _this: Id,
+    _cmd: Sel,
+    _era: isize,
+    year: isize,
+    month: isize,
+    day: isize,
+    hour: isize,
+    minute: isize,
+    second: isize,
+    _nanos: isize,
+) -> Id {
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    tm.tm_year = year as i32 - 1900;
+    tm.tm_mon = month as i32 - 1;
+    tm.tm_mday = day as i32;
+    tm.tm_hour = hour as i32;
+    tm.tm_min = minute as i32;
+    tm.tm_sec = second as i32;
+    cf_date_from_tm(&mut tm)
+}
+
+extern "C" fn nscal_next_date_after(
+    _this: Id,
+    _cmd: Sel,
+    after: Id,
+    comps: Id,
+    _opts: usize,
+) -> Id {
+    let mut tm = tm_from_cf_date(after);
+    if let Some(st) = date_components_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(comps as usize)).cloned())
+    {
+        if st.hour != NS_UNDEFINED_DATE_COMP {
+            tm.tm_hour = st.hour as i32;
+        }
+        if st.minute != NS_UNDEFINED_DATE_COMP {
+            tm.tm_min = st.minute as i32;
+        }
+        if st.second != NS_UNDEFINED_DATE_COMP {
+            tm.tm_sec = st.second as i32;
+        }
+    }
+    let after_ts = cf_date_get_absolute_time(after.cast());
+    let mut candidate = cf_date_from_tm(&mut tm);
+    if cf_date_get_absolute_time(candidate.cast()) <= after_ts {
+        tm.tm_mday += 1;
+        candidate = cf_date_from_tm(&mut tm);
+    }
+    candidate
+}
+
+extern "C" fn nscal_short_weekdays(_this: Id, _cmd: Sel) -> Id {
+    make_cf_str_array(&["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"])
+}
+extern "C" fn nscal_very_short_weekdays(_this: Id, _cmd: Sel) -> Id {
+    make_cf_str_array(&["S", "M", "T", "W", "T", "F", "S"])
+}
+extern "C" fn nscal_weekdays(_this: Id, _cmd: Sel) -> Id {
+    make_cf_str_array(&[
+        "Sunday",
+        "Monday",
+        "Tuesday",
+        "Wednesday",
+        "Thursday",
+        "Friday",
+        "Saturday",
+    ])
+}
+extern "C" fn nscal_short_months(_this: Id, _cmd: Sel) -> Id {
+    make_cf_str_array(&[
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ])
+}
+extern "C" fn nscal_months(_this: Id, _cmd: Sel) -> Id {
+    make_cf_str_array(&[
+        "January",
+        "February",
+        "March",
+        "April",
+        "May",
+        "June",
+        "July",
+        "August",
+        "September",
+        "October",
+        "November",
+        "December",
+    ])
+}
+
+extern "C" fn nscfstring_appending_format(this: Id, _cmd: Sel, fmt: Id) -> Id {
+    let a = cfstring_to_rust(this.cast()).unwrap_or_default();
+    let b = cfstring_to_rust(fmt.cast()).unwrap_or_default();
+    cfstring_from_str(&format!("{a}{b}")).cast_mut().cast()
+}
+
+extern "C" fn nscfdictionary_all_values(this: Id, cmd: Sel) -> Id {
+    nscfdictionary_object_enumerator(this, cmd)
 }
 
 pub(crate) extern "C" fn nserror_with_domain(
@@ -762,7 +1352,7 @@ extern "C" fn ns_user_defaults_object_for_key(_this: Id, _cmd: Sel, key: Id) -> 
         let number = unsafe {
             unloved_corefoundation::cf_number_create(ptr::null(), 4, (&raw const value).cast())
         };
-        let values = [number as *const c_void];
+        let values = [number];
         let array = unsafe {
             unloved_corefoundation::cf_array_create(ptr::null(), values.as_ptr(), 1, ptr::null())
         };
@@ -775,6 +1365,7 @@ extern "C" fn ns_user_defaults_object_for_key(_this: Id, _cmd: Sel, key: Id) -> 
         .lock()
         .ok()
         .and_then(|m| m.get(&k).copied())
+        .or_else(|| argument_domain_defaults().get(&k).copied())
         .or_else(|| {
             registered_defaults()
                 .lock()
@@ -907,6 +1498,38 @@ extern "C" fn ns_user_defaults_persistent_domain(this: Id, cmd: Sel, _name: Id) 
     ns_user_defaults_dictionary_rep(this, cmd)
 }
 
+fn argument_domain_defaults() -> &'static HashMap<String, usize> {
+    static MAP: OnceLock<HashMap<String, usize>> = OnceLock::new();
+    MAP.get_or_init(|| {
+        let mut m = HashMap::new();
+        let args: Vec<String> = std::env::args().collect();
+        let mut i = 1;
+        while i + 1 < args.len() {
+            if let Some(key) = args[i].strip_prefix('-') {
+                if !key.is_empty() && !key.starts_with('-') {
+                    let val = &args[i + 1];
+                    let cf: usize = match val.as_str() {
+                        "YES" | "yes" | "TRUE" | "true" => {
+                            unloved_corefoundation::bool_singleton(true) as usize
+                        }
+                        "NO" | "no" | "FALSE" | "false" => {
+                            unloved_corefoundation::bool_singleton(false) as usize
+                        }
+                        _ => cfstring_from_str(val) as usize,
+                    };
+                    if cf != 0 {
+                        m.insert(key.to_string(), cf);
+                    }
+                    i += 2;
+                    continue;
+                }
+            }
+            i += 1;
+        }
+        m
+    })
+}
+
 extern "C" fn ns_user_defaults_bool_for_key(this: Id, cmd: Sel, key: Id) -> bool {
     let obj = ns_user_defaults_object_for_key(this, cmd, key);
     if obj.is_null() {
@@ -915,6 +1538,9 @@ extern "C" fn ns_user_defaults_bool_for_key(this: Id, cmd: Sel, key: Id) -> bool
     match unsafe { cf_payload_ref(obj.cast()) } {
         Some(CfPayload::Boolean(b)) => *b,
         Some(CfPayload::NumberI64(n)) => *n != 0,
+        Some(CfPayload::String(s)) => {
+            matches!(s.trim().to_ascii_lowercase().as_str(), "yes" | "true" | "1")
+        }
         _ => false,
     }
 }
@@ -1597,7 +2223,7 @@ extern "C" fn nsdate_formatter_set_format(this: Id, _cmd: Sel, fmt: Id) {
     }
 }
 
-extern "C" fn nsdate_formatter_string_from_date(this: Id, _cmd: Sel, _date: Id) -> Id {
+extern "C" fn nsdate_formatter_string_from_date(this: Id, _cmd: Sel, date: Id) -> Id {
     let custom_fmt = date_formatters()
         .lock()
         .ok()
@@ -1609,19 +2235,19 @@ extern "C" fn nsdate_formatter_string_from_date(this: Id, _cmd: Sel, _date: Id) 
         .replace("MMMM", "%B")
         .replace("MMM", "%b")
         .replace("MM", "%m")
+        .replace("EEEE", "%A")
+        .replace("EEE", "%a")
         .replace("dd", "%d")
         .replace("HH", "%H")
         .replace("hh", "%I")
         .replace("mm", "%M")
         .replace("ss", "%S")
+        .replace("d", "%-d")
         .replace("a", "%p");
     let c_fmt = std::ffi::CString::new(strftime_fmt).unwrap_or_else(|_| c"%H:%M:%S".to_owned());
-    let mut now: libc::time_t = 0;
-    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    let tm = tm_from_cf_date(date);
     let mut buf = [0u8; 128];
     unsafe {
-        libc::time(&raw mut now);
-        libc::localtime_r(&raw const now, &raw mut tm);
         let n = libc::strftime(
             buf.as_mut_ptr().cast(),
             buf.len(),
@@ -1712,6 +2338,7 @@ pub fn register_extended_foundation_classes() {
         Some("NSObject"),
         obj_sz,
         &[
+            ("init", nsdate_init as *const () as usize),
             (
                 "timeIntervalSinceReferenceDate",
                 nsdate_time_interval_since_ref as *const () as usize,
@@ -1720,8 +2347,141 @@ pub fn register_extended_foundation_classes() {
                 "timeIntervalSince1970",
                 nsdate_time_interval_since_1970 as *const () as usize,
             ),
+            (
+                "timeIntervalSinceDate:",
+                nsdate_interval_since_date as *const () as usize,
+            ),
+            ("compare:", nsdate_compare as *const () as usize),
+            ("earlierDate:", nsdate_earlier as *const () as usize),
+            ("laterDate:", nsdate_later as *const () as usize),
         ],
-        &[("date", nsdate_now as *const () as usize)],
+        &[
+            ("date", nsdate_now as *const () as usize),
+            (
+                "dateWithTimeIntervalSinceReferenceDate:",
+                nsdate_with_interval_ref as *const () as usize,
+            ),
+            (
+                "dateWithTimeIntervalSince1970:",
+                nsdate_with_interval_1970 as *const () as usize,
+            ),
+        ],
+    );
+    register_native_class(
+        "NSDateComponents",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            ("init", dc_init as *const () as usize),
+            ("era", dc_era as *const () as usize),
+            ("setEra:", dc_set_era as *const () as usize),
+            ("year", dc_year as *const () as usize),
+            ("setYear:", dc_set_year as *const () as usize),
+            ("month", dc_month as *const () as usize),
+            ("setMonth:", dc_set_month as *const () as usize),
+            ("day", dc_day as *const () as usize),
+            ("setDay:", dc_set_day as *const () as usize),
+            ("hour", dc_hour as *const () as usize),
+            ("setHour:", dc_set_hour as *const () as usize),
+            ("minute", dc_minute as *const () as usize),
+            ("setMinute:", dc_set_minute as *const () as usize),
+            ("second", dc_second as *const () as usize),
+            ("setSecond:", dc_set_second as *const () as usize),
+            ("weekday", dc_weekday as *const () as usize),
+            ("setWeekday:", dc_set_weekday as *const () as usize),
+            ("weekOfYear", dc_week_of_year as *const () as usize),
+            ("setWeekOfYear:", dc_set_week_of_year as *const () as usize),
+            ("setTimeZone:", ns_noop_void as *const () as usize),
+            ("setCalendar:", ns_noop_void as *const () as usize),
+        ],
+        &[],
+    );
+    register_native_class(
+        "NSCalendar",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            ("calendarIdentifier", nscal_identifier as *const () as usize),
+            ("firstWeekday", nscal_first_weekday as *const () as usize),
+            ("setFirstWeekday:", ns_noop_void as *const () as usize),
+            ("setLocale:", ns_noop_void as *const () as usize),
+            ("setTimeZone:", ns_noop_void as *const () as usize),
+            (
+                "components:fromDate:",
+                nscal_components_from_date as *const () as usize,
+            ),
+            (
+                "dateFromComponents:",
+                nscal_date_from_components as *const () as usize,
+            ),
+            (
+                "dateByAddingUnit:value:toDate:options:",
+                nscal_date_by_adding_unit as *const () as usize,
+            ),
+            (
+                "dateByAddingComponents:toDate:options:",
+                nscal_date_by_adding_comps as *const () as usize,
+            ),
+            (
+                "dateBySettingHour:minute:second:ofDate:options:",
+                nscal_date_by_setting_hms as *const () as usize,
+            ),
+            (
+                "getEra:year:month:day:fromDate:",
+                nscal_get_era_ymd as *const () as usize,
+            ),
+            (
+                "dateWithEra:year:month:day:hour:minute:second:nanosecond:",
+                nscal_date_with_era as *const () as usize,
+            ),
+            (
+                "nextDateAfterDate:matchingComponents:options:",
+                nscal_next_date_after as *const () as usize,
+            ),
+            (
+                "startOfDayForDate:",
+                nscal_start_of_day as *const () as usize,
+            ),
+            (
+                "isDate:inSameDayAsDate:",
+                nscal_same_day as *const () as usize,
+            ),
+            ("isDateInToday:", nscal_is_today as *const () as usize),
+            ("isDateInTomorrow:", nscal_is_tomorrow as *const () as usize),
+            (
+                "rangeOfUnit:inUnit:forDate:",
+                nscal_range_of_unit as *const () as usize,
+            ),
+            (
+                "component:fromDate:",
+                nscal_component_from_date as *const () as usize,
+            ),
+            (
+                "shortWeekdaySymbols",
+                nscal_short_weekdays as *const () as usize,
+            ),
+            (
+                "veryShortWeekdaySymbols",
+                nscal_very_short_weekdays as *const () as usize,
+            ),
+            ("weekdaySymbols", nscal_weekdays as *const () as usize),
+            (
+                "shortMonthSymbols",
+                nscal_short_months as *const () as usize,
+            ),
+            ("monthSymbols", nscal_months as *const () as usize),
+        ],
+        &[
+            ("currentCalendar", nscal_current as *const () as usize),
+            (
+                "autoupdatingCurrentCalendar",
+                nscal_current as *const () as usize,
+            ),
+            (
+                "calendarWithIdentifier:",
+                nscal_with_id as *const () as usize,
+            ),
+        ],
     );
     register_native_class(
         "NSError",
@@ -2168,6 +2928,23 @@ pub fn register_extended_foundation_classes() {
                 "setTimeZone:",
                 nsdate_formatter_set_locale as *const () as usize,
             ),
+            ("setFormattingContext:", ns_noop_void as *const () as usize),
+            ("setCalendar:", ns_noop_void as *const () as usize),
+            ("calendar", nscal_current as *const () as usize),
+            (
+                "shortWeekdaySymbols",
+                nscal_short_weekdays as *const () as usize,
+            ),
+            (
+                "veryShortWeekdaySymbols",
+                nscal_very_short_weekdays as *const () as usize,
+            ),
+            (
+                "shortMonthSymbols",
+                nscal_short_months as *const () as usize,
+            ),
+            ("monthSymbols", nscal_months as *const () as usize),
+            ("standaloneMonthSymbols", nscal_months as *const () as usize),
         ],
         &[(
             "dateFormatFromTemplate:options:locale:",
@@ -2215,10 +2992,16 @@ pub fn register_extended_foundation_classes() {
         "__NSCFString",
         Some("NSString"),
         64,
-        &[(
-            "rangeOfString:",
-            nscfstring_range_of_string as *const () as usize,
-        )],
+        &[
+            (
+                "rangeOfString:",
+                nscfstring_range_of_string as *const () as usize,
+            ),
+            (
+                "stringByAppendingFormat:",
+                nscfstring_appending_format as *const () as usize,
+            ),
+        ],
         &[],
     );
     register_native_class(
@@ -2235,10 +3018,13 @@ pub fn register_extended_foundation_classes() {
         "__NSCFDictionary",
         Some("NSMutableDictionary"),
         64,
-        &[(
-            "objectEnumerator",
-            nscfdictionary_object_enumerator as *const () as usize,
-        )],
+        &[
+            (
+                "objectEnumerator",
+                nscfdictionary_object_enumerator as *const () as usize,
+            ),
+            ("allValues", nscfdictionary_all_values as *const () as usize),
+        ],
         &[],
     );
     register_native_class(
@@ -2439,11 +3225,27 @@ pub fn register_extended_foundation_classes() {
         }
         timer_obj
     }
+    extern "C" fn ns_timer_init_with_fire(
+        this: Id,
+        _cmd: Sel,
+        _fire_date: Id,
+        _interval: f64,
+        _target: Id,
+        _sel: Sel,
+        _user_info: Id,
+        _repeats: bool,
+    ) -> Id {
+        this
+    }
     register_native_class(
         "NSTimer",
         Some("NSObject"),
         obj_sz,
         &[
+            (
+                "initWithFireDate:interval:target:selector:userInfo:repeats:",
+                ns_timer_init_with_fire as *const () as usize,
+            ),
             ("invalidate", ns_timer_invalidate as *const () as usize),
             ("isValid", ns_timer_is_valid as *const () as usize),
             ("userInfo", ns_timer_user_info as *const () as usize),

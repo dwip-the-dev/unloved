@@ -1593,6 +1593,9 @@ pub extern "C" fn unloved_objc_resolve_imp(receiver: Id, sel: Sel) -> usize {
     if cls_name == "<unknown>" && sel_name == "copy" {
         return nsobject_copy as *const () as usize;
     }
+    if cls == 0 && sel_name == "isVisible" {
+        return 0;
+    }
     if cls_name == "<unknown>" {
         tracing::warn!(
             "Unrecognized Objective-C selector [{cls_name} {sel_name}] (self={receiver:?}, cls={cls:#x})"

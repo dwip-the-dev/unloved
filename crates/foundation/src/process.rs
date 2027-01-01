@@ -34,7 +34,7 @@ pub(crate) extern "C" fn nsprocessinfo_arguments(_this: Id, _cmd: Sel) -> Id {
 }
 
 #[repr(C)]
-struct NSOperatingSystemVersion {
+pub(crate) struct NSOperatingSystemVersion {
     major: isize,
     minor: isize,
     patch: isize,

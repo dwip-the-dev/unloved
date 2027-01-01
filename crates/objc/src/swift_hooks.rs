@@ -231,6 +231,64 @@ pub extern "C" fn method_get_implementation(m: Method) -> Imp {
     m as usize
 }
 
+pub extern "C" fn method_exchange_implementations(_m1: Method, _m2: Method) {
+    // Lightweight fallback: our HLE method descriptors are immutable IMP pointers.
+}
+
+/// # Safety
+/// `self_obj` must be valid for reads at `offset`.
+pub unsafe extern "C" fn objc_get_property(
+    self_obj: Id,
+    _cmd: Sel,
+    offset: isize,
+    atomic: bool,
+) -> Id {
+    if self_obj.is_null() {
+        return ptr::null_mut();
+    }
+    let _guard = if atomic {
+        Some(atomic_prop_lock().lock())
+    } else {
+        None
+    };
+    let slot = unsafe { self_obj.cast::<u8>().offset(offset).cast::<Id>() };
+    let val = unsafe { *slot };
+    if val.is_null() {
+        return ptr::null_mut();
+    }
+    objc_retain(val);
+    objc_autorelease(val)
+}
+
+fn atomic_prop_lock() -> &'static Mutex<()> {
+    static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    LOCK.get_or_init(|| Mutex::new(()))
+}
+
+/// # Safety
+/// `self_obj` must be valid for writes at `offset`.
+pub unsafe extern "C" fn objc_set_property_atomic(
+    self_obj: Id,
+    cmd: Sel,
+    new_value: Id,
+    offset: isize,
+) {
+    let _guard = atomic_prop_lock().lock();
+    unsafe { objc_set_property_nonatomic_copy(self_obj, cmd, new_value, offset) };
+}
+
+/// # Safety
+/// `self_obj` must be valid for writes at `offset`.
+pub unsafe extern "C" fn objc_set_property_atomic_copy(
+    self_obj: Id,
+    cmd: Sel,
+    new_value: Id,
+    offset: isize,
+) {
+    let _guard = atomic_prop_lock().lock();
+    unsafe { objc_set_property_nonatomic_copy(self_obj, cmd, new_value, offset) };
+}
+
 /// # Safety
 /// `out_count` must be null or writable.
 pub unsafe extern "C" fn class_copy_ivar_list(
@@ -578,6 +636,9 @@ pub fn resolve_swift_objc_hook_symbol(normalized: &str) -> Option<usize> {
         "objc_retainAutorelease" => objc_retain_autorelease as *const () as usize,
         "objc_retainBlock" => objc_retain_block as *const () as usize,
         "objc_setProperty_nonatomic_copy" => objc_set_property_nonatomic_copy as *const () as usize,
+        "objc_getProperty" => objc_get_property as *const () as usize,
+        "objc_setProperty_atomic" => objc_set_property_atomic as *const () as usize,
+        "objc_setProperty_atomic_copy" => objc_set_property_atomic_copy as *const () as usize,
         "objc_unsafeClaimAutoreleasedReturnValue" => {
             objc_unsafe_claim_autoreleased_return_value as *const () as usize
         }
@@ -596,6 +657,7 @@ pub fn resolve_swift_objc_hook_symbol(normalized: &str) -> Option<usize> {
         "class_respondsToSelector" => class_responds_to_selector as *const () as usize,
         "class_getClassMethod" => class_get_class_method as *const () as usize,
         "method_getImplementation" => method_get_implementation as *const () as usize,
+        "method_exchangeImplementations" => method_exchange_implementations as *const () as usize,
         "class_copyIvarList" => class_copy_ivar_list as *const () as usize,
         "ivar_getOffset" => ivar_get_offset as *const () as usize,
         "objc_readClassPair" => objc_read_class_pair as *const () as usize,

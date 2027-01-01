@@ -280,14 +280,14 @@ fn decode_value_into(
             } else {
                 0
             };
-            let ename = if edesc != 0 {
+            let _ename = if edesc != 0 {
                 descriptor_name(edesc).unwrap_or_default()
             } else {
                 String::new()
             };
-            let vwt = unsafe { *(elem_md.cast::<usize>().sub(1)) };
-            let w0 = unsafe { *(elem_md.cast::<usize>()) };
-            let w1 = unsafe { *(elem_md.cast::<usize>().add(1)) };
+            let _vwt = unsafe { *(elem_md.cast::<usize>().sub(1)) };
+            let _w0 = unsafe { *(elem_md.cast::<usize>()) };
+            let _w1 = unsafe { *(elem_md.cast::<usize>().add(1)) };
 
             let elem_vwt = unsafe { metadata_vwt(elem_md) };
 

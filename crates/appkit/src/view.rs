@@ -657,12 +657,44 @@ pub(crate) extern "C" fn nsview_add_subview_pos(
     nsview_add_subview(this, cmd, subview);
 }
 
+pub(crate) extern "C" fn nsview_init(this: Id, _cmd: Sel) -> Id {
+    let sel = sel_register_name(c"initWithFrame:".as_ptr());
+    let imp = unloved_objc::objc_lookup_imp_quiet(this, sel);
+    if imp != 0 {
+        let zero = CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize {
+                width: 0.0,
+                height: 0.0,
+            },
+        };
+        let f: extern "C" fn(Id, Sel, CGRect) -> Id = unsafe { std::mem::transmute(imp) };
+        return f(this, sel, zero);
+    }
+    nsview_init_with_frame(
+        this,
+        sel,
+        CGRect {
+            origin: CGPoint { x: 0.0, y: 0.0 },
+            size: CGSize {
+                width: 0.0,
+                height: 0.0,
+            },
+        },
+    )
+}
+
+pub(crate) extern "C" fn nsview_convert_rect(_this: Id, _cmd: Sel, r: CGRect, _v: Id) -> CGRect {
+    r
+}
+
 pub(crate) fn register_nsview() {
     register_native_class(
         "NSView",
         Some("NSObject"),
         std::mem::size_of::<ObjcObject>(),
         &[
+            ("init", nsview_init as *const () as usize),
             (
                 "initWithFrame:",
                 nsview_init_with_frame as *const () as usize,
@@ -726,6 +758,24 @@ pub(crate) fn register_nsview() {
                 nsview_add_subview_pos as *const () as usize,
             ),
             ("setToolTip:", nswindow_noop_id as *const () as usize),
+            ("setNeedsLayout:", nswindow_noop_bool as *const () as usize),
+            ("addConstraints:", nswindow_noop_id as *const () as usize),
+            ("addConstraint:", nswindow_noop_id as *const () as usize),
+            ("setSubviews:", nswindow_noop_id as *const () as usize),
+            (
+                "bind:toObject:withKeyPath:options:",
+                nswindow_noop_id as *const () as usize,
+            ),
+            ("unbind:", nswindow_noop_id as *const () as usize),
+            ("setArrowMidX:", nswindow_noop_id as *const () as usize),
+            (
+                "convertRect:fromView:",
+                nsview_convert_rect as *const () as usize,
+            ),
+            (
+                "convertRect:toView:",
+                nsview_convert_rect as *const () as usize,
+            ),
             (
                 "effectiveAppearance",
                 nswindow_content_view as *const () as usize,

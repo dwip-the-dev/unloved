@@ -86,6 +86,24 @@ pub(crate) extern "C" fn nscolor_cgcolor(this: Id, _cmd: Sel) -> *mut std::ffi::
     }
 }
 
+pub(crate) extern "C" fn nscolor_named(cls: Id, _cmd: Sel, name: Id) -> Id {
+    let n = unloved_corefoundation::cfstring_to_rust(name.cast())
+        .unwrap_or_default()
+        .to_ascii_lowercase();
+    if n.contains("bg") || n.contains("background") || n.contains("window") || n.contains("popover")
+    {
+        make_nscolor(cls, 0.97, 0.97, 0.98, 1.0)
+    } else if n.contains("text") || n.contains("label") || n.contains("fg") {
+        make_nscolor(cls, 0.14, 0.15, 0.18, 1.0)
+    } else if n.contains("divider") || n.contains("border") || n.contains("grid") {
+        make_nscolor(cls, 0.85, 0.86, 0.89, 1.0)
+    } else if n.contains("highlight") || n.contains("accent") || n.contains("today") {
+        make_nscolor(cls, 0.0, 0.478, 1.0, 1.0)
+    } else {
+        make_nscolor(cls, 0.92, 0.93, 0.95, 1.0)
+    }
+}
+
 pub(crate) extern "C" fn nscolor_control_accent(cls: Id, _cmd: Sel) -> Id {
     nscolor_rgba(cls, ptr::null(), 0.0, 0.478, 1.0, 1.0)
 }
@@ -112,6 +130,14 @@ fn nscolor_components(this: Id) -> (f64, f64, f64, f64) {
                 .map(|c| (c.r, c.g, c.b, c.a))
         })
         .unwrap_or((0.0, 0.478, 1.0, 1.0))
+}
+
+pub(crate) extern "C" fn nscolor_set_stroke(this: Id, _cmd: Sel) {
+    let (r, g, b, a) = nscolor_components(this);
+    let ctx = current_cg_context();
+    if !ctx.is_null() {
+        unloved_coregraphics::cg_context_set_rgb_stroke_color(ctx, r, g, b, a);
+    }
 }
 
 pub(crate) extern "C" fn nscolor_red_component(this: Id, _cmd: Sel) -> f64 {
@@ -190,6 +216,7 @@ pub(crate) fn register_nscolor() {
         std::mem::size_of::<ObjcObject>(),
         &[
             ("setFill", nscolor_set_fill as *const () as usize),
+            ("setStroke", nscolor_set_stroke as *const () as usize),
             ("set", nscolor_set_fill as *const () as usize),
             ("CGColor", nscolor_cgcolor as *const () as usize),
             (
@@ -266,6 +293,8 @@ pub(crate) fn register_nscolor() {
                 nscolor_control_accent as *const () as usize,
             ),
             ("labelColor", nscolor_black as *const () as usize),
+            ("controlTextColor", nscolor_black as *const () as usize),
+            ("colorNamed:", nscolor_named as *const () as usize),
             ("secondaryLabelColor", nscolor_black as *const () as usize),
             (
                 "disabledControlTextColor",
@@ -320,8 +349,151 @@ pub(crate) extern "C" fn nsbezier_fill_rect(_cls: Id, _cmd: Sel, rect: CGRect) {
     }
 }
 
-pub(crate) extern "C" fn nsbezier_noop_point(_this: Id, _cmd: Sel, _pt: CGPoint) {}
-pub(crate) extern "C" fn nsbezier_noop_f64(_this: Id, _cmd: Sel, _v: f64) {}
+#[derive(Clone, Debug, Default)]
+struct BezierState {
+    rects: Vec<CGRect>,
+    segments: Vec<(CGPoint, CGPoint)>,
+    current: Option<CGPoint>,
+    line_width: f64,
+}
+
+fn bezier_map() -> &'static Mutex<HashMap<usize, BezierState>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, BezierState>>> = OnceLock::new();
+    MAP.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+pub(crate) extern "C" fn nsbezier_move_to(this: Id, _cmd: Sel, pt: CGPoint) {
+    if let Ok(mut m) = bezier_map().lock() {
+        m.entry(this as usize).or_default().current = Some(pt);
+    }
+}
+pub(crate) extern "C" fn nsbezier_line_to(this: Id, _cmd: Sel, pt: CGPoint) {
+    if let Ok(mut m) = bezier_map().lock() {
+        let st = m.entry(this as usize).or_default();
+        if let Some(prev) = st.current {
+            st.segments.push((prev, pt));
+        }
+        st.current = Some(pt);
+    }
+}
+pub(crate) extern "C" fn nsbezier_set_line_width(this: Id, _cmd: Sel, v: f64) {
+    if let Ok(mut m) = bezier_map().lock() {
+        m.entry(this as usize).or_default().line_width = v;
+    }
+}
+pub(crate) extern "C" fn nsbezier_new(cls: Id, _cmd: Sel) -> Id {
+    let obj = objc_alloc_instance(cls.cast());
+    if let Ok(mut m) = bezier_map().lock() {
+        m.insert(
+            obj as usize,
+            BezierState {
+                line_width: 1.0,
+                ..Default::default()
+            },
+        );
+    }
+    obj
+}
+pub(crate) extern "C" fn nsbezier_with_rounded(
+    cls: Id,
+    _cmd: Sel,
+    r: CGRect,
+    _xr: f64,
+    _yr: f64,
+) -> Id {
+    let obj = nsbezier_new(cls, ptr::null());
+    if let Ok(mut m) = bezier_map().lock() {
+        m.entry(obj as usize).or_default().rects.push(r);
+    }
+    obj
+}
+pub(crate) extern "C" fn nsbezier_with_rect(cls: Id, _cmd: Sel, r: CGRect) -> Id {
+    let obj = nsbezier_new(cls, ptr::null());
+    if let Ok(mut m) = bezier_map().lock() {
+        m.entry(obj as usize).or_default().rects.push(r);
+    }
+    obj
+}
+pub(crate) extern "C" fn nsbezier_append_rounded(
+    this: Id,
+    _cmd: Sel,
+    r: CGRect,
+    _xr: f64,
+    _yr: f64,
+) {
+    if let Ok(mut m) = bezier_map().lock() {
+        m.entry(this as usize).or_default().rects.push(r);
+    }
+}
+pub(crate) extern "C" fn nsbezier_append_arc(
+    _this: Id,
+    _cmd: Sel,
+    _p1: CGPoint,
+    _p2: CGPoint,
+    _r: f64,
+) {
+}
+pub(crate) extern "C" fn nsbezier_append_rect(this: Id, _cmd: Sel, r: CGRect) {
+    if let Ok(mut m) = bezier_map().lock() {
+        m.entry(this as usize).or_default().rects.push(r);
+    }
+}
+pub(crate) extern "C" fn nsbezier_fill(this: Id, _cmd: Sel) {
+    let ctx = current_cg_context();
+    if ctx.is_null() {
+        return;
+    }
+    let rects = bezier_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).map(|s| s.rects.clone()))
+        .unwrap_or_default();
+    for r in rects {
+        cg_context_fill_rect(ctx, r);
+    }
+}
+pub(crate) extern "C" fn nsbezier_stroke(this: Id, _cmd: Sel) {
+    let ctx = current_cg_context();
+    if ctx.is_null() {
+        return;
+    }
+    let st = bezier_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.get(&(this as usize)).cloned())
+        .unwrap_or_default();
+    let lw = if st.line_width > 0.0 {
+        st.line_width
+    } else {
+        1.0
+    };
+    unloved_coregraphics::cg_context_set_line_width(ctx, lw);
+    for r in st.rects {
+        unloved_coregraphics::cg_context_stroke_rect(ctx, r);
+    }
+    for (p0, p1) in st.segments {
+        let min_x = p0.x.min(p1.x);
+        let min_y = p0.y.min(p1.y);
+        let w = (p1.x - p0.x).abs().max(lw);
+        let h = (p1.y - p0.y).abs().max(lw);
+        cg_context_fill_rect(
+            ctx,
+            CGRect {
+                origin: CGPoint { x: min_x, y: min_y },
+                size: CGSize {
+                    width: w,
+                    height: h,
+                },
+            },
+        );
+    }
+}
+pub(crate) extern "C" fn nsbezier_stroke_rect(_cls: Id, _cmd: Sel, r: CGRect) {
+    let ctx = current_cg_context();
+    if !ctx.is_null() {
+        unloved_coregraphics::cg_context_stroke_rect(ctx, r);
+    }
+}
 pub(crate) extern "C" fn nsbezier_noop(_this: Id, _cmd: Sel) {}
 
 pub(crate) fn register_nsbezierpath() {
@@ -330,13 +502,49 @@ pub(crate) fn register_nsbezierpath() {
         Some("NSObject"),
         std::mem::size_of::<ObjcObject>(),
         &[
-            ("moveToPoint:", nsbezier_noop_point as *const () as usize),
-            ("lineToPoint:", nsbezier_noop_point as *const () as usize),
-            ("setLineWidth:", nsbezier_noop_f64 as *const () as usize),
-            ("stroke", nsbezier_noop as *const () as usize),
-            ("fill", nsbezier_noop as *const () as usize),
+            ("moveToPoint:", nsbezier_move_to as *const () as usize),
+            ("lineToPoint:", nsbezier_line_to as *const () as usize),
+            (
+                "setLineWidth:",
+                nsbezier_set_line_width as *const () as usize,
+            ),
+            (
+                "appendBezierPathWithRoundedRect:xRadius:yRadius:",
+                nsbezier_append_rounded as *const () as usize,
+            ),
+            (
+                "appendBezierPathWithOvalInRect:",
+                nsbezier_append_rect as *const () as usize,
+            ),
+            (
+                "appendBezierPathWithRect:",
+                nsbezier_append_rect as *const () as usize,
+            ),
+            (
+                "appendBezierPathWithArcFromPoint:toPoint:radius:",
+                nsbezier_append_arc as *const () as usize,
+            ),
+            ("closePath", nsbezier_noop as *const () as usize),
+            ("stroke", nsbezier_stroke as *const () as usize),
+            ("fill", nsbezier_fill as *const () as usize),
         ],
-        &[("fillRect:", nsbezier_fill_rect as *const () as usize)],
+        &[
+            ("bezierPath", nsbezier_new as *const () as usize),
+            (
+                "bezierPathWithRoundedRect:xRadius:yRadius:",
+                nsbezier_with_rounded as *const () as usize,
+            ),
+            (
+                "bezierPathWithOvalInRect:",
+                nsbezier_with_rect as *const () as usize,
+            ),
+            (
+                "bezierPathWithRect:",
+                nsbezier_with_rect as *const () as usize,
+            ),
+            ("fillRect:", nsbezier_fill_rect as *const () as usize),
+            ("strokeRect:", nsbezier_stroke_rect as *const () as usize),
+        ],
     );
 }
 

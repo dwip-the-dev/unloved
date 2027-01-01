@@ -82,7 +82,7 @@ pub(crate) fn wrap_mutex_metadata(inner_md: usize) -> usize {
             } else {
                 7
             };
-            (v.size.max(1).min(4096), safe_a)
+            (v.size.clamp(1, 4096), safe_a)
         });
     let val_off = (4 + align_mask) & !align_mask;
     let total_sz = val_off + sz;
@@ -122,8 +122,10 @@ pub extern "C" fn swift_mutex_metadata_accessor(
     }
 }
 
-fn stdlib_generic_cache() -> &'static Mutex<HashMap<(u8, usize, usize), usize>> {
-    static MAP: OnceLock<Mutex<HashMap<(u8, usize, usize), usize>>> = OnceLock::new();
+type StdlibGenericKey = (u8, usize, usize);
+
+fn stdlib_generic_cache() -> &'static Mutex<HashMap<StdlibGenericKey, usize>> {
+    static MAP: OnceLock<Mutex<HashMap<StdlibGenericKey, usize>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 

@@ -648,7 +648,6 @@ pub(crate) extern "C" fn nsbundle_with_identifier(_cls: Id, _cmd: Sel, identifie
 }
 
 use std::collections::HashMap;
-use std::sync::{Mutex, OnceLock};
 
 pub(crate) fn decode_strings_file(bytes: &[u8]) -> String {
     if bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE {

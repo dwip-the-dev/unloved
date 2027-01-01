@@ -314,6 +314,25 @@ pub(crate) fn current_document_file_path() -> Option<String> {
     path
 }
 
+/// Updates the active document's `change_count` to match real editor edits/saves.
+pub(crate) fn set_active_document_edited(edited: bool) {
+    if let Ok(mut m) = doc_map().lock() {
+        if let Some(st) = m.values_mut().next() {
+            st.change_count = if edited { st.change_count.max(1) } else { 0 };
+        }
+    }
+}
+
+/// Returns whether the active document has unsaved edits (`isDocumentEdited`).
+#[allow(dead_code)]
+pub(crate) fn is_active_document_edited() -> bool {
+    doc_map()
+        .lock()
+        .ok()
+        .and_then(|m| m.values().next().map(|s| s.change_count != 0))
+        .unwrap_or(false)
+}
+
 extern "C" fn text_storage_replace_chars(this: Id, _cmd: Sel, range: NsRange, s: Id) {
     let replacement = cfstring_to_rust_local(s).unwrap_or_default();
     if let Ok(mut m) = text_storage_states().lock() {
@@ -1203,8 +1222,10 @@ fn scroll_ruler_map() -> &'static Mutex<HashMap<usize, usize>> {
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn ruler_state_map() -> &'static Mutex<HashMap<usize, (usize, usize, usize, f64)>> {
-    static MAP: OnceLock<Mutex<HashMap<usize, (usize, usize, usize, f64)>>> = OnceLock::new();
+type RulerState = (usize, usize, usize, f64);
+
+fn ruler_state_map() -> &'static Mutex<HashMap<usize, RulerState>> {
+    static MAP: OnceLock<Mutex<HashMap<usize, RulerState>>> = OnceLock::new();
     MAP.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
@@ -2687,6 +2708,17 @@ extern "C" fn ctrl_set_string_value(this: Id, _cmd: Sel, val: Id) {
     crate::view_renderer::update_props(this as usize, |p| p.string_value = s);
 }
 
+extern "C" fn ctrl_set_integer_value(this: Id, _cmd: Sel, val: isize) {
+    crate::view_renderer::update_props(this as usize, |p| p.string_value = Some(val.to_string()));
+}
+
+extern "C" fn ctrl_integer_value(this: Id, _cmd: Sel) -> isize {
+    crate::view_renderer::get_props(this as usize)
+        .string_value
+        .and_then(|s| s.trim().parse::<isize>().ok())
+        .unwrap_or(0)
+}
+
 extern "C" fn ctrl_string_value(this: Id, _cmd: Sel) -> Id {
     match crate::view_renderer::get_props(this as usize).string_value {
         Some(s) => cfstring_from_str(&s).cast_mut().cast(),
@@ -3711,7 +3743,7 @@ pub fn register_quartzcore_and_extended_appkit() {
         let parent = vc_extra_map()
             .lock()
             .ok()
-            .and_then(|mut m| {
+            .map(|mut m| {
                 let p = m.entry(this as usize).or_default().parent;
                 m.entry(this as usize).or_default().parent = 0;
                 if p != 0 {
@@ -3719,7 +3751,7 @@ pub fn register_quartzcore_and_extended_appkit() {
                         ps.children.retain(|&c| c != this as usize);
                     }
                 }
-                Some(p)
+                p
             })
             .unwrap_or(0);
         let _ = parent;
@@ -4418,6 +4450,15 @@ pub fn register_quartzcore_and_extended_appkit() {
         }
     }
     extern "C" fn nsimage_set_size(_this: Id, _cmd: Sel, _size: unloved_coregraphics::CGSize) {}
+    extern "C" fn nsimage_with_drawing_handler(
+        cls: Id,
+        _cmd: Sel,
+        _size: unloved_coregraphics::CGSize,
+        _flipped: bool,
+        _handler: Id,
+    ) -> Id {
+        unloved_objc::objc_alloc_instance(cls.cast())
+    }
     register_native_class(
         "NSImage",
         Some("NSObject"),
@@ -4435,6 +4476,7 @@ pub fn register_quartzcore_and_extended_appkit() {
             ("size", nsimage_size as *const () as usize),
             ("setSize:", nsimage_set_size as *const () as usize),
             ("setTemplate:", ns_noop_bool_arg as *const () as usize),
+            ("setAlternateImage:", objc_noop_void as *const () as usize),
             ("isTemplate", objc_noop_id as *const () as usize),
             (
                 "imageWithSymbolConfiguration:",
@@ -4447,6 +4489,10 @@ pub fn register_quartzcore_and_extended_appkit() {
             (
                 "imageWithSystemSymbolName:accessibilityDescription:",
                 nsimage_alloc_ret as *const () as usize,
+            ),
+            (
+                "imageWithSize:flipped:drawingHandler:",
+                nsimage_with_drawing_handler as *const () as usize,
             ),
         ],
     );
@@ -4470,6 +4516,7 @@ pub fn register_quartzcore_and_extended_appkit() {
             ("setBordered:", ns_noop_bool_arg as *const () as usize),
             ("setFocusRingType:", objc_noop_void as *const () as usize),
             ("setButtonType:", objc_noop_void as *const () as usize),
+            ("setHighlightsBy:", objc_noop_void as *const () as usize),
             ("setState:", ctrl_set_state as *const () as usize),
             ("state", ctrl_state as *const () as usize),
             ("setTransparent:", ns_noop_bool_arg as *const () as usize),
@@ -4486,12 +4533,37 @@ pub fn register_quartzcore_and_extended_appkit() {
                 "setAccessibilityLabel:",
                 objc_noop_void as *const () as usize,
             ),
+            (
+                "setAccessibilityTitle:",
+                objc_noop_void as *const () as usize,
+            ),
+            ("setAlternateImage:", objc_noop_void as *const () as usize),
+            (
+                "setKeyEquivalentModifierMask:",
+                objc_noop_void as *const () as usize,
+            ),
+            ("sendActionOn:", objc_noop_void as *const () as usize),
+            ("cell", nsbtn_cell as *const () as usize),
         ],
         &[(
             "buttonWithTitle:target:action:",
             button_with_title_target_action as *const () as usize,
         )],
     );
+    extern "C" fn nsbtn_cell(this: Id, _cmd: Sel) -> Id {
+        this
+    }
+    extern "C" fn nsstatusitem_length(this: Id, _cmd: Sel) -> f64 {
+        status_items()
+            .lock()
+            .ok()
+            .and_then(|list| {
+                list.iter()
+                    .find(|s| s.item == this as usize)
+                    .map(|s| s.length)
+            })
+            .unwrap_or(-1.0)
+    }
     extern "C" fn nsstatusitem_set_length(this: Id, _cmd: Sel, length: f64) {
         if let Ok(mut list) = status_items().lock() {
             if let Some(entry) = list.iter_mut().find(|s| s.item == this as usize) {
@@ -4511,11 +4583,192 @@ pub fn register_quartzcore_and_extended_appkit() {
                 "setVisible:",
                 nsstatusitem_set_visible as *const () as usize,
             ),
+            ("length", nsstatusitem_length as *const () as usize),
             ("setLength:", nsstatusitem_set_length as *const () as usize),
+            ("setAutosaveName:", objc_noop_void as *const () as usize),
             ("setBehavior:", objc_noop_void as *const () as usize),
             ("popUpStatusItemMenu:", objc_noop_void as *const () as usize),
         ],
         &[],
+    );
+    extern "C" fn nsanimation_run_group(cls: Id, _cmd: Sel, changes: Id, completion: Id) {
+        let ctx = unloved_objc::objc_alloc_instance(cls.cast());
+        if !changes.is_null() {
+            let invoke_ptr = unsafe { *(changes.cast::<usize>().add(2)) };
+            if invoke_ptr != 0 {
+                let f: extern "C" fn(Id, Id) = unsafe { std::mem::transmute(invoke_ptr) };
+                f(changes, ctx);
+            }
+        }
+        if !completion.is_null() {
+            let invoke_ptr = unsafe { *(completion.cast::<usize>().add(2)) };
+            if invoke_ptr != 0 {
+                let f: extern "C" fn(Id) = unsafe { std::mem::transmute(invoke_ptr) };
+                f(completion);
+            }
+        }
+    }
+    extern "C" fn nsanimation_run_group_1(cls: Id, cmd: Sel, changes: Id) {
+        nsanimation_run_group(cls, cmd, changes, ptr::null_mut());
+    }
+    register_native_class(
+        "NSAnimationContext",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            ("setDuration:", objc_noop_f64_arg as *const () as usize),
+            (
+                "setAllowsImplicitAnimation:",
+                ns_noop_bool_arg as *const () as usize,
+            ),
+            ("setTimingFunction:", objc_noop_void as *const () as usize),
+        ],
+        &[
+            (
+                "runAnimationGroup:completionHandler:",
+                nsanimation_run_group as *const () as usize,
+            ),
+            (
+                "runAnimationGroup:",
+                nsanimation_run_group_1 as *const () as usize,
+            ),
+        ],
+    );
+    extern "C" fn nsudc_shared(cls: Id, _cmd: Sel) -> Id {
+        static INST: OnceLock<usize> = OnceLock::new();
+        *INST.get_or_init(|| unloved_objc::objc_alloc_instance(cls.cast()) as usize) as Id
+    }
+    extern "C" fn nsudc_values(_this: Id, _cmd: Sel) -> Id {
+        let cls = unsafe { unloved_objc::objc_get_class(c"NSUserDefaults".as_ptr()) };
+        let sel = unloved_objc::sel_register_name(c"standardUserDefaults".as_ptr());
+        let send: extern "C" fn(Id, Sel) -> Id = unsafe {
+            std::mem::transmute(unloved_objc::msg_send::unloved_objc_msgSend as *const () as usize)
+        };
+        send(cls.cast(), sel)
+    }
+    register_native_class(
+        "NSUserDefaultsController",
+        Some("NSObject"),
+        obj_sz,
+        &[("values", nsudc_values as *const () as usize)],
+        &[(
+            "sharedUserDefaultsController",
+            nsudc_shared as *const () as usize,
+        )],
+    );
+    extern "C" fn ns_empty_array(_cls: Id, _cmd: Sel) -> Id {
+        unsafe { unloved_corefoundation::cf_array_create(ptr::null(), ptr::null(), 0, ptr::null()) }
+            .cast_mut()
+            .cast()
+    }
+    extern "C" fn nsconstraint_with_item(
+        cls: Id,
+        _cmd: Sel,
+        _item: Id,
+        _attr: isize,
+        _rel: isize,
+        _to: Id,
+        _attr2: isize,
+        _mult: f64,
+        _constant: f64,
+    ) -> Id {
+        unloved_objc::objc_alloc_instance(cls.cast())
+    }
+    register_native_class(
+        "NSLayoutConstraint",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            ("setActive:", objc_noop_void as *const () as usize),
+            ("setConstant:", objc_noop_f64_arg as *const () as usize),
+            ("constant", objc_noop_id as *const () as usize),
+            ("animator", nsbtn_cell as *const () as usize),
+        ],
+        &[
+            (
+                "constraintsWithVisualFormat:options:metrics:views:",
+                ns_empty_array as *const () as usize,
+            ),
+            (
+                "constraintWithItem:attribute:relatedBy:toItem:attribute:multiplier:constant:",
+                nsconstraint_with_item as *const () as usize,
+            ),
+            ("activateConstraints:", objc_noop_void as *const () as usize),
+        ],
+    );
+    // Cocoa `NSKeyValueBindingCreation` informal protocol + perform cancellation on NSObject.
+    let nsobject_cls = unsafe { unloved_objc::objc_get_class(c"NSObject".as_ptr()) };
+    if !nsobject_cls.is_null() {
+        let bind_sel =
+            unloved_objc::sel_register_name(c"bind:toObject:withKeyPath:options:".as_ptr());
+        let unbind_sel = unloved_objc::sel_register_name(c"unbind:".as_ptr());
+        unloved_objc::class_add_method(
+            nsobject_cls,
+            bind_sel,
+            objc_noop_void as *const () as usize,
+            ptr::null(),
+        );
+        unloved_objc::class_add_method(
+            nsobject_cls,
+            unbind_sel,
+            objc_noop_void as *const () as usize,
+            ptr::null(),
+        );
+        let meta = unloved_objc::object_get_class(nsobject_cls as Id);
+        if !meta.is_null() {
+            let cancel_sel = unloved_objc::sel_register_name(
+                c"cancelPreviousPerformRequestsWithTarget:selector:object:".as_ptr(),
+            );
+            unloved_objc::class_add_method(
+                meta,
+                cancel_sel,
+                objc_noop_void as *const () as usize,
+                ptr::null(),
+            );
+        }
+    }
+    extern "C" fn ek_auth_status(_cls: Id, _cmd: Sel, _kind: usize) -> isize {
+        2 // EKAuthorizationStatusDenied
+    }
+    extern "C" fn ek_request_access(_this: Id, _cmd: Sel, completion: Id) {
+        if !completion.is_null() {
+            let invoke_ptr = unsafe { *(completion.cast::<usize>().add(2)) };
+            if invoke_ptr != 0 {
+                let f: extern "C" fn(Id, bool, Id) = unsafe { std::mem::transmute(invoke_ptr) };
+                f(completion, false, ptr::null_mut());
+            }
+        }
+    }
+    register_native_class(
+        "EKEventStore",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            (
+                "calendarsForEntityType:",
+                ns_empty_array as *const () as usize,
+            ),
+            (
+                "eventsMatchingPredicate:",
+                ns_empty_array as *const () as usize,
+            ),
+            (
+                "predicateForEventsWithStartDate:endDate:calendars:",
+                objc_noop_id as *const () as usize,
+            ),
+            (
+                "requestFullAccessToEventsWithCompletion:",
+                ek_request_access as *const () as usize,
+            ),
+            (
+                "requestAccessToEntityType:completion:",
+                ek_request_access as *const () as usize,
+            ),
+        ],
+        &[(
+            "authorizationStatusForEntityType:",
+            ek_auth_status as *const () as usize,
+        )],
     );
     register_native_class(
         "NSStatusBar",
@@ -4648,6 +4901,33 @@ pub fn register_quartzcore_and_extended_appkit() {
                     ctrl_add_subview_pos as *const () as usize,
                 ),
                 ("setToolTip:", objc_noop_void as *const () as usize),
+                ("setNeedsLayout:", ns_noop_bool_arg as *const () as usize),
+                ("addConstraints:", objc_noop_void as *const () as usize),
+                (
+                    "bind:toObject:withKeyPath:options:",
+                    objc_noop_void as *const () as usize,
+                ),
+                ("unbind:", objc_noop_void as *const () as usize),
+                ("setDoubleAction:", objc_noop_void as *const () as usize),
+                ("menu", objc_noop_id as *const () as usize),
+                ("setHeaderView:", objc_noop_void as *const () as usize),
+                ("setIntercellSpacing:", objc_noop_void as *const () as usize),
+                (
+                    "setFloatsGroupRows:",
+                    ns_noop_bool_arg as *const () as usize,
+                ),
+                (
+                    "setRefusesFirstResponder:",
+                    ns_noop_bool_arg as *const () as usize,
+                ),
+                ("setVerticalScroller:", objc_noop_void as *const () as usize),
+                ("setBorderWidth:", objc_noop_f64_arg as *const () as usize),
+                ("setCornerRadius:", objc_noop_f64_arg as *const () as usize),
+                ("setFillColor:", objc_noop_void as *const () as usize),
+                ("animator", nsbtn_cell as *const () as usize),
+                ("reloadData", objc_noop_void as *const () as usize),
+                ("scrollRowToVisible:", objc_noop_void as *const () as usize),
+                ("enclosingScrollView", objc_noop_id as *const () as usize),
                 ("effectiveAppearance", objc_noop_id as *const () as usize),
                 ("setAlignment:", ctrl_set_alignment as *const () as usize),
                 ("setDistribution:", objc_noop_void as *const () as usize),
@@ -4746,6 +5026,7 @@ pub fn register_quartzcore_and_extended_appkit() {
                     "setSegmentDistribution:",
                     objc_noop_void as *const () as usize,
                 ),
+                ("setLineBreakMode:", objc_noop_void as *const () as usize),
                 (
                     "selectSegmentWithTag:",
                     seg_select_with_tag as *const () as usize,
@@ -4881,15 +5162,62 @@ pub fn register_quartzcore_and_extended_appkit() {
         );
     }
 
-    for cls in [
+    extern "C" fn nsalert_set_message_text(_this: Id, _cmd: Sel, msg: Id) {
+        if let Some(s) = cfstring_to_rust_local(msg) {
+            tracing::info!("NSAlert message: {s}");
+        }
+    }
+    extern "C" fn nsalert_set_informative_text(_this: Id, _cmd: Sel, msg: Id) {
+        if let Some(s) = cfstring_to_rust_local(msg) {
+            tracing::info!("NSAlert info: {s}");
+        }
+    }
+    extern "C" fn nsalert_add_button(_this: Id, _cmd: Sel, title: Id) -> Id {
+        if let Some(s) = cfstring_to_rust_local(title) {
+            tracing::info!("NSAlert button: {s}");
+        }
+        objc_noop_id(ptr::null_mut(), ptr::null())
+    }
+    extern "C" fn nsalert_run_modal(_this: Id, _cmd: Sel) -> isize {
+        // Default to second button (e.g. "Do Not Move" on Move-to-Applications prompts)
+        // so standalone Linux launches stay running instead of attempting self-relocation.
+        1001
+    }
+
+    register_native_class(
         "NSAlert",
+        Some("NSObject"),
+        obj_sz,
+        &[
+            ("description", objc_noop_id as *const () as usize),
+            (
+                "setMessageText:",
+                nsalert_set_message_text as *const () as usize,
+            ),
+            (
+                "setInformativeText:",
+                nsalert_set_informative_text as *const () as usize,
+            ),
+            ("setIcon:", objc_noop_void as *const () as usize),
+            ("setShowsHelp:", ns_noop_bool_arg as *const () as usize),
+            ("setDelegate:", objc_noop_void as *const () as usize),
+            ("setAlertStyle:", objc_noop_void as *const () as usize),
+            (
+                "addButtonWithTitle:",
+                nsalert_add_button as *const () as usize,
+            ),
+            ("runModal", nsalert_run_modal as *const () as usize),
+        ],
+        &[],
+    );
+
+    for cls in [
         "NSBackgroundActivityScheduler",
         "NSBitmapImageRep",
         "NSClickGestureRecognizer",
         "NSColorPanel",
         "NSGradient",
         "NSImageSymbolConfiguration",
-        "NSLayoutConstraint",
         "NSMutableParagraphStyle",
         "NSShadow",
         "NSTableColumn",
@@ -5200,6 +5528,11 @@ pub fn register_quartzcore_and_extended_appkit() {
                     ctrl_set_string_value as *const () as usize,
                 ),
                 ("stringValue", ctrl_string_value as *const () as usize),
+                (
+                    "setIntegerValue:",
+                    ctrl_set_integer_value as *const () as usize,
+                ),
+                ("integerValue", ctrl_integer_value as *const () as usize),
                 ("setTextColor:", ctrl_set_text_color as *const () as usize),
                 ("setAlignment:", ctrl_set_alignment as *const () as usize),
                 ("setFont:", ctrl_set_font as *const () as usize),
@@ -5215,6 +5548,7 @@ pub fn register_quartzcore_and_extended_appkit() {
                     "setSegmentDistribution:",
                     objc_noop_void as *const () as usize,
                 ),
+                ("setLineBreakMode:", objc_noop_void as *const () as usize),
                 (
                     "selectSegmentWithTag:",
                     seg_select_with_tag as *const () as usize,
@@ -5257,6 +5591,33 @@ pub fn register_quartzcore_and_extended_appkit() {
                 ("setAlphaValue:", objc_noop_f64_arg as *const () as usize),
                 ("setFrame:", ctrl_set_frame as *const () as usize),
                 ("setToolTip:", objc_noop_void as *const () as usize),
+                ("setNeedsLayout:", ns_noop_bool_arg as *const () as usize),
+                ("addConstraints:", objc_noop_void as *const () as usize),
+                (
+                    "bind:toObject:withKeyPath:options:",
+                    objc_noop_void as *const () as usize,
+                ),
+                ("unbind:", objc_noop_void as *const () as usize),
+                ("setDoubleAction:", objc_noop_void as *const () as usize),
+                ("menu", objc_noop_id as *const () as usize),
+                ("setHeaderView:", objc_noop_void as *const () as usize),
+                ("setIntercellSpacing:", objc_noop_void as *const () as usize),
+                (
+                    "setFloatsGroupRows:",
+                    ns_noop_bool_arg as *const () as usize,
+                ),
+                (
+                    "setRefusesFirstResponder:",
+                    ns_noop_bool_arg as *const () as usize,
+                ),
+                ("setVerticalScroller:", objc_noop_void as *const () as usize),
+                ("setBorderWidth:", objc_noop_f64_arg as *const () as usize),
+                ("setCornerRadius:", objc_noop_f64_arg as *const () as usize),
+                ("setFillColor:", objc_noop_void as *const () as usize),
+                ("animator", nsbtn_cell as *const () as usize),
+                ("reloadData", objc_noop_void as *const () as usize),
+                ("scrollRowToVisible:", objc_noop_void as *const () as usize),
+                ("enclosingScrollView", objc_noop_id as *const () as usize),
                 ("effectiveAppearance", objc_noop_id as *const () as usize),
                 ("setString:", ctrl_set_string_value as *const () as usize),
                 ("setImage:", objc_noop_void as *const () as usize),

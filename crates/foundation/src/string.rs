@@ -151,16 +151,169 @@ pub(crate) extern "C" fn nsstring_data_using_encoding_lossy(
     nsstring_data_using_encoding(this, cmd, encoding)
 }
 
-pub(crate) extern "C" fn nsstring_string_with_format(_cls: Id, _cmd: Sel, fmt: Id) -> Id {
+fn format_nsstring_args(fmt: &str, args: &[usize]) -> String {
+    let mut out = String::with_capacity(fmt.len() + 16);
+    let bytes = fmt.as_bytes();
+    let mut i = 0usize;
+    let mut arg_idx = 0usize;
+    while i < bytes.len() {
+        if bytes[i] != b'%' {
+            let ch = fmt[i..].chars().next().unwrap_or(' ');
+            out.push(ch);
+            i += ch.len_utf8();
+            continue;
+        }
+        i += 1;
+        if i >= bytes.len() {
+            break;
+        }
+        if bytes[i] == b'%' {
+            out.push('%');
+            i += 1;
+            continue;
+        }
+        let mut zero_pad = false;
+        if bytes[i] == b'0' {
+            zero_pad = true;
+            i += 1;
+        }
+        let mut width: usize = 0;
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            width = width * 10 + (bytes[i] - b'0') as usize;
+            i += 1;
+        }
+        // Skip optional length modifiers (`l`, `ll`, `z`, `h`, `q`).
+        while i < bytes.len() && matches!(bytes[i], b'l' | b'z' | b'h' | b'q') {
+            i += 1;
+        }
+        if i >= bytes.len() {
+            break;
+        }
+        let spec = bytes[i];
+        i += 1;
+        let val = args.get(arg_idx).copied().unwrap_or(0);
+        arg_idx += 1;
+        match spec {
+            b'@' => {
+                if val != 0 {
+                    if let Some(s) = cfstring_to_rust(val as *const c_void) {
+                        out.push_str(&s);
+                    } else {
+                        let desc_sel = sel_register_name(c"description".as_ptr());
+                        let imp = unloved_objc::objc_lookup_imp_quiet(val as Id, desc_sel);
+                        if imp != 0 {
+                            let f: extern "C" fn(Id, Sel) -> Id =
+                                unsafe { std::mem::transmute(imp) };
+                            let d = f(val as Id, desc_sel);
+                            if !d.is_null() {
+                                if let Some(s) = cfstring_to_rust(d.cast()) {
+                                    out.push_str(&s);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            b'd' | b'i' => {
+                let s = (val as isize).to_string();
+                if width > s.len() {
+                    let pad = if zero_pad { '0' } else { ' ' };
+                    for _ in 0..(width - s.len()) {
+                        out.push(pad);
+                    }
+                }
+                out.push_str(&s);
+            }
+            b'u' | b'x' | b'X' => {
+                let s = match spec {
+                    b'x' => format!("{val:x}"),
+                    b'X' => format!("{val:X}"),
+                    _ => format!("{val}"),
+                };
+                if width > s.len() {
+                    let pad = if zero_pad { '0' } else { ' ' };
+                    for _ in 0..(width - s.len()) {
+                        out.push(pad);
+                    }
+                }
+                out.push_str(&s);
+            }
+            b's' => {
+                if val != 0 {
+                    let s = unsafe { CStr::from_ptr(val as *const c_char) }.to_string_lossy();
+                    out.push_str(&s);
+                }
+            }
+            b'c' | b'C' => {
+                if let Some(ch) = char::from_u32(val as u32) {
+                    out.push(ch);
+                }
+            }
+            _ => {
+                out.push('%');
+                out.push(spec as char);
+            }
+        }
+    }
+    out
+}
+
+pub(crate) extern "C" fn nsstring_string_with_format(
+    _cls: Id,
+    _cmd: Sel,
+    fmt: Id,
+    a0: usize,
+    a1: usize,
+    a2: usize,
+) -> Id {
     if fmt.is_null() {
         return cfstring_from_str("").cast_mut().cast();
     }
-    cf_retain(fmt.cast()).cast_mut().cast()
+    let Some(f) = cfstring_to_rust(fmt.cast()) else {
+        return cf_retain(fmt.cast()).cast_mut().cast();
+    };
+    let formatted = format_nsstring_args(&f, &[a0, a1, a2]);
+    cfstring_from_str(&formatted).cast_mut().cast()
 }
 
 pub(crate) extern "C" fn nsstring_trim_chars_in_set(this: Id, _cmd: Sel, _charset: Id) -> Id {
     let s = cfstring_to_rust(this.cast()).unwrap_or_default();
     cfstring_from_str(s.trim()).cast_mut().cast()
+}
+
+extern "C" fn nsstring_has_prefix(this: Id, _cmd: Sel, prefix: Id) -> bool {
+    let Some(s) = cfstring_to_rust(this.cast()) else {
+        return false;
+    };
+    let Some(p) = cfstring_to_rust(prefix.cast()) else {
+        return false;
+    };
+    s.starts_with(&p)
+}
+
+extern "C" fn nsstring_has_suffix(this: Id, _cmd: Sel, suffix: Id) -> bool {
+    let Some(s) = cfstring_to_rust(this.cast()) else {
+        return false;
+    };
+    let Some(p) = cfstring_to_rust(suffix.cast()) else {
+        return false;
+    };
+    s.ends_with(&p)
+}
+
+extern "C" fn nsstring_appending_format(
+    this: Id,
+    _cmd: Sel,
+    fmt: Id,
+    a0: usize,
+    a1: usize,
+    a2: usize,
+) -> Id {
+    let a = cfstring_to_rust(this.cast()).unwrap_or_default();
+    let b = cfstring_to_rust(fmt.cast())
+        .map(|f| format_nsstring_args(&f, &[a0, a1, a2]))
+        .unwrap_or_default();
+    cfstring_from_str(&format!("{a}{b}")).cast_mut().cast()
 }
 
 pub(crate) fn register_nsstring() {
@@ -187,9 +340,15 @@ pub(crate) fn register_nsstring() {
             "isEqual:",
             nsstring_is_equal_to_string as *const () as usize,
         ),
+        ("hasPrefix:", nsstring_has_prefix as *const () as usize),
+        ("hasSuffix:", nsstring_has_suffix as *const () as usize),
         (
             "stringByAppendingString:",
             nsstring_string_by_appending_string as *const () as usize,
+        ),
+        (
+            "stringByAppendingFormat:",
+            nsstring_appending_format as *const () as usize,
         ),
         (
             "stringByTrimmingCharactersInSet:",

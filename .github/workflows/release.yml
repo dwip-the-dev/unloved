@@ -1,0 +1,43 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+
+permissions:
+  contents: write
+
+jobs:
+  build-linux-x86_64:
+    name: Build & Publish Linux x86_64 Binary
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build release binary
+        run: cargo build --release -p unloved-cli
+
+      - name: Package asset & SHA-256
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          ASSET="unloved-${TAG}-linux-x86_64"
+          cp target/release/unloved "${ASSET}"
+          sha256sum "${ASSET}" > "${ASSET}.sha256"
+          ls -lh "${ASSET}" "${ASSET}.sha256"
+          echo "ASSET=${ASSET}" >> "${GITHUB_ENV}"
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          if gh release view "${TAG}" >/dev/null 2>&1; then
+            gh release upload "${TAG}" "${ASSET}" "${ASSET}.sha256" --clobber
+          else
+            gh release create "${TAG}" "${ASSET}" "${ASSET}.sha256" \
+              --title "Unloved ${TAG}" \
+              --generate-notes
+          fi

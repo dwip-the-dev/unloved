@@ -1148,6 +1148,11 @@ pub(crate) fn register_nsapplication() {
                 "effectiveAppearance",
                 nsapp_effective_appearance as *const () as usize,
             ),
+            ("setAppearance:", nswindow_noop as *const () as usize),
+            (
+                "unhideWithoutActivation",
+                nswindow_noop as *const () as usize,
+            ),
             ("mainWindow", nsapp_main_or_key_window as *const () as usize),
             ("keyWindow", nsapp_main_or_key_window as *const () as usize),
             ("windows", nsapp_windows as *const () as usize),

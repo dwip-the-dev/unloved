@@ -1,0 +1,59 @@
+name: Security & Hygiene
+
+on:
+  schedule:
+    # Run weekly on Mondays at 02:00 UTC.
+    - cron: "0 2 * * 1"
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/**"
+  pull_request:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/**"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit:
+    name: Rust Dependency Audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: rustsec/audit-check@v2
+        with:
+          token: ${{ secrets.GITHUB_TOKEN }}
+        continue-on-error: true
+
+  secrets-and-workflows:
+    name: Secret Scan & Workflow Lint
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Check for accidentally committed GitHub tokens
+        run: |
+          if git grep -nE '(ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,})'; then
+            echo "::error::Potential GitHub token found in tracked files!"
+            exit 1
+          fi
+          echo "No tokens detected."
+      - name: Validate workflow YAML files
+        run: |
+          python3 - <<'PY'
+          import pathlib, sys
+          try:
+              import yaml
+          except ImportError:
+              print("PyYAML not installed, skipping deep parse")
+              sys.exit(0)
+          for p in sorted(pathlib.Path(".github").rglob("*.yml")):
+              yaml.safe_load(p.read_text(encoding="utf-8"))
+              print("YAML OK:", p)
+          PY

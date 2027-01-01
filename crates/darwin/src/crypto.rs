@@ -216,6 +216,162 @@ pub fn sha256_bytes(bytes: &[u8]) -> [u8; CC_SHA256_DIGEST_LENGTH] {
     out
 }
 
+pub const CC_SHA1_DIGEST_LENGTH: usize = 20;
+pub const CC_SHA1_BLOCK_BYTES: usize = 64;
+
+/// Darwin `CC_SHA1_CTX` ABI layout (96 bytes: `h0..h4`, `Nl`, `Nh`, `data[16]`, `num`).
+#[repr(C)]
+pub struct DarwinSha1Ctx {
+    pub h: [u32; 5],
+    pub nl: u32,
+    pub nh: u32,
+    pub data: [u32; 16],
+    pub num: u32,
+}
+
+fn sha1_compress(state: &mut [u32; 5], block: &[u8; 64]) {
+    let mut w = [0u32; 80];
+    for i in 0..16 {
+        w[i] = u32::from_be_bytes([
+            block[i * 4],
+            block[i * 4 + 1],
+            block[i * 4 + 2],
+            block[i * 4 + 3],
+        ]);
+    }
+    for i in 16..80 {
+        w[i] = (w[i - 3] ^ w[i - 8] ^ w[i - 14] ^ w[i - 16]).rotate_left(1);
+    }
+    let [mut a, mut b, mut c, mut d, mut e] = *state;
+    for (i, &wi) in w.iter().enumerate() {
+        let (f, k) = match i {
+            0..=19 => ((b & c) | ((!b) & d), 0x5A82_7999u32),
+            20..=39 => (b ^ c ^ d, 0x6ED9_EBA1u32),
+            40..=59 => ((b & c) | (b & d) | (c & d), 0x8F1B_BCDCu32),
+            _ => (b ^ c ^ d, 0xCA62_C1D6u32),
+        };
+        let temp = a
+            .rotate_left(5)
+            .wrapping_add(f)
+            .wrapping_add(e)
+            .wrapping_add(k)
+            .wrapping_add(wi);
+        e = d;
+        d = c;
+        c = b.rotate_left(30);
+        b = a;
+        a = temp;
+    }
+    state[0] = state[0].wrapping_add(a);
+    state[1] = state[1].wrapping_add(b);
+    state[2] = state[2].wrapping_add(c);
+    state[3] = state[3].wrapping_add(d);
+    state[4] = state[4].wrapping_add(e);
+}
+
+#[inline]
+fn sha1_bit_len(ctx: &DarwinSha1Ctx) -> u64 {
+    (u64::from(ctx.nh) << 32) | u64::from(ctx.nl)
+}
+
+#[inline]
+fn set_sha1_bit_len(ctx: &mut DarwinSha1Ctx, bits: u64) {
+    ctx.nl = (bits & 0xffff_ffff) as u32;
+    ctx.nh = (bits >> 32) as u32;
+}
+
+/// # Safety
+/// `ctx` must point to a writable [`DarwinSha1Ctx`].
+pub unsafe extern "C" fn cc_sha1_init(ctx: *mut DarwinSha1Ctx) -> c_int {
+    if ctx.is_null() {
+        return 0;
+    }
+    let c = unsafe { &mut *ctx };
+    c.h = [
+        0x6745_2301,
+        0xEFCD_AB89,
+        0x98BA_DCFE,
+        0x1032_5476,
+        0xC3D2_E1F0,
+    ];
+    c.nl = 0;
+    c.nh = 0;
+    c.data = [0; 16];
+    c.num = 0;
+    1
+}
+
+/// # Safety
+/// `ctx` must be valid and `data` readable for `len` bytes when `len > 0`.
+pub unsafe extern "C" fn cc_sha1_update(
+    ctx: *mut DarwinSha1Ctx,
+    data: *const c_void,
+    len: u32,
+) -> c_int {
+    if ctx.is_null() || (len > 0 && data.is_null()) {
+        return 0;
+    }
+    if len == 0 {
+        return 1;
+    }
+    let c = unsafe { &mut *ctx };
+    let input = unsafe { std::slice::from_raw_parts(data.cast::<u8>(), len as usize) };
+    let prev_bits = sha1_bit_len(c);
+    let mut buf_used = ((prev_bits / 8) as usize) % CC_SHA1_BLOCK_BYTES;
+    set_sha1_bit_len(c, prev_bits.wrapping_add((len as u64) * 8));
+
+    let buf_ptr = c.data.as_mut_ptr().cast::<u8>();
+    let buf = unsafe { std::slice::from_raw_parts_mut(buf_ptr, CC_SHA1_BLOCK_BYTES) };
+    let mut off = 0usize;
+    while off < input.len() {
+        let take = (CC_SHA1_BLOCK_BYTES - buf_used).min(input.len() - off);
+        buf[buf_used..buf_used + take].copy_from_slice(&input[off..off + take]);
+        buf_used += take;
+        off += take;
+        if buf_used == CC_SHA1_BLOCK_BYTES {
+            let mut block = [0u8; CC_SHA1_BLOCK_BYTES];
+            block.copy_from_slice(buf);
+            sha1_compress(&mut c.h, &block);
+            buf_used = 0;
+        }
+    }
+    c.num = buf_used as u32;
+    1
+}
+
+/// # Safety
+/// `ctx` must be valid and `md` writable for 20 bytes.
+pub unsafe extern "C" fn cc_sha1_final(md: *mut u8, ctx: *mut DarwinSha1Ctx) -> c_int {
+    if md.is_null() || ctx.is_null() {
+        return 0;
+    }
+    let c = unsafe { &mut *ctx };
+    let total_bits = sha1_bit_len(c);
+    let mut buf_used = ((total_bits / 8) as usize) % CC_SHA1_BLOCK_BYTES;
+    let buf_ptr = c.data.as_mut_ptr().cast::<u8>();
+    let buf = unsafe { std::slice::from_raw_parts_mut(buf_ptr, CC_SHA1_BLOCK_BYTES) };
+    buf[buf_used] = 0x80;
+    buf_used += 1;
+    if buf_used > 56 {
+        buf[buf_used..].fill(0);
+        let mut block = [0u8; CC_SHA1_BLOCK_BYTES];
+        block.copy_from_slice(buf);
+        sha1_compress(&mut c.h, &block);
+        buf[..56].fill(0);
+    } else {
+        buf[buf_used..56].fill(0);
+    }
+    buf[56..64].copy_from_slice(&total_bits.to_be_bytes());
+    let mut block = [0u8; CC_SHA1_BLOCK_BYTES];
+    block.copy_from_slice(buf);
+    sha1_compress(&mut c.h, &block);
+    let out = unsafe { std::slice::from_raw_parts_mut(md, CC_SHA1_DIGEST_LENGTH) };
+    for (i, word) in c.h.iter().enumerate() {
+        out[i * 4..i * 4 + 4].copy_from_slice(&word.to_be_bytes());
+    }
+    1
+}
+
 /// Darwin `CCHmac`.
 ///
 /// # Safety

@@ -103,6 +103,7 @@ pub extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
     let win_width_render = std::sync::Arc::clone(&win_width_shared);
 
     let initial_title = spec.title.clone();
+    let mut last_dirty_title: Option<bool> = None;
     let on_render: unloved_window::InteractiveRenderCallback = Box::new(
         move |fb, force_present| {
             let fb_w = fb.width() as f64;
@@ -196,6 +197,18 @@ pub extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
             let host_dirty = host_adapter.as_ref().is_some_and(|a| a.needs_redraw());
             let appkit_dirty =
                 host_adapter.is_none() && last_frame.is_none() && view_renderer::take_dirty();
+            if host_adapter.is_none() && last_frame.is_none() {
+                let doc_dirty = view_renderer::active_document_dirty();
+                if last_dirty_title != Some(doc_dirty) {
+                    last_dirty_title = Some(doc_dirty);
+                    let display_title = if doc_dirty {
+                        format!("• {initial_title}")
+                    } else {
+                        initial_title.clone()
+                    };
+                    unloved_window::set_pending_window_title(display_title);
+                }
+            }
             // Only copy the framebuffer and run drawRect: when a new frame arrived,
             // a hosting view requested a repaint, native AppKit controls changed,
             // or the host surface resized.
@@ -275,6 +288,67 @@ pub extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
             if let Some(ref adapter) = host_adapter {
                 adapter.paint(fb);
             } else if last_frame.is_none() {
+                if active_content != 0 {
+                    let bar_offset = if !crate::quartzcore::status_bar_items().is_empty() {
+                        36usize.min(fb.height())
+                    } else {
+                        0
+                    };
+                    let mut cg_ctx = CGContext::from_borrowed_framebuffer(fb);
+                    set_current_cg_context(&raw mut cg_ctx);
+                    let noop_draw = crate::view::nsview_draw_rect as *const () as usize;
+                    let mut stack = vec![active_content];
+                    while let Some(vid) = stack.pop() {
+                        let (frame, subs) = state()
+                            .lock()
+                            .ok()
+                            .and_then(|st| {
+                                st.view_data
+                                    .get(&vid)
+                                    .map(|v| (v.frame, v.subviews.clone()))
+                            })
+                            .unwrap_or((
+                                CGRect {
+                                    origin: CGPoint { x: 0.0, y: 0.0 },
+                                    size: CGSize {
+                                        width: fb.width() as f64,
+                                        height: (fb.height() as f64 - bar_offset as f64).max(1.0),
+                                    },
+                                },
+                                Vec::new(),
+                            ));
+                        let is_text_view = view_renderer::is_kind_of(vid, "NSTextView");
+                        let is_grid_card = view_renderer::is_grid_card_container(vid, &|id| {
+                            state().lock().ok().and_then(|st| {
+                                st.view_data.get(&id).map(|v| (v.frame, v.subviews.clone()))
+                            })
+                        });
+                        let imp = unloved_objc::objc_lookup_imp_quiet(vid as Id, draw_sel);
+                        if !is_text_view
+                            && !is_grid_card
+                            && imp != 0
+                            && imp != noop_draw
+                            && frame.size.width > 1.0
+                            && frame.size.height > 1.0
+                        {
+                            let rect = CGRect {
+                                origin: CGPoint { x: 0.0, y: 0.0 },
+                                size: CGSize {
+                                    width: frame.size.width,
+                                    height: (frame.size.height - bar_offset as f64).max(1.0),
+                                },
+                            };
+                            tracing::debug!("calling guest drawRect: on {vid:#x}");
+                            draw_fn(vid as Id, draw_sel, rect);
+                        }
+                        if !is_grid_card {
+                            for &s in subs.iter().rev() {
+                                stack.push(s);
+                            }
+                        }
+                    }
+                    set_current_cg_context(ptr::null_mut());
+                }
                 view_renderer::paint_view_tree(
                     active_content,
                     &active_title,
@@ -286,21 +360,6 @@ pub extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
                         })
                     },
                 );
-                if active_content != 0 {
-                    let mut cg_ctx = CGContext::from_borrowed_framebuffer(fb);
-                    set_current_cg_context(&raw mut cg_ctx);
-                    let rect = CGRect {
-                        origin: CGPoint { x: 0.0, y: 0.0 },
-                        size: CGSize {
-                            width: fb.width() as f64,
-                            height: fb.height() as f64,
-                        },
-                    };
-                    tracing::debug!("calling guest drawRect:");
-                    draw_fn(active_content as Id, draw_sel, rect);
-                    tracing::debug!("guest drawRect: returned");
-                    set_current_cg_context(ptr::null_mut());
-                }
             } else if content_view != 0 {
                 let mut cg_ctx = CGContext::from_borrowed_framebuffer(fb);
                 set_current_cg_context(&raw mut cg_ctx);
@@ -321,6 +380,7 @@ pub extern "C" fn nsapp_run(this: Id, _cmd: Sel) {
                     .ok()
                     .and_then(|v| v.parse::<u32>().ok());
                 let should_dump = (!dumped_blank && last_frame.is_none())
+                    || (last_frame.is_none() && dump_every.is_some())
                     || (got_new_metal
                         && (matches!(metal_frames_seen, 1 | 2 | 3 | 5 | 10 | 20 | 40 | 80)
                             || dump_every.is_some_and(|n| n > 0 && metal_frames_seen % n == 0)));

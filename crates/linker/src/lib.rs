@@ -9,6 +9,7 @@
 
 mod compat_stubs;
 pub mod compatibility;
+mod desktop_hle;
 pub mod exports;
 pub mod lazy_trap;
 pub mod libcxx;
@@ -177,6 +178,7 @@ impl SymbolResolver {
                 .or_else(|| resolve_appkit_symbol(symbol))
                 .or_else(|| resolve_metal_symbol(symbol))
                 .or_else(|| stats_hle::resolve_stats_hle_symbol(symbol))
+                .or_else(|| desktop_hle::resolve_desktop_hle_symbol(symbol))
                 .or_else(|| compat_stubs::resolve_compat_stub(symbol));
         }
 
@@ -205,6 +207,7 @@ impl SymbolResolver {
                 .or_else(|| resolve_objc_symbol(symbol))
                 .or_else(|| resolve_libsystem_symbol(symbol))
                 .or_else(|| stats_hle::resolve_stats_hle_symbol(symbol))
+                .or_else(|| desktop_hle::resolve_desktop_hle_symbol(symbol))
                 .or_else(|| compat_stubs::resolve_compat_stub(symbol));
         }
 
@@ -213,6 +216,7 @@ impl SymbolResolver {
         }
 
         stats_hle::resolve_stats_hle_symbol(symbol)
+            .or_else(|| desktop_hle::resolve_desktop_hle_symbol(symbol))
             .or_else(|| compat_stubs::resolve_compat_stub(symbol))
     }
 }
@@ -225,6 +229,9 @@ pub(crate) fn is_hle_system_library(library: &str) -> bool {
         || library.contains("libIOReport")
         || library.contains("libobjc")
         || library.contains("libcompression")
+        || library.contains("libbz2")
+        || library.contains("libxar")
+        || library.contains("libz.")
 }
 
 pub(crate) fn is_hle_framework(library: &str) -> bool {
@@ -269,6 +276,8 @@ pub(crate) fn is_hle_framework(library: &str) -> bool {
         || library.contains("IOKit.framework")
         || library.contains("CoreMedia.framework")
         || library.contains("Network.framework")
+        || library.contains("EventKit.framework")
+        || library.contains("ScriptingBridge.framework")
         || library.contains("CoreWLAN.framework")
         || library.contains("OpenGL.framework")
         || library.contains("Accessibility.framework")

@@ -938,7 +938,7 @@ extern "C" fn swift_array_concat(
             } else {
                 7
             };
-            (v.stride.max(1).min(4096), sa)
+            (v.stride.clamp(1, 4096), sa)
         });
     let hdr = (32 + align_mask) & !align_mask;
     let out = swift_alloc_object(

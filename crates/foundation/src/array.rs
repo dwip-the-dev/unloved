@@ -84,7 +84,7 @@ pub(crate) extern "C" fn nsarray_object_enumerator(this: Id, _cmd: Sel) -> Id {
 }
 
 #[repr(C)]
-struct NSFastEnumerationState {
+pub(crate) struct NSFastEnumerationState {
     state: usize,
     items_ptr: *mut Id,
     mutations_ptr: *const usize,
@@ -212,6 +212,22 @@ pub(crate) extern "C" fn nsarray_init_with_capacity(_this: Id, _cmd: Sel, _cap: 
     cf_array_create_mutable(ptr::null(), 0, ptr::null()).cast()
 }
 
+extern "C" fn nsarray_with_array(_cls: Id, _cmd: Sel, other: Id) -> Id {
+    if other.is_null() {
+        return unsafe { cf_array_create(ptr::null(), ptr::null(), 0, ptr::null()) }
+            .cast_mut()
+            .cast();
+    }
+    let count = cf_array_get_count(other.cast()).max(0);
+    let mut vals = Vec::with_capacity(count as usize);
+    for i in 0..count {
+        vals.push(cf_array_get_value_at_index(other.cast(), i));
+    }
+    unsafe { cf_array_create(ptr::null(), vals.as_ptr(), vals.len() as isize, ptr::null()) }
+        .cast_mut()
+        .cast()
+}
+
 pub(crate) fn register_nsarray() {
     let inst: &[(&str, usize)] = &[
         ("init", nsarray_init as *const () as usize),
@@ -269,6 +285,7 @@ pub(crate) fn register_nsarray() {
     ];
     let cls: &[(&str, usize)] = &[
         ("array", nsarray_empty as *const () as usize),
+        ("arrayWithArray:", nsarray_with_array as *const () as usize),
         (
             "arrayWithObjects:count:",
             nsarray_with_objects_count as *const () as usize,
